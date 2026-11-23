@@ -21,13 +21,17 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 const state = JSON.parse(readFileSync(process.env.OMP_OCTO_BACKEND_FIXTURE_STATE, "utf8"));
-appendFileSync(process.env.OMP_OCTO_BACKEND_FIXTURE_CALLS, JSON.stringify(args) + "\\n");
-
 function hasSequence(...parts) {
   return args.some((arg, index) => parts.every((part, offset) => args[index + offset] === part));
 }
+const profileIndex = args.indexOf("--profile");
+const profile = profileIndex >= 0 ? args[profileIndex + 1] : "default";
+const identity = { type: "bot", profile, robot_id: "ob_backend_fixture", bot_kind: "user_bot", source: "profile:" + profile };
+if (!hasSequence("config", "show")) {
+  appendFileSync(process.env.OMP_OCTO_BACKEND_FIXTURE_CALLS, JSON.stringify(args) + "\\n");
+}
 function respond(data) {
-  process.stdout.write(JSON.stringify({ ok: true, identity: { type: "bot" }, data }) + "\\n");
+  process.stdout.write(JSON.stringify({ ok: true, identity, data }) + "\\n");
 }
 async function requestBody() {
   const index = args.findIndex((arg) => arg === "--data" || arg.startsWith("--data="));
@@ -43,7 +47,9 @@ async function requestBody() {
   return JSON.parse(value);
 }
 
-if (hasSequence("docs", "get")) {
+if (hasSequence("config", "show")) {
+  respond({ api_base_url: "https://octo-fixture.invalid", api_base_url_source: "profile" });
+} else if (hasSequence("docs", "get")) {
   respond(state.metadata);
 } else if (hasSequence("docs", "content", "get")) {
   respond(state.content);

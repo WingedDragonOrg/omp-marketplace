@@ -73,23 +73,6 @@
       "license": "MIT"
     },
     {
-      "name": "spec",
-      "description": "Spec workflow skills. Ships spec-design: converge a feature idea into an implementable spec under docs/specs/ before any code is written",
-      "source": "./spec",
-      "version": "1.0.0",
-      "category": "development",
-      "keywords": [
-        "skill",
-        "spec",
-        "design",
-        "planning"
-      ],
-      "author": {
-        "name": "WingedDragonOrg"
-      },
-      "license": "MIT"
-    },
-    {
       "name": "multica-mention-guard",
       "description": "Multica mention guard: blocks a task session from stopping until its final comment is published and mentions a real participant",
       "source": "./multica-mention-guard",

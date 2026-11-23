@@ -1,0 +1,229 @@
+import { afterEach, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+
+import { createDriveFile, createMountedDocument } from "../src/create-document.ts";
+
+const fixtureEnvironment = [
+  "PATH",
+  "OMP_OCTO_CREATION_FIXTURE_STATE",
+  "OMP_OCTO_CREATION_FIXTURE_CALLS",
+  "OMP_OCTO_CREATION_FIXTURE_GATEWAY",
+  "OCTO_TOKEN",
+  "OCTO_BOT_TOKEN",
+  "OCTO_BOT_ID",
+  "OCTO_CREDENTIAL_MODE",
+  "OCTO_TASK_TOKEN",
+  "OCTO_API_BASE_URL",
+] as const;
+const savedEnvironment = new Map(fixtureEnvironment.map((name) => [name, process.env[name]] as const));
+const temporaryRoots: string[] = [];
+
+const fakeCli = `
+import { appendFileSync, readFileSync } from "node:fs";
+
+const args = process.argv.slice(2);
+const state = JSON.parse(readFileSync(process.env.OMP_OCTO_CREATION_FIXTURE_STATE, "utf8"));
+const profileIndex = args.indexOf("--profile");
+const profile = profileIndex >= 0 ? args[profileIndex + 1] : undefined;
+const identity = {
+  type: "bot",
+  profile,
+  robot_id: "ob_creation_fixture",
+  bot_kind: "user_bot",
+  source: profile ? "profile:" + profile : "env:OCTO_TOKEN",
+};
+
+function hasSequence(...parts) {
+  return args.some((arg, index) => parts.every((part, offset) => args[index + offset] === part));
+}
+function flagValue(flag) {
+  const index = args.indexOf(flag);
+  return index < 0 ? undefined : args[index + 1];
+}
+function record(extra = {}) {
+  appendFileSync(process.env.OMP_OCTO_CREATION_FIXTURE_CALLS, JSON.stringify({ args, ...extra }) + "\\n");
+}
+function respond(data) {
+  process.stdout.write(JSON.stringify({ ok: true, identity, data }) + "\\n");
+}
+function fail(message) {
+  process.stderr.write(JSON.stringify({ ok: false, error: { type: "api_error", code: "FIXTURE_FAILURE", message } }) + "\\n");
+  process.exitCode = 1;
+}
+
+if (hasSequence("config", "show")) {
+  record();
+  respond({ api_base_url: process.env.OMP_OCTO_CREATION_FIXTURE_GATEWAY });
+} else if (hasSequence("docs", "create")) {
+  record();
+  respond({ docId: "doc-created", spaceId: "docs-space" });
+} else if (hasSequence("docs", "import")) {
+  const filePath = flagValue("--file");
+  record({ filePath, body: readFileSync(filePath, "utf8") });
+  if (state.fail === "import") fail("fixture import failure");
+  else respond({ imported: true });
+} else if (hasSequence("drive", "doc", "mount")) {
+  record({ spaceId: flagValue("--space-id"), parentId: flagValue("--parent-id"), docId: flagValue("--doc-id") });
+  if (state.fail === "mount") fail("fixture mount failure");
+  else respond({ id: "mount-42", doc_id: "doc-created", doc_space_id: "docs-space" });
+} else if (hasSequence("drive", "upload", "file")) {
+  const commandIndex = args.findIndex((arg, index) => args[index] === "drive" && args[index + 1] === "upload" && args[index + 2] === "file");
+  const filePath = args[commandIndex + 3];
+  record({ filePath, body: readFileSync(filePath, "utf8"), spaceId: flagValue("--space-id"), parentId: flagValue("--parent-id"), name: flagValue("--name") });
+  if (state.fail === "upload") fail("fixture upload failure");
+  else respond({ id: "file-84", name: flagValue("--name") });
+} else {
+  record();
+  fail("unexpected octo-cli invocation: " + JSON.stringify(args));
+}
+`;
+interface CliCall {
+  readonly args: string[];
+  readonly filePath?: string;
+  readonly body?: string;
+  readonly spaceId?: string;
+  readonly parentId?: string;
+  readonly docId?: string;
+  readonly name?: string;
+}
+
+function installFixture(state: Record<string, unknown> = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), "omp-octo-creation-test-"));
+  temporaryRoots.push(root);
+  const bin = path.join(root, "bin");
+  const cliPath = path.join(bin, "octo-cli");
+  const statePath = path.join(root, "state.json");
+  const callsPath = path.join(root, "calls.jsonl");
+  mkdirSync(bin);
+  writeFileSync(cliPath, `#!/usr/bin/env bun\n${fakeCli}`);
+  chmodSync(cliPath, 0o755);
+  writeFileSync(statePath, JSON.stringify(state));
+  writeFileSync(callsPath, "");
+  process.env.PATH = [bin, savedEnvironment.get("PATH")].filter(Boolean).join(path.delimiter);
+  process.env.OMP_OCTO_CREATION_FIXTURE_STATE = statePath;
+  process.env.OMP_OCTO_CREATION_FIXTURE_CALLS = callsPath;
+  process.env.OMP_OCTO_CREATION_FIXTURE_GATEWAY = "https://octo-fixture.example/api";
+  if (state.noGateway === true) delete process.env.OMP_OCTO_CREATION_FIXTURE_GATEWAY;
+  for (const name of ["OCTO_TOKEN", "OCTO_BOT_TOKEN", "OCTO_BOT_ID", "OCTO_CREDENTIAL_MODE", "OCTO_TASK_TOKEN", "OCTO_API_BASE_URL"]) delete process.env[name];
+
+  return {
+    calls(): CliCall[] {
+      const content = readFileSync(callsPath, "utf8").trim();
+      return content ? content.split("\n").map((line): CliCall => JSON.parse(line) as CliCall) : [];
+    },
+  };
+}
+
+function hasSequence(args: string[], ...parts: string[]): boolean {
+  return args.some((_, index) => parts.every((part, offset) => args[index + offset] === part));
+}
+
+afterEach(() => {
+  for (const [name, value] of savedEnvironment) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  for (const root of temporaryRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+test("creates, imports Markdown, and mounts a profile-scoped editable document", async () => {
+  const fixture = installFixture();
+  const result = await createMountedDocument("drive-space", "17", "Guide", "# Heading\n\nBody", "alice");
+
+  expect(result).toMatchObject({
+    ok: true,
+    documentId: "doc-created",
+    mountId: "mount-42",
+    onlineUrl: "octo://docs/doc-created?profile=alice",
+    webUrl: "https://octo-fixture.example/d/doc-created?sp=docs-space",
+    profile: "alice",
+    gateway: "https://octo-fixture.example",
+    identity: { type: "bot", profile: "alice", robot_id: "ob_creation_fixture", bot_kind: "user_bot" },
+  });
+
+  const calls = fixture.calls();
+  expect(calls.every((call) => hasSequence(call.args, "--profile", "alice"))).toBe(true);
+  const mutationCalls = calls.filter((call) =>
+    hasSequence(call.args, "docs", "create") ||
+    hasSequence(call.args, "docs", "import") ||
+    hasSequence(call.args, "drive", "doc", "mount"));
+  expect(mutationCalls.every((call) => hasSequence(call.args, "--no-retry"))).toBe(true);
+  const importCall = calls.find((call) => hasSequence(call.args, "docs", "import"));
+  expect(importCall?.body).toBe("# Heading\n\nBody");
+  if (!importCall?.filePath) throw new Error("the fixture did not capture the Markdown temp path");
+  expect(existsSync(importCall.filePath)).toBe(false);
+  const mountCall = calls.find((call) => hasSequence(call.args, "drive", "doc", "mount"));
+  expect(mountCall).toMatchObject({ spaceId: "drive-space", parentId: "17", docId: "doc-created" });
+  expect(calls.some((call) => hasSequence(call.args, "drive", "upload", "file"))).toBe(false);
+});
+test("returns the editable native URL when the resolved gateway is unavailable", async () => {
+  installFixture({ noGateway: true });
+  const result = await createMountedDocument("drive-space", "0", "Guide", "Body", "alice");
+
+  expect(result).toMatchObject({
+    ok: true,
+    onlineUrl: "octo://docs/doc-created?profile=alice",
+    profile: "alice",
+    gateway: null,
+    warning: "The resolved API gateway was unavailable; only the editable native URL is available.",
+  });
+  expect(result).not.toHaveProperty("webUrl");
+});
+
+test("retains the created document identity and URLs when mounting fails", async () => {
+  const fixture = installFixture({ fail: "mount" });
+  const result = await createMountedDocument("drive-space", "0", "Guide", "Body", "alice");
+
+  expect(result).toMatchObject({
+    ok: false,
+    documentId: "doc-created",
+    onlineUrl: "octo://docs/doc-created?profile=alice",
+    webUrl: "https://octo-fixture.example/d/doc-created?sp=docs-space",
+    profile: "alice",
+    gateway: "https://octo-fixture.example",
+    identity: { profile: "alice", robot_id: "ob_creation_fixture" },
+  });
+  if (result.ok) throw new Error("expected the document mount to fail");
+  expect(result.mountId).toBeUndefined();
+  expect(fixture.calls().some((call) => hasSequence(call.args, "drive", "doc", "mount"))).toBe(true);
+});
+
+test("retains the created document id when Markdown import fails", async () => {
+  const fixture = installFixture({ fail: "import" });
+  const result = await createMountedDocument("drive-space", "0", "Guide", "Body", "alice");
+
+  expect(result).toMatchObject({ ok: false, documentId: "doc-created", onlineUrl: "octo://docs/doc-created?profile=alice" });
+  expect(fixture.calls().some((call) => hasSequence(call.args, "drive", "doc", "mount"))).toBe(false);
+});
+
+test("uploads text as a Drive file and removes the temporary source", async () => {
+  const fixture = installFixture();
+  const result = await createDriveFile("drive-space", "29", "notes.md", "File body", "alice");
+
+  expect(result).toMatchObject({
+    ok: true,
+    fileId: "file-84",
+    profile: "alice",
+    gateway: "https://octo-fixture.example",
+    identity: { profile: "alice", robot_id: "ob_creation_fixture" },
+  });
+  const uploadCall = fixture.calls().find((call) => hasSequence(call.args, "drive", "upload", "file"));
+  if (!uploadCall) throw new Error("the fixture did not capture the Drive upload invocation");
+  expect(uploadCall).toMatchObject({ body: "File body", spaceId: "drive-space", parentId: "29", name: "notes.md" });
+  expect(hasSequence(uploadCall.args, "--profile", "alice")).toBe(true);
+  expect(hasSequence(uploadCall.args, "--no-retry")).toBe(true);
+  if (!uploadCall.filePath) throw new Error("the fixture did not capture the upload temp path");
+  expect(existsSync(uploadCall.filePath)).toBe(false);
+});
+
+test("cleans up the local source and reports a rejected file upload", async () => {
+  const fixture = installFixture({ fail: "upload" });
+  const result = await createDriveFile("drive-space", "0", "notes.txt", "File body", "alice");
+
+  expect(result).toMatchObject({ ok: false, profile: "alice", gateway: "https://octo-fixture.example" });
+  const uploadCall = fixture.calls().find((call) => hasSequence(call.args, "drive", "upload", "file"));
+  if (!uploadCall?.filePath) throw new Error("the fixture did not capture the upload temp path");
+  expect(existsSync(uploadCall.filePath)).toBe(false);
+});

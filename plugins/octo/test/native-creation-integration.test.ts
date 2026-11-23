@@ -1,0 +1,299 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { isRecord } from "../src/backend.ts";
+
+interface DocumentFixture {
+  version: string;
+  blocks: string[];
+}
+
+function paragraph(text: string) {
+  return { type: "paragraph", content: [{ type: "text", text }] };
+}
+function stringField(record: Record<string, unknown>, key: string): string {
+  const value = record[key];
+  if (typeof value !== "string") throw new Error(`fixture request field ${key} must be a string`);
+  return value;
+}
+
+function numberArray(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every(item => typeof item === "number");
+}
+
+function operationBlockText(value: unknown): string | undefined {
+  if (!isRecord(value) || !Array.isArray(value.content)) return undefined;
+  const parts: string[] = [];
+  for (const item of value.content) {
+    if (!isRecord(item) || typeof item.text !== "string") return undefined;
+    parts.push(item.text);
+  }
+  return parts.join("");
+}
+
+test("real OMP creates mounted Docs and Drive files through localhost, then reads and edits the returned document", async () => {
+  const documents = new Map<string, DocumentFixture>();
+  const requests: Array<{ method: string; path: string; body?: unknown; authorization?: string | null }> = [];
+  let uploadedBytes = "";
+  let importedMarkdown = "";
+  const documentId = "d_native_created";
+  const documentTitle = "Native created document";
+  const fileId = "91002";
+  let mountAttempt = 0;
+  let gatewayPort = 0;
+  const gateway = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request: Request) {
+      const url = new URL(request.url);
+      const authorization = request.headers.get("authorization");
+      let body: unknown;
+      if (request.method !== "GET" && request.method !== "PUT") {
+        try {
+          body = await request.clone().json();
+        } catch {
+          body = undefined;
+        }
+      }
+      requests.push({ method: request.method, path: url.pathname, body, authorization });
+
+      if (request.method === "POST" && url.pathname === "/v1/bot/docs") {
+        if (!isRecord(body)) return Response.json({ error: "missing document create body" }, { status: 400 });
+        const title = stringField(body, "title");
+        documents.set(documentId, { version: "v1", blocks: [] });
+        return Response.json({ docId: documentId, docType: "doc", documentName: title, folderId: "default-folder", ownerId: "ob_native_creation", role: "admin", spaceId: "docs-space-native", title, createdAt: "2026-11-23T00:00:00Z" });
+      }
+      if (request.method === "POST" && url.pathname === `/v1/bot/docs/${documentId}/import/markdown`) {
+        const markdown = await request.text();
+        importedMarkdown = markdown;
+        const document = documents.get(documentId);
+        if (!document) return Response.json({ error: "document not found" }, { status: 404 });
+        document.blocks = markdown.split(/\n\n/).map(block => block.replace(/\n/g, " "));
+        return Response.json({ docId: documentId, imported: true });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/bot/drive/docs") {
+        if (!isRecord(body)) return Response.json({ error: "missing mount body" }, { status: 400 });
+        const docId = stringField(body, "doc_id");
+        const spaceId = stringField(body, "space_id");
+        const parentId = body.parent_id;
+        if (typeof parentId !== "number" && typeof parentId !== "string") return Response.json({ error: "invalid mount parent" }, { status: 400 });
+        mountAttempt += 1;
+        if (mountAttempt === 1) return Response.json({ error: "fixture mount temporarily unavailable" }, { status: 503 });
+        return Response.json({ created_at: "2026-11-23T00:00:00Z", doc_id: docId, doc_space_id: "docs-space-native", id: String(81001 + mountAttempt), owner_uid: "ob_native_creation", parent_id: String(parentId), source: "user-mount", space_id: spaceId, title: documentTitle, updated_at: "2026-11-23T00:00:00Z" });
+      }
+      const metadata = url.pathname.match(/^\/v1\/bot\/docs\/(d_[a-z_]+)$/);
+      if (request.method === "GET" && metadata && documents.has(metadata[1]!)) {
+        return Response.json({ docId: metadata[1], docType: "doc", title: documentTitle, role: "writer" });
+      }
+      const content = url.pathname.match(/^\/v1\/bot\/docs\/(d_[a-z_]+)\/content$/);
+      if (content && request.method === "GET") {
+        const document = documents.get(content[1]!);
+        if (!document) return Response.json({ error: "document not found" }, { status: 404 });
+        return Response.json({ docId: content[1], doc: { type: "doc", content: document.blocks.map(paragraph) }, schemaVersion: 1, baseVersion: document.version });
+      }
+      if (content && request.method === "PATCH") {
+        const document = documents.get(content[1]!);
+        if (!document) return Response.json({ error: "document not found" }, { status: 404 });
+        const ifMatch = request.headers.get("if-match");
+        if (ifMatch !== document.version) return Response.json({ error: { code: "base_version_stale", message: "stale fixture version" } }, { status: 412 });
+        if (!isRecord(body) || !Array.isArray(body.ops)) return Response.json({ error: "invalid edit body" }, { status: 400 });
+        const operations: unknown[] = body.ops;
+        for (const operation of operations) {
+          if (!isRecord(operation) || operation.type !== "replace" || !isRecord(operation.range)) {
+            return Response.json({ error: "unexpected fixture operation" }, { status: 400 });
+          }
+          const range = operation.range;
+          if (!isRecord(range.from) || !isRecord(range.to) ||
+              !numberArray(range.from.path) || !numberArray(range.to.path) ||
+              range.from.path.length !== 1 || range.to.path.length !== 1 ||
+              !Array.isArray(operation.content)) {
+            return Response.json({ error: "unexpected fixture operation" }, { status: 400 });
+          }
+          const fromPath = range.from.path;
+          const toPath = range.to.path;
+          const texts: string[] = [];
+          for (const block of operation.content) {
+            const text = operationBlockText(block);
+            if (text === undefined) return Response.json({ error: "invalid edit paragraph" }, { status: 400 });
+            texts.push(text);
+          }
+          document.blocks.splice(fromPath[0]!, toPath[0]! - fromPath[0]! + 1, ...texts);
+        }
+        document.version = `v${Number(document.version.slice(1)) + 1}`;
+        return Response.json({ docId: content[1], baseVersion: document.version });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/bot/drive/files/prepare-upload") {
+        return Response.json({ file_id: Number(fileId), upload_mode: "single", upload_url: `http://127.0.0.1:${gatewayPort}/fixture-upload/${fileId}`, object_path: `fixture/${fileId}`, content_type: "text/plain", content_disposition: "attachment; filename=notes.txt" });
+      }
+      if (request.method === "PUT" && url.pathname === `/fixture-upload/${fileId}`) {
+        if (authorization) return new Response("Octo credentials must not reach presigned storage", { status: 400 });
+        uploadedBytes = await request.text();
+        return new Response(null, { status: 200 });
+      }
+      if (request.method === "POST" && url.pathname === `/v1/bot/drive/files/${fileId}/confirm-upload`) {
+        return Response.json({ id: fileId, name: "notes.txt", parent_id: 17, space_id: "drive-space-native" });
+      }
+      return Response.json({ error: `unexpected ${request.method} ${url.pathname}` }, { status: 404 });
+    },
+  });
+  gatewayPort = gateway.port!;
+
+  const cwd = await mkdtemp(join(tmpdir(), "omp-octo-native-creation-"));
+  const pluginPath = resolve(import.meta.dir, "../src/index.ts");
+  const sdkPath = resolve(import.meta.dir, "../node_modules/@oh-my-pi/pi-coding-agent/src/index.ts");
+  const runtimeInitPath = resolve(import.meta.dir, "../node_modules/@oh-my-pi/pi-coding-agent/src/modes/runtime-init.ts");
+  const hostProgram = `
+import * as sdk from ${JSON.stringify(sdkPath)};
+import * as runtime from ${JSON.stringify(runtimeInitPath)};
+const { AgentRegistry, Settings, SessionManager, createAgentSession } = sdk;
+const cwd = process.env.OCTO_NATIVE_CREATE_CWD;
+const allowedHosts = new Set(["127.0.0.1", "::1", "localhost"]);
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const address = typeof input === "string" || input instanceof URL ? input : input.url;
+  const url = new URL(address);
+  if (!allowedHosts.has(url.hostname)) throw new Error("native creation test blocked non-loopback request to " + url.origin);
+  return realFetch(input, init);
+};
+const settings = Settings.isolated({ "tools.approvalMode": "write", "tools.xdev": true, "edit.mode": "hashline", "plan.enabled": true });
+const created = await createAgentSession({
+  cwd,
+  agentDir: cwd + "/.agent-native-create-test",
+  sessionManager: SessionManager.inMemory(cwd),
+  settings,
+  additionalExtensionPaths: [process.env.OCTO_NATIVE_CREATE_PLUGIN],
+  disableExtensionDiscovery: true,
+  enableMCP: false,
+  enableLsp: false,
+  enableIrc: false,
+  skipPythonPreflight: true,
+  cacheWarming: false,
+  deferSkillDescriptionCompression: true,
+  bindProcessState: false,
+  hasUI: false,
+  contextFiles: [],
+  skills: [],
+  rules: [],
+  agentRegistry: new AgentRegistry(),
+});
+const session = created.session;
+const approvalPrompts = [];
+function flatten(result) {
+  return { isError: result?.isError === true, text: (result?.content || []).filter(block => typeof block.text === "string").map(block => block.text).join("\\n") };
+}
+async function invoke(name, args, id) {
+  const tool = session.getToolByName(name);
+  if (!tool) return { isError: true, text: name + " tool missing" };
+  try { return flatten(await tool.execute(id, args)); }
+  catch (error) { return { isError: true, text: error instanceof Error ? error.message : String(error) }; }
+}
+function header(text) { return text.split(/\\r?\\n/).find(line => /^\\[[^\\]\\r\\n]+#[0-9a-f]{4}\\]$/i.test(line)) || ""; }
+try {
+  await runtime.initializeExtensions(session, {
+    mode: "rpc",
+    uiContext: {
+      select: async () => undefined,
+      approve: async prompt => {
+        approvalPrompts.push(prompt.full);
+        return "once";
+      },
+    },
+    reportSendError: (_action, error) => console.error(error.message),
+    reportRuntimeError: error => console.error(error.error),
+  });
+  await session.runToolRegistryMutation(async () => {});
+  const docPath = "octo://drive/spaces/drive-space-native/folders/17/documents/Native%20created%20document";
+  const documentCreate = await invoke("write", { path: docPath, content: "Created original" }, "create-mounted-doc");
+  const recoveredDocumentId = documentCreate.text.match(/Created document ID: ([^\\s.]+)/)?.[1] || "";
+  const existingMount = recoveredDocumentId
+    ? await invoke("write", {
+      path: "octo://drive/spaces/drive-space-native/folders/17/mounts/" + encodeURIComponent(recoveredDocumentId),
+      content: "",
+    }, "mount-existing-doc")
+    : { isError: true, text: "creation did not return a recoverable document ID" };
+  const uri = documentCreate.text.match(/Editable document: (octo:\\/\\/docs\\/[^\\s.]+)\\./)?.[1] || "";
+  const documentRead = uri ? await invoke("read", { path: uri }, "read-created-doc") : { isError: true, text: "creation did not return an editable URI" };
+  const patchHeader = header(documentRead.text);
+  const editInput = "*** Begin Patch\\n" + patchHeader + "\\nPUT 1.=1:\\n+Created after edit\\n*** End Patch";
+  const documentEdit = patchHeader ? await invoke("edit", { input: editInput }, "edit-created-doc") : { isError: true, text: "created document was not readable as a hashline snapshot: " + documentRead.text };
+  const fileCreate = await invoke("write", { path: "octo://drive/spaces/drive-space-native/folders/17/files/notes.txt", content: "Drive file body" }, "create-drive-file");
+  console.log("OCTO_NATIVE_CREATE_HOST_RESULT " + JSON.stringify({ documentCreate, recoveredDocumentId, existingMount, uri, documentRead, documentEdit, fileCreate }));
+} finally {
+  await session.dispose();
+}
+`;
+
+  try {
+    const child = Bun.spawn([process.execPath, "-e", hostProgram], {
+      cwd,
+      env: {
+        ...process.env,
+        OCTO_NATIVE_CREATE_CWD: cwd,
+        OCTO_NATIVE_CREATE_PLUGIN: pluginPath,
+        PI_EDIT_VARIANT: "hashline",
+        PI_STRICT_EDIT_MODE: "1",
+        OCTO_CONFIG_DIR: join(cwd, ".octo-config"),
+        OCTO_TOKEN: "bf_native_create_local_fixture",
+        OCTO_BOT_ID: "",
+        OCTO_BOT_TOKEN: "",
+        OCTO_CREDENTIAL_MODE: "",
+        OCTO_API_BASE_URL: `http://127.0.0.1:${gateway.port}`,
+        NO_PROXY: "127.0.0.1,localhost,::1",
+        no_proxy: "127.0.0.1,localhost,::1",
+        HTTP_PROXY: "",
+        HTTPS_PROXY: "",
+        ALL_PROXY: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect({ exitCode, stderr }).toMatchObject({ exitCode: 0 });
+    const resultLine = stdout.split(/\r?\n/).find(line => line.startsWith("OCTO_NATIVE_CREATE_HOST_RESULT "));
+    expect(resultLine, stdout).toBeDefined();
+    const result = JSON.parse(resultLine!.slice("OCTO_NATIVE_CREATE_HOST_RESULT ".length));
+    expect(result.documentCreate.isError).toBe(true);
+    expect(result.documentCreate.text).toContain(`Created document ID: ${documentId}`);
+    expect(result.documentCreate.text).toContain(`Editable document: octo://docs/${documentId}`);
+    expect(result.recoveredDocumentId).toBe(documentId);
+    expect(result.existingMount.isError).toBe(false);
+    expect(result.existingMount.text).toContain(documentId);
+    expect(result.existingMount.text).toContain("81003");
+    expect(result.uri).toBe(`octo://docs/${documentId}`);
+    expect(result.documentRead.isError).toBe(false);
+    expect(result.documentRead.text).toContain("Created original");
+    if (result.documentEdit.isError) throw new Error(`Editing newly created document failed: ${result.documentEdit.text}`);
+    expect(result.documentEdit.isError).toBe(false);
+    expect(result.documentEdit.text).toContain(result.uri);
+    expect(result.fileCreate.isError).toBe(false);
+    expect(result.fileCreate.text).toContain(fileId);
+    expect(uploadedBytes).toBe("Drive file body");
+    expect(documents.get(documentId)?.blocks).toEqual(["Created after edit"]);
+    const createRequests = requests.filter(entry => entry.method === "POST" && entry.path === "/v1/bot/docs");
+    expect(createRequests).toHaveLength(1);
+    expect(isRecord(createRequests[0]?.body) && createRequests[0].body.title === documentTitle).toBe(true);
+    expect(importedMarkdown).toBe("Created original");
+    const mountRequests = requests.filter(entry => entry.method === "POST" && entry.path === "/v1/bot/drive/docs");
+    expect(mountRequests).toHaveLength(2);
+    expect(mountRequests.every(entry =>
+      isRecord(entry.body) &&
+      entry.body.doc_id === documentId &&
+      entry.body.space_id === "drive-space-native" &&
+      String(entry.body.parent_id) === "17"
+    )).toBe(true);
+    expect(requests.some(entry => entry.method === "PATCH" && entry.path === `/v1/bot/docs/${documentId}/content`)).toBe(true);
+    const prepareRequest = requests.find(entry => entry.method === "POST" && entry.path === "/v1/bot/drive/files/prepare-upload");
+    expect(isRecord(prepareRequest?.body) && prepareRequest.body.name === "notes.txt" && prepareRequest.body.space_id === "drive-space-native" && String(prepareRequest.body.parent_id) === "17").toBe(true);
+    expect(requests.some(entry => entry.method === "POST" && entry.path === `/v1/bot/drive/files/${fileId}/confirm-upload`)).toBe(true);
+    expect(requests.filter(entry => entry.path.startsWith("/v1/")).every(entry => entry.authorization === "Bearer bf_native_create_local_fixture")).toBe(true);
+    expect(requests.find(entry => entry.method === "PUT")?.authorization).toBeNull();
+  } finally {
+    gateway.stop();
+    await rm(cwd, { recursive: true, force: true });
+  }
+}, 60_000);

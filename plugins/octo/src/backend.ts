@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -21,11 +22,18 @@ interface BackendSnapshot {
   slug?: string;
 }
 
+export interface OctoCliScope {
+  readonly profile?: string;
+  readonly gateway: string;
+  readonly identity: Readonly<JsonRecord>;
+}
+
 export interface OctoDocument {
   readonly id: string;
   readonly type: "doc" | "html";
   readonly text: string;
   readonly version: string | number;
+  readonly scope: OctoCliScope;
   readonly backend: Readonly<BackendSnapshot>;
 }
 
@@ -85,6 +93,7 @@ export interface OctoCliEnvelope<T = unknown> {
 export interface OctoCliEnvironment {
   readonly values: Readonly<Record<string, string | undefined>>;
   readonly replaceOcto?: boolean;
+  readonly profile?: string;
 }
 
 export class OctoCliError extends Error {
@@ -203,8 +212,23 @@ export function runOctoCliEnvelope(
     }
   }
   const cliEnv = childEnv ?? process.env;
-  const identityArgs = cliEnv.OCTO_BOT_ID || cliEnv.OCTO_TOKEN || cliEnv.OCTO_BOT_TOKEN ||
-    cliEnv.OCTO_CREDENTIAL_MODE === "task" ? [] : ["--profile", "default"];
+  if (environment?.profile !== undefined) {
+    if (!environment.profile || environment.profile.trim() !== environment.profile || /[\u0000-\u001f\u007f]/.test(environment.profile)) {
+      reject(new OctoCliError("Invalid Octo CLI profile selector.", "rejected"));
+      return promise;
+    }
+    if (cliEnv.OCTO_CREDENTIAL_MODE === "task" || process.env.OCTO_CREDENTIAL_MODE === "task") {
+      reject(new OctoCliError("Explicit Octo profiles are unavailable in task credential mode.", "rejected"));
+      return promise;
+    }
+  }
+  if (environment?.profile !== undefined && childEnv) {
+    for (const key of ["OCTO_TOKEN", "OCTO_BOT_TOKEN", "OCTO_BOT_ID", "OCTO_TASK_TOKEN"]) delete childEnv[key];
+  }
+  const identityArgs = environment?.profile !== undefined
+    ? ["--profile", environment.profile]
+    : cliEnv.OCTO_BOT_ID || cliEnv.OCTO_TOKEN || cliEnv.OCTO_BOT_TOKEN ||
+      cliEnv.OCTO_CREDENTIAL_MODE === "task" ? [] : ["--profile", "default"];
   const retryArgs = args[0] === "loop" && mutation ? ["--no-retry"] : [];
   const child = spawn("octo-cli", [...identityArgs, ...args, ...retryArgs, "--format", "json"], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -302,8 +326,45 @@ export function runOctoCliEnvelope(
   return promise;
 }
 
-function runOctoCli(args: string[], input?: string, signal?: AbortSignal): Promise<unknown> {
-  return runOctoCliEnvelope(args, input, signal).then((envelope) => envelope.data);
+function runOctoCli(args: string[], input?: string, signal?: AbortSignal, environment?: OctoCliEnvironment): Promise<unknown> {
+  return runOctoCliEnvelope(args, input, signal, environment).then((envelope) => envelope.data);
+}
+ 
+async function resolveOctoCliScope(
+  profile?: string,
+  signal?: AbortSignal,
+  environment?: OctoCliEnvironment,
+): Promise<OctoCliScope | undefined> {
+  const selectedProfile = profile ?? environment?.profile;
+  if (profile !== undefined && environment?.profile !== undefined && profile !== environment.profile) {
+    throw new Error("The requested Octo profile conflicts with the CLI environment profile.");
+  }
+  const selectedEnvironment = selectedProfile === undefined
+    ? environment
+    : { values: environment?.values ?? {}, ...(environment?.replaceOcto ? { replaceOcto: true } : {}), profile: selectedProfile };
+  const envelope = await runOctoCliEnvelope(["config", "show"], undefined, signal, selectedEnvironment);
+  const configuration = requireRecord(envelope.data, "resolved CLI configuration");
+  const configuredGateway = configuration.api_base_url;
+  if (configuredGateway === undefined || configuredGateway === null || configuredGateway === "") return undefined;
+  if (typeof configuredGateway !== "string") throw new Error("octo-cli returned an invalid resolved API base URL");
+  let gateway: URL;
+  try {
+    gateway = new URL(configuredGateway);
+  } catch {
+    throw new Error("octo-cli returned an invalid resolved API base URL");
+  }
+  if ((gateway.protocol !== "http:" && gateway.protocol !== "https:") || gateway.origin === "null") {
+    throw new Error("octo-cli returned an invalid resolved API base URL");
+  }
+  return scopeFromEnvelope(envelope, selectedProfile, gateway.origin);
+}
+
+export async function resolveOctoCliGateway(
+  profile?: string,
+  signal?: AbortSignal,
+  environment?: OctoCliEnvironment,
+): Promise<string | undefined> {
+  return (await resolveOctoCliScope(profile, signal, environment))?.gateway;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -321,6 +382,30 @@ function requireString(value: unknown, description: string): string {
   }
   return value;
 }
+function cliEnvironment(profile?: string): OctoCliEnvironment | undefined {
+  return profile === undefined ? undefined : { values: {}, profile };
+}
+
+function scopeFromEnvelope(envelope: OctoCliEnvelope, profile: string | undefined, gateway: string): OctoCliScope {
+  const identity = requireRecord(envelope.identity, "resolved identity");
+  if (Object.keys(identity).length === 0) throw new Error("octo-cli returned an empty identity");
+  return immutable({
+    ...(profile === undefined ? {} : { profile }),
+    gateway,
+    identity: immutable({ ...identity }),
+  });
+}
+
+function assertSameScope(actual: OctoCliScope, expected: OctoCliScope): void {
+  if (
+    actual.profile !== expected.profile ||
+    actual.gateway !== expected.gateway ||
+    !isDeepStrictEqual(actual.identity, expected.identity)
+  ) {
+    throw new Error("The resolved Octo profile, gateway, or identity changed during the operation.");
+  }
+}
+
 
 function requirePositiveInteger(value: unknown, description: string): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
@@ -342,16 +427,26 @@ function snapshot(
   type: OctoDocument["type"],
   text: string,
   version: string | number,
+  scope: OctoCliScope,
   backend: BackendSnapshot,
 ): OctoDocument {
-  return immutable({ id, type, text, version, backend });
+  return immutable({ id, type, text, version, scope, backend });
 }
-export async function listDocuments(signal?: AbortSignal): Promise<{ total: number; items: unknown[] }> {
+export async function listDocuments(
+  signal?: AbortSignal,
+  profile?: string,
+): Promise<{ total: number; items: unknown[] }> {
   const items: unknown[] = [];
   let page = 1;
   let total: number;
+  const environment = cliEnvironment(profile);
   do {
-    const result = requireRecord(await runOctoCli(["docs", "list", "--page", String(page), "--pageSize", "100"], undefined, signal), "document list");
+    const result = requireRecord(await runOctoCli(
+      ["docs", "list", "--page", String(page), "--pageSize", "100"],
+      undefined,
+      signal,
+      environment,
+    ), "document list");
     if (typeof result.total !== "number" || !Number.isInteger(result.total) || result.total < 0 || !Array.isArray(result.items)) {
       throw new Error("octo-cli returned invalid document list pagination");
     }
@@ -364,35 +459,56 @@ export async function listDocuments(signal?: AbortSignal): Promise<{ total: numb
 }
 
 
-export async function readDocument(id: string, signal?: AbortSignal): Promise<OctoDocument> {
-  const metadata = requireRecord(await runOctoCli(["docs", "get", id], undefined, signal), "document metadata");
+export async function readDocument(
+  id: string,
+  signal?: AbortSignal,
+  profile?: string,
+): Promise<OctoDocument> {
+  const environment = cliEnvironment(profile);
+  const scope = await resolveOctoCliScope(profile, signal, environment);
+  if (!scope) throw new Error("octo-cli did not resolve an API gateway for the selected identity.");
+  const gateway = scope.gateway;
+  const metadataEnvelope = await runOctoCliEnvelope(["docs", "get", id], undefined, signal, environment);
+  assertSameScope(scopeFromEnvelope(metadataEnvelope, profile, gateway), scope);
+  const metadata = requireRecord(metadataEnvelope.data, "document metadata");
   const docType = metadata.docType;
 
   if (docType === "doc") {
-    const content = requireRecord(await runOctoCli(["docs", "content", "get", id], undefined, signal), "document content");
+    const contentEnvelope = await runOctoCliEnvelope(["docs", "content", "get", id], undefined, signal, environment);
+    assertSameScope(scopeFromEnvelope(contentEnvelope, profile, gateway), scope);
+    const content = requireRecord(contentEnvelope.data, "document content");
     const version = requireString(content.baseVersion, "document baseVersion");
     const sourceDocument = asProseMirrorNode(content.doc, "document body");
     if (sourceDocument.type !== "doc") throw new Error("Octo docs.content.get returned a body that is not a ProseMirror doc");
     const text = renderDocument(sourceDocument);
-    return snapshot(id, "doc", text, version, { sourceDocument });
+    const currentScope = await resolveOctoCliScope(profile, signal, environment);
+    if (!currentScope) throw new Error("octo-cli did not resolve an API gateway after reading the document.");
+    assertSameScope(currentScope, scope);
+    return snapshot(id, "doc", text, version, scope, { sourceDocument });
   }
 
   if (docType === "html") {
     const slug = requireString(metadata.octoDocSlug, "HTML document slug from docs.get metadata");
-    const source = requireRecord(await runOctoCli(["html", "source", slug], undefined, signal), "HTML source");
+    const sourceEnvelope = await runOctoCliEnvelope(["html", "source", slug], undefined, signal, environment);
+    assertSameScope(scopeFromEnvelope(sourceEnvelope, profile, gateway), scope);
+    const source = requireRecord(sourceEnvelope.data, "HTML source");
     const sourceSlug = requireString(source.slug, "HTML source slug");
     if (sourceSlug !== slug) throw new Error(`Octo HTML source returned slug ${sourceSlug} for metadata slug ${slug}`);
     const version = requirePositiveInteger(source.version, "HTML source version");
     const text = requireStringAllowEmpty(source.html, "HTML source");
-    return snapshot(id, "html", text, version, { slug });
+    const currentScope = await resolveOctoCliScope(profile, signal, environment);
+    if (!currentScope) throw new Error("octo-cli did not resolve an API gateway after reading the document.");
+    assertSameScope(currentScope, scope);
+    return snapshot(id, "html", text, version, scope, { slug });
   }
 
   throw new Error(`Unsupported Octo document type "${String(docType)}"; only doc and html documents are supported.`);
 }
 
 async function assertCurrentSnapshot(document: OctoDocument, signal?: AbortSignal): Promise<void> {
-  const current = await readDocument(document.id, signal);
+  const current = await readDocument(document.id, signal, document.scope.profile);
   throwIfAborted(signal);
+  assertSameScope(current.scope, document.scope);
   if (current.type !== document.type || current.version !== document.version || current.text !== document.text) {
     throw new Error("The Octo document snapshot is stale; read the latest version before writing.");
   }
@@ -425,9 +541,18 @@ function asProseMirrorNode(value: unknown, description: string): ProseMirrorNode
   return node;
 }
 
-export async function writeDocument(document: OctoDocument, text: string, signal?: AbortSignal): Promise<OctoDocument> {
+export async function writeDocument(
+  document: OctoDocument,
+  text: string,
+  signal?: AbortSignal,
+  profile?: string,
+): Promise<OctoDocument> {
   throwIfAborted(signal);
-  if (document.type === "html") return writeHtmlDocument(document, text, signal);
+  if (profile !== undefined && profile !== document.scope.profile) {
+    throw new Error("The selected Octo profile does not match the document snapshot; read the document with that profile before writing.");
+  }
+  const selectedProfile = document.scope.profile;
+  if (document.type === "html") return writeHtmlDocument(document, text, signal, selectedProfile);
   if (document.type !== "doc") throw new Error(`Unsupported Octo document type "${String(document.type)}"`);
 
   const sourceDocument = document.backend.sourceDocument;
@@ -456,27 +581,38 @@ export async function writeDocument(document: OctoDocument, text: string, signal
     .map((patch) => blockOperation(patch, sourceBlocks, targetBlocks));
   throwIfAborted(signal);
   const response = requireRecord(
-    await runOctoCli([
-      "docs",
-      "content",
-      "edit",
-      document.id,
-      "--base-version",
-      document.version,
-      "--data",
-      "@-",
-    ], JSON.stringify({ ops: operations }), signal),
+    (await runScopedDocumentMutation(
+      document,
+      [
+        "docs",
+        "content",
+        "edit",
+        document.id,
+        "--base-version",
+        document.version,
+        "--data",
+        "@-",
+      ],
+      JSON.stringify({ ops: operations }),
+      signal,
+      selectedProfile,
+    )).data,
     "document edit response",
   );
   const version = requireString(response.baseVersion, "updated document baseVersion");
   const updatedBlocks = applyPatches(sourceBlocks, targetBlocks, patches);
   const updatedDocument = { ...sourceDocument, content: updatedBlocks };
-  return snapshot(document.id, "doc", renderDocument(updatedDocument), version, {
+  return snapshot(document.id, "doc", renderDocument(updatedDocument), version, document.scope, {
     sourceDocument: updatedDocument,
   });
 }
 
-async function writeHtmlDocument(document: OctoDocument, text: string, signal?: AbortSignal): Promise<OctoDocument> {
+async function writeHtmlDocument(
+  document: OctoDocument,
+  text: string,
+  signal?: AbortSignal,
+  profile?: string,
+): Promise<OctoDocument> {
   const slug = document.backend.slug;
   if (typeof slug !== "string" || slug.length === 0) {
     throw new Error("The Octo HTML snapshot is missing its metadata-provided document slug.");
@@ -492,12 +628,13 @@ async function writeHtmlDocument(document: OctoDocument, text: string, signal?: 
   const version = document.version + 1;
   throwIfAborted(signal);
   const response = requireRecord(
-    await runOctoCli([
-      "html",
-      "publish",
-      "--data",
-      "@-",
-    ], JSON.stringify({ html: text, slug, version }), signal),
+    (await runScopedDocumentMutation(
+      document,
+      ["html", "publish", "--data", "@-"],
+      JSON.stringify({ html: text, slug, version }),
+      signal,
+      profile,
+    )).data,
     "HTML publish response",
   );
   const responseSlug = requireString(response.slug, "HTML publish slug");
@@ -506,7 +643,31 @@ async function writeHtmlDocument(document: OctoDocument, text: string, signal?: 
   if (publishedVersion !== version) {
     throw new Error(`Octo HTML publish returned version ${publishedVersion}; expected guarded version ${version}`);
   }
-  return snapshot(document.id, "html", text, publishedVersion, { slug });
+  return snapshot(document.id, "html", text, publishedVersion, document.scope, { slug });
+}
+
+async function runScopedDocumentMutation(
+  document: OctoDocument,
+  args: string[],
+  input: string,
+  signal: AbortSignal | undefined,
+  profile: string | undefined,
+): Promise<OctoCliEnvelope> {
+  const environment = cliEnvironment(profile);
+  const currentScope = await resolveOctoCliScope(profile, signal, environment);
+  if (!currentScope) throw new Error("octo-cli did not resolve an API gateway for the selected identity.");
+  assertSameScope(currentScope, document.scope);
+  const envelope = await runOctoCliEnvelope(args, input, signal, environment);
+  try {
+    assertSameScope(scopeFromEnvelope(envelope, profile, currentScope.gateway), document.scope);
+  } catch (error) {
+    const diagnostic = error instanceof Error ? error.message : String(error);
+    throw new OctoCliError(
+      `The Octo mutation was accepted by octo-cli, but its resolved profile, gateway, or identity differed from the approved document snapshot; verify remote state before retrying: ${diagnostic}`,
+      "unknown",
+    );
+  }
+  return envelope;
 }
 
 function contentOf(node: ProseMirrorNode): ProseMirrorNode[] {

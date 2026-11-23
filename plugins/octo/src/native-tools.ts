@@ -52,6 +52,8 @@ import {
   type LoopCommentSnapshot,
 } from "./loop-backend.ts";
 import { isRecord, listDocuments, readDocument, runOctoCliEnvelope, writeDocument, type OctoDocument } from "./backend.ts";
+import { createDriveFile, createMountedDocument, mountExistingDocument } from "./create-document.ts";
+import { getNativeHelp, type NativeHelpNamespace } from "./native-help.ts";
 
 const octoEnabled = lookup("octo.enabled") ?? register({
   id: "octo.enabled",
@@ -87,17 +89,30 @@ type OctoTarget = {
   originalBasePath: string;
   source: "octo" | "https";
   selector?: string;
+  profile?: string;
 };
 type LoopRoute =
-  | { kind: "workspaces"; canonicalPath: string }
-  | { kind: "tasks"; workspaceId: string; canonicalPath: string }
-  | { kind: "task"; workspaceId: string; taskId: string; canonicalPath: string }
-  | { kind: "comments"; workspaceId: string; taskId: string; canonicalPath: string }
-  | { kind: "comment"; workspaceId: string; taskId: string; commentId: string; canonicalPath: string; selector?: string }
-  | { kind: "create"; workspaceId: string; taskId: string; canonicalPath: string }
-  | { kind: "reply"; workspaceId: string; taskId: string; parentCommentId: string; canonicalPath: string };
+  | { kind: "workspaces"; canonicalPath: string; profile?: string }
+  | { kind: "tasks"; workspaceId: string; canonicalPath: string; profile?: string }
+  | { kind: "task"; workspaceId: string; taskId: string; canonicalPath: string; profile?: string }
+  | { kind: "comments"; workspaceId: string; taskId: string; canonicalPath: string; profile?: string }
+  | { kind: "comment"; workspaceId: string; taskId: string; commentId: string; canonicalPath: string; selector?: string; profile?: string }
+  | { kind: "create"; workspaceId: string; taskId: string; canonicalPath: string; profile?: string }
+  | { kind: "reply"; workspaceId: string; taskId: string; parentCommentId: string; canonicalPath: string; profile?: string };
 type ParsedLoopPath =
   | { kind: "loop"; route: LoopRoute }
+  | { kind: "other" }
+  | { kind: "invalid"; message: string };
+type ParsedProfileUrl =
+  | { kind: "ok"; path: string; profile?: string; rawQuery: string }
+  | { kind: "invalid"; message: string };
+type DriveRoute =
+  | { kind: "list"; args: string[]; canonicalPath: string; profile?: string }
+  | { kind: "document"; spaceId: string; parentId: string; title: string; canonicalPath: string; profile?: string }
+  | { kind: "mount"; spaceId: string; parentId: string; documentId: string; canonicalPath: string; profile?: string }
+  | { kind: "file"; spaceId: string; parentId: string; name: string; canonicalPath: string; profile?: string };
+type ParsedDrivePath =
+  | { kind: "drive"; route: DriveRoute }
   | { kind: "other" }
   | { kind: "invalid"; message: string };
 type LoopPreparedCall = {
@@ -319,6 +334,69 @@ type OctoSessionState = {
   pendingWrites: Set<Promise<void>>;
   rootPromise?: Promise<string>;
 };
+function documentScopeKey(document: OctoDocument): string {
+  return JSON.stringify([
+    document.id,
+    document.scope.profile ?? null,
+    document.scope.gateway,
+    toolArgsFingerprint(document.scope.identity),
+  ]);
+}
+
+function findDocumentSnapshot(
+  snapshots: ReadonlyMap<string, OctoDocument>,
+  id: string,
+  profile: string | undefined,
+): { key: string; document: OctoDocument } | undefined {
+  let match: { key: string; document: OctoDocument } | undefined;
+  for (const [key, document] of snapshots) {
+    if (document.id !== id || document.scope.profile !== profile) continue;
+    if (match) {
+      throw new Error("Multiple Octo document snapshots match this URL profile; read it again to select a single identity scope.");
+    }
+    match = { key, document };
+  }
+  return match;
+}
+
+function loopCommentKey(
+  workspaceId: string,
+  taskId: string,
+  commentId: string,
+  profile?: string,
+  gateway?: string,
+  identity?: LoopCommentSnapshot["identity"],
+): string {
+  return [
+    workspaceId,
+    taskId,
+    commentId,
+    profile ?? "<implicit-profile>",
+    gateway ?? "<unresolved-gateway>",
+    identity ? toolArgsFingerprint(identity) : "<unresolved-identity>",
+  ].join("\u0000");
+}
+
+function findLoopSnapshot(
+  snapshots: ReadonlyMap<string, LoopCommentSnapshot>,
+  workspaceId: string,
+  taskId: string,
+  commentId: string,
+  profile?: string,
+): { key: string; snapshot: LoopCommentSnapshot } | undefined {
+  let match: { key: string; snapshot: LoopCommentSnapshot } | undefined;
+  for (const [key, snapshot] of snapshots) {
+    if (
+      snapshot.workspaceId !== workspaceId ||
+      snapshot.taskId !== taskId ||
+      snapshot.commentId !== commentId ||
+      snapshot.profile !== profile
+    ) continue;
+    if (match) return undefined;
+    match = { key, snapshot };
+  }
+  return match;
+}
 type StreamBranch = "pending" | "native" | "remote" | "unsupported";
 type RemoteEditOpen = { native: EditSession; resolveContext: ResolveContext; argsJson?: string };
 type EditStreamState = {
@@ -441,46 +519,238 @@ function decodeDocumentId(id: string): string | undefined {
     return undefined;
   }
 }
-function isDocsRoot(path: string): boolean {
-  return /^octo:\/\/docs\/?$/i.test(path);
+function parseProfileUrl(rawPath: string): ParsedProfileUrl {
+  if (rawPath.includes("#")) return { kind: "invalid", message: `Octo native URLs do not support fragments: '${rawPath}'` };
+  const queryIndex = rawPath.indexOf("?");
+  const path = queryIndex < 0 ? rawPath : rawPath.slice(0, queryIndex);
+  if (queryIndex < 0) return { kind: "ok", path, rawQuery: "" };
+  const rawQuery = rawPath.slice(queryIndex + 1);
+  const entries = [...new URLSearchParams(rawQuery)];
+  if (entries.length !== 1 || entries[0]?.[0] !== "profile") {
+    return { kind: "invalid", message: `Octo native URLs accept only one '?profile=<name>' query parameter: '${rawPath}'` };
+  }
+  const profile = entries[0][1];
+  if (!profile || profile.trim() !== profile || /[\u0000-\u001f\u007f]/.test(profile)) {
+    return { kind: "invalid", message: `Invalid Octo CLI profile selector in '${rawPath}'` };
+  }
+  return { kind: "ok", path, profile, rawQuery };
 }
 
-function driveListArgs(rawPath: string): string[] | undefined {
-  if (!/^octo:\/\/drive(?=\/|$)/i.test(rawPath)) return undefined;
-  const segments = rawPath.slice("octo://drive".length).split("/").slice(1);
-  if (segments.length === 0 || segments.length === 1 && segments[0] === "") return ["drive", "space", "list"];
-  if (segments[0] === "spaces" && (segments.length === 1 || segments.length === 2 && segments[1] === "")) return ["drive", "space", "list"];
-  if (segments[0] !== "spaces" || !segments[1]) throw new Error(`Unsupported Octo Drive list path '${rawPath}'`);
-  const spaceId = decodeURIComponent(segments[1]);
+function profileSuffix(profile: string | undefined): string {
+  return profile === undefined ? "" : `?profile=${encodeURIComponent(profile)}`;
+}
+type ParsedHelpPath =
+  | { kind: "help"; namespace?: NativeHelpNamespace; canonicalPath: string }
+  | { kind: "invalid"; message: string }
+  | { kind: "other" };
+
+function parseHelpPath(rawPath: string): ParsedHelpPath {
+  const nativePath = rawPath.split(/[?#]/, 1)[0]!;
+  const matches = /^octo:\/\/(?:_help|docs\/_help|drive\/_help|loop\/_help)(?:\/([^/?#]+))?\/?$/i.exec(nativePath);
+  if (!matches) return { kind: "other" };
+  const parsedUrl = parseProfileUrl(rawPath);
+  if (parsedUrl.kind === "invalid") return { kind: "invalid", message: parsedUrl.message };
+  if (parsedUrl.profile !== undefined) {
+    return { kind: "invalid", message: "Local Octo help URLs do not accept a profile selector" };
+  }
+  const normalizedPath = parsedUrl.path.toLowerCase().replace(/\/+$/, "");
+  const namespaceSuffix = matches[1]?.toLowerCase();
+  if (namespaceSuffix && namespaceSuffix !== "docs" && namespaceSuffix !== "drive" && namespaceSuffix !== "loop") {
+    return { kind: "invalid", message: `Unsupported Octo help namespace '${matches[1]}'` };
+  }
+  if (normalizedPath.startsWith("octo://docs/_help")) return { kind: "help", namespace: "docs", canonicalPath: "octo://_help/docs" };
+  if (normalizedPath.startsWith("octo://drive/_help")) return { kind: "help", namespace: "drive", canonicalPath: "octo://_help/drive" };
+  if (normalizedPath.startsWith("octo://loop/_help")) return { kind: "help", namespace: "loop", canonicalPath: "octo://_help/loop" };
+  return {
+    kind: "help",
+    ...(namespaceSuffix ? { namespace: namespaceSuffix as NativeHelpNamespace } : {}),
+    canonicalPath: namespaceSuffix ? `octo://_help/${namespaceSuffix}` : "octo://_help",
+  };
+}
+
+function nativeHelpText(namespace?: NativeHelpNamespace): string {
+  if (namespace) return getNativeHelp(namespace);
+  return (["docs", "drive", "loop"] as const)
+    .map(section => `# ${section[0].toUpperCase()}${section.slice(1)}\n\n${getNativeHelp(section)}`)
+    .join("\n\n");
+}
+
+
+function cliEnvironmentForProfile(profile?: string): { values: Record<string, never>; profile: string } | undefined {
+  return profile === undefined ? undefined : { values: {}, profile };
+}
+
+function safeIdentitySummary(
+  identity: unknown,
+  profile?: string,
+  gateway?: string,
+): { profile?: string; gateway?: string; identity: Record<string, string | number | boolean> } {
+  const safe: Record<string, string | number | boolean> = {};
+  if (isRecord(identity)) {
+    for (const key of ["type", "id", "name", "robot_id", "bot_kind", "source", "user_id", "bot_id", "tenant_id", "org_id"]) {
+      const value = identity[key];
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+        safe[key] = value;
+      }
+    }
+  }
+  return {
+    ...(profile !== undefined ? { profile } : {}),
+    ...(gateway !== undefined ? { gateway } : {}),
+    identity: safe,
+  };
+}
+
+function canonicalDocumentPath(document: OctoDocument): string {
+  return `octo://docs/${encodeURIComponent(document.id)}${profileSuffix(document.scope.profile)}`;
+}
+function isDocsRoot(path: string): boolean {
+  const parsed = parseProfileUrl(path);
+  return parsed.kind === "ok" && /^octo:\/\/docs\/?$/i.test(parsed.path);
+}
+
+function parseDrivePath(rawPath: string): ParsedDrivePath {
+  if (!/^octo:\/\/drive(?=\/|$)/i.test(rawPath)) return { kind: "other" };
+  const parsedUrl = parseProfileUrl(rawPath);
+  if (parsedUrl.kind === "invalid") return { kind: "invalid", message: parsedUrl.message };
+  const profile = parsedUrl.profile;
+  const rest = parsedUrl.path.slice("octo://drive".length);
+  const segments = rest === "" || rest === "/" ? [] : rest.slice(1).split("/");
+  const withProfile = (path: string): string => `${path}${profileSuffix(profile)}`;
+  if (segments.length === 0 || segments.length === 1 && segments[0] === "spaces" ||
+      segments.length === 2 && segments[0] === "spaces" && segments[1] === "") {
+    return {
+      kind: "drive",
+      route: {
+        kind: "list",
+        args: ["drive", "space", "list"],
+        canonicalPath: withProfile("octo://drive/spaces"),
+        ...(profile !== undefined ? { profile } : {}),
+      },
+    };
+  }
+  if (segments[0] !== "spaces" || !segments[1]) {
+    return { kind: "invalid", message: `Unsupported Octo Drive path '${rawPath}'` };
+  }
+  let spaceId: string;
+  try {
+    spaceId = decodeURIComponent(segments[1]);
+  } catch {
+    return { kind: "invalid", message: `Invalid URI-encoded Drive space ID in '${rawPath}'` };
+  }
+  if (!spaceId) return { kind: "invalid", message: `Invalid Drive space ID in '${rawPath}'` };
   if (segments.length === 2 || segments.length === 3 && segments[2] === "") {
-    return ["drive", "browse", "--space-id", spaceId, "--parent-id", "0"];
+    return {
+      kind: "drive",
+      route: {
+        kind: "list",
+        args: ["drive", "browse", "--space-id", spaceId, "--parent-id", "0"],
+        canonicalPath: withProfile(`octo://drive/spaces/${encodeURIComponent(spaceId)}`),
+        ...(profile !== undefined ? { profile } : {}),
+      },
+    };
   }
-  if ((segments.length === 4 || segments.length === 5 && segments[4] === "") && segments[2] === "folders" && /^\d+$/.test(segments[3])) {
-    return ["drive", "browse", "--space-id", spaceId, "--parent-id", segments[3]];
+  if (segments[2] !== "folders" || !/^\d+$/.test(segments[3] ?? "")) {
+    return { kind: "invalid", message: `Unsupported Octo Drive path '${rawPath}'` };
   }
-  throw new Error(`Unsupported Octo Drive list path '${rawPath}'`);
+  const parentId = segments[3]!;
+  if (segments.length === 4 || segments.length === 5 && segments[4] === "") {
+    return {
+      kind: "drive",
+      route: {
+        kind: "list",
+        args: ["drive", "browse", "--space-id", spaceId, "--parent-id", parentId],
+        canonicalPath: withProfile(`octo://drive/spaces/${encodeURIComponent(spaceId)}/folders/${parentId}`),
+        ...(profile !== undefined ? { profile } : {}),
+      },
+    };
+  }
+  if (segments.length !== 6 || !segments[5]) {
+    return { kind: "invalid", message: `Unsupported Octo Drive path '${rawPath}'` };
+  }
+  let name: string;
+  try {
+    name = decodeURIComponent(segments[5]!);
+  } catch {
+    return { kind: "invalid", message: `Invalid URI-encoded Drive name in '${rawPath}'` };
+  }
+  if (!name || /[\u0000-\u001f\u007f]/.test(name)) {
+    return { kind: "invalid", message: `Invalid Drive name in '${rawPath}'` };
+  }
+  if (segments[4] === "mounts") {
+    const documentId = decodeDocumentId(segments[5]!);
+    if (!documentId || /[\u0000-\u001f\u007f]/.test(documentId)) {
+      return { kind: "invalid", message: `Invalid Octo document ID in '${rawPath}'` };
+    }
+    return {
+      kind: "drive",
+      route: {
+        kind: "mount",
+        spaceId,
+        parentId,
+        documentId,
+        canonicalPath: withProfile(`octo://drive/spaces/${encodeURIComponent(spaceId)}/folders/${parentId}/mounts/${encodeURIComponent(documentId)}`),
+        ...(profile !== undefined ? { profile } : {}),
+      },
+    };
+  }
+  if (segments[4] === "documents") {
+    return {
+      kind: "drive",
+      route: {
+        kind: "document",
+        spaceId,
+        parentId,
+        title: name,
+        canonicalPath: withProfile(`octo://drive/spaces/${encodeURIComponent(spaceId)}/folders/${parentId}/documents/${encodeURIComponent(name)}`),
+        ...(profile !== undefined ? { profile } : {}),
+      },
+    };
+  }
+  if (segments[4] === "files") {
+    return {
+      kind: "drive",
+      route: {
+        kind: "file",
+        spaceId,
+        parentId,
+        name,
+        canonicalPath: withProfile(`octo://drive/spaces/${encodeURIComponent(spaceId)}/folders/${parentId}/files/${encodeURIComponent(name)}`),
+        ...(profile !== undefined ? { profile } : {}),
+      },
+    };
+  }
+  return { kind: "invalid", message: `Unsupported Octo Drive path '${rawPath}'` };
 }
 
 
 function parseDocumentPath(rawPath: string): ParsedDocumentPath {
-  const httpPrefix = HTTP_OCTO_PREFIX.exec(rawPath);
-  const isOcto = OCTO_SCHEME_PREFIX.test(rawPath);
+  const source: OctoTarget["source"] = OCTO_SCHEME_PREFIX.test(rawPath) ? "octo" : "https";
+  const parsedUrl = parseProfileUrl(rawPath);
+  if (parsedUrl.kind === "invalid") {
+    if (source === "octo" || HTTP_OCTO_PREFIX.test(rawPath)) {
+      return { kind: "invalid", source, message: parsedUrl.message };
+    }
+    return { kind: "other" };
+  }
+  const urlPath = parsedUrl.path;
+  const httpPrefix = HTTP_OCTO_PREFIX.exec(urlPath);
+  const isOcto = OCTO_SCHEME_PREFIX.test(urlPath);
   if (!isOcto && !httpPrefix) return { kind: "other" };
-  const source: OctoTarget["source"] = isOcto ? "octo" : "https";
   let prefixLength: number;
 
   if (isOcto) {
-    if (!/^octo:\/\//i.test(rawPath)) {
+    if (!/^octo:\/\//i.test(urlPath)) {
       return { kind: "invalid", source, message: `Unsupported Octo path '${rawPath}'; use octo://docs/<docId>` };
     }
-    const rest = rawPath.slice("octo://".length);
+    const rest = urlPath.slice("octo://".length);
     const separator = rest.indexOf("/");
     const authority = separator < 0 ? rest : rest.slice(0, separator);
     if (!authority) return { kind: "invalid", source, message: `Invalid Octo Docs path '${rawPath}'; use octo://docs/<docId>` };
 
     const namespace = authority.toLowerCase();
     if (namespace !== "docs") {
-      if (namespace === "loop" || namespace === "drive" || separator >= 0) return { kind: "other" };
+      if (namespace === "loop" || namespace === "drive" || namespace === "_help" || separator >= 0) return { kind: "other" };
       return {
         kind: "invalid",
         source,
@@ -495,23 +765,25 @@ function parseDocumentPath(rawPath: string): ParsedDocumentPath {
     prefixLength = httpPrefix![0].length;
   }
 
-  const part = rawPath.slice(prefixLength);
+  const part = urlPath.slice(prefixLength);
   const split = splitIdSelector(part);
   if ("error" in split) return { kind: "invalid", source, message: `${split.error}: '${rawPath}'` };
   const id = decodeDocumentId(split.id);
   if (!id) return { kind: "invalid", source, message: `Invalid Octo document ID in '${rawPath}'` };
-  const originalBasePath = rawPath.slice(0, prefixLength + split.id.length);
-  const canonicalBasePath = `octo://docs/${encodeURIComponent(id)}`;
+  const query = profileSuffix(parsedUrl.profile);
+  const originalBasePath = `${urlPath.slice(0, prefixLength + split.id.length)}${parsedUrl.rawQuery ? `?${parsedUrl.rawQuery}` : ""}`;
+  const canonicalBasePath = `octo://docs/${encodeURIComponent(id)}${query}`;
   return {
     kind: "octo",
     target: {
       id,
       canonicalBasePath,
-      canonicalPath: `${canonicalBasePath}${split.selector ? `:${split.selector}` : ""}`,
+      canonicalPath: `octo://docs/${encodeURIComponent(id)}${split.selector ? `:${split.selector}` : ""}${query}`,
       originalPath: rawPath,
       originalBasePath,
       source,
       ...(split.selector ? { selector: split.selector } : {}),
+      ...(parsedUrl.profile !== undefined ? { profile: parsedUrl.profile } : {}),
     },
   };
 }
@@ -519,13 +791,16 @@ const LOOP_UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 function parseLoopPath(rawPath: string): ParsedLoopPath {
   if (!/^octo:\/\/loop(?=\/|$)/i.test(rawPath)) return { kind: "other" };
-  const prefix = /^octo:\/\/loop/i.exec(rawPath)![0];
-  const rest = rawPath.slice(prefix.length);
-  if (rest.includes("?") || rest.includes("#")) {
-    return { kind: "invalid", message: `Loop paths do not support query or fragment components: '${rawPath}'` };
-  }
+  const parsedUrl = parseProfileUrl(rawPath);
+  if (parsedUrl.kind === "invalid") return { kind: "invalid", message: parsedUrl.message };
+  const profile = parsedUrl.profile;
+  const withProfile = (path: string): string => `${path}${profileSuffix(profile)}`;
+  const routeProfile = profile === undefined ? {} : { profile };
+  const path = parsedUrl.path;
+  const prefix = /^octo:\/\/loop/i.exec(path)![0];
+  const rest = path.slice(prefix.length);
   if (rest === "" || rest === "/") {
-    return { kind: "loop", route: { kind: "workspaces", canonicalPath: "octo://loop/workspaces" } };
+    return { kind: "loop", route: { kind: "workspaces", canonicalPath: withProfile("octo://loop/workspaces"), ...routeProfile } };
   }
   if (!rest.startsWith("/")) {
     return { kind: "invalid", message: `Invalid Loop URI '${rawPath}'` };
@@ -554,27 +829,27 @@ function parseLoopPath(rawPath: string): ParsedLoopPath {
     message: `Unsupported Loop URI '${rawPath}'; use an explicit workspace, task, and supported resource path`,
   });
   if (segments.length === 1 && segments[0] === "workspaces") {
-    return { kind: "loop", route: { kind: "workspaces", canonicalPath: "octo://loop/workspaces" } };
+    return { kind: "loop", route: { kind: "workspaces", canonicalPath: withProfile("octo://loop/workspaces"), ...routeProfile } };
   }
   if (segments[0] !== "workspaces" || !LOOP_UUID_PATTERN.test(segments[1] ?? "")) return fail();
   const workspaceId = segments[1]!;
   const workspacePath = `octo://loop/workspaces/${encodeURIComponent(workspaceId)}`;
   if (segments.length === 3 && segments[2] === "tasks") {
-    return { kind: "loop", route: { kind: "tasks", workspaceId, canonicalPath: `${workspacePath}/tasks` } };
+    return { kind: "loop", route: { kind: "tasks", workspaceId, canonicalPath: withProfile(`${workspacePath}/tasks`), ...routeProfile } };
   }
   if (segments[2] !== "tasks" || !LOOP_UUID_PATTERN.test(segments[3] ?? "")) return fail();
   const taskId = segments[3]!;
   const taskPath = `${workspacePath}/tasks/${encodeURIComponent(taskId)}`;
   if (segments.length === 4) {
-    return { kind: "loop", route: { kind: "task", workspaceId, taskId, canonicalPath: taskPath } };
+    return { kind: "loop", route: { kind: "task", workspaceId, taskId, canonicalPath: withProfile(taskPath), ...routeProfile } };
   }
   if (segments[4] !== "comments") return fail();
   const commentsPath = `${taskPath}/comments`;
   if (segments.length === 5) {
-    return { kind: "loop", route: { kind: "comments", workspaceId, taskId, canonicalPath: commentsPath } };
+    return { kind: "loop", route: { kind: "comments", workspaceId, taskId, canonicalPath: withProfile(commentsPath), ...routeProfile } };
   }
   if (segments.length === 6 && segments[5] === "new") {
-    return { kind: "loop", route: { kind: "create", workspaceId, taskId, canonicalPath: `${commentsPath}/new` } };
+    return { kind: "loop", route: { kind: "create", workspaceId, taskId, canonicalPath: withProfile(`${commentsPath}/new`), ...routeProfile } };
   }
   if (segments.length === 6 || segments.length === 7 && segments[6] === "replies" ||
       segments.length === 8 && segments[6] === "replies" && segments[7] === "new") {
@@ -591,24 +866,22 @@ function parseLoopPath(rawPath: string): ParsedLoopPath {
           workspaceId,
           taskId,
           commentId,
-          canonicalPath: commentPath,
+          canonicalPath: withProfile(commentPath),
           ...(split.selector ? { selector: split.selector } : {}),
+          ...routeProfile,
         },
       };
     }
     if (segments.length === 8) {
       return {
         kind: "loop",
-        route: { kind: "reply", workspaceId, taskId, parentCommentId: commentId, canonicalPath: `${commentPath}/replies/new` },
+        route: { kind: "reply", workspaceId, taskId, parentCommentId: commentId, canonicalPath: withProfile(`${commentPath}/replies/new`), ...routeProfile },
       };
     }
   }
   return fail();
 }
 
-function loopCommentKey(workspaceId: string, taskId: string, commentId: string): string {
-  return `${workspaceId}\0${taskId}\0${commentId}`;
-}
 
 const LOOP_ACP_PROMPT_MARKER = "__ompLoopAcpPrompt";
 
@@ -1189,15 +1462,16 @@ class OctoNativeRuntime {
 
   async pathFor(state: OctoSessionState, document: OctoDocument, ref: GenerationRef, signal?: AbortSignal): Promise<string> {
     this.assertRefCurrent(ref, signal);
-    const oldPath = state.filesById.get(document.id);
+    const key = documentScopeKey(document);
+    const oldPath = state.filesById.get(key);
     const extension = document.type === "html" ? ".html" : ".md";
     if (oldPath && path.extname(oldPath) === extension) return oldPath;
     state.rootPromise ??= mkdtemp(path.join(os.tmpdir(), "omp-octo-native-")).then(root => realpath(root).catch(() => root));
     const root = await state.rootPromise;
     this.assertRefCurrent(ref, signal);
-    const filePath = canonicalExistingPath(path.join(root, `${encodeURIComponent(document.id)}${extension}`));
-    state.filesById.set(document.id, filePath);
-    for (const alias of filePathAliases(filePath)) state.idsByFile.set(alias, document.id);
+    const filePath = canonicalExistingPath(path.join(root, `${encodeURIComponent(document.id)}-${randomUUID()}${extension}`));
+    state.filesById.set(key, filePath);
+    for (const alias of filePathAliases(filePath)) state.idsByFile.set(alias, key);
     return filePath;
   }
   async recordLoopComment(
@@ -1206,13 +1480,20 @@ class OctoNativeRuntime {
     lease: OperationLease,
   ): Promise<string> {
     this.assertCurrent(lease);
-    const key = loopCommentKey(snapshot.workspaceId, snapshot.taskId, snapshot.commentId);
+    const key = loopCommentKey(
+      snapshot.workspaceId,
+      snapshot.taskId,
+      snapshot.commentId,
+      snapshot.profile,
+      snapshot.gateway,
+      snapshot.identity,
+    );
     let filePath = state.loopFiles.get(key);
     if (!filePath) {
       state.rootPromise ??= mkdtemp(path.join(os.tmpdir(), "omp-octo-native-")).then(root => realpath(root).catch(() => root));
       const root = await state.rootPromise;
       this.assertCurrent(lease);
-      filePath = canonicalExistingPath(path.join(root, `loop-${snapshot.workspaceId}-${snapshot.taskId}-${snapshot.commentId}.md`));
+      filePath = canonicalExistingPath(path.join(root, `loop-${randomUUID()}.md`));
       state.loopFiles.set(key, filePath);
     }
     await this.#writeFile(state, filePath, snapshot.comment.content, lease);
@@ -1222,11 +1503,17 @@ class OctoNativeRuntime {
     return filePath;
   }
 
-  loopSnapshotFor(session: ToolSession, workspaceId: string, taskId: string, commentId: string): LoopCommentSnapshot | undefined {
+  loopSnapshotFor(
+    session: ToolSession,
+    workspaceId: string,
+    taskId: string,
+    commentId: string,
+    profile?: string,
+  ): LoopCommentSnapshot | undefined {
     const state = this.#toolStates.get(session);
-    const key = loopCommentKey(workspaceId, taskId, commentId);
-    const snapshot = state?.loopComments.get(key);
-    return snapshot;
+    return state
+      ? findLoopSnapshot(state.loopComments, workspaceId, taskId, commentId, profile)?.snapshot
+      : undefined;
   }
 
   async loopFileFor(
@@ -1236,20 +1523,20 @@ class OctoNativeRuntime {
     commentId: string,
     ref: GenerationRef,
     signal?: AbortSignal,
+    profile?: string,
   ): Promise<string | undefined> {
     const state = await this.sessionState(session, ref, signal);
-    const key = loopCommentKey(workspaceId, taskId, commentId);
-    const filePath = state.loopFiles.get(key);
-    return filePath;
+    const match = findLoopSnapshot(state.loopComments, workspaceId, taskId, commentId, profile);
+    return match ? state.loopFiles.get(match.key) : undefined;
   }
-
 
   async recordRead(state: OctoSessionState, document: OctoDocument, lease: OperationLease): Promise<string> {
     const filePath = await this.pathFor(state, document, lease, lease.signal);
     await this.#writeFile(state, filePath, document.text, lease);
     this.assertCurrent(lease);
-    state.documents.set(document.id, document);
-    state.readDocuments.set(document.id, document);
+    const key = documentScopeKey(document);
+    state.documents.set(key, document);
+    state.readDocuments.set(key, document);
     return filePath;
   }
 
@@ -1257,8 +1544,9 @@ class OctoNativeRuntime {
     const filePath = await this.pathFor(state, document, lease, lease.signal);
     await this.#writeFile(state, filePath, document.text, lease);
     this.assertCurrent(lease);
-    state.documents.set(document.id, document);
-    state.readDocuments.delete(document.id);
+    const key = documentScopeKey(document);
+    state.documents.set(key, document);
+    state.readDocuments.delete(key);
     for (const alias of filePathAliases(filePath)) getEditStore(state.session).invalidate(alias);
     return filePath;
   }
@@ -1267,12 +1555,12 @@ class OctoNativeRuntime {
     const filePath = await this.pathFor(state, document, lease, lease.signal);
     await this.#writeFile(state, filePath, document.text, lease);
     this.assertCurrent(lease);
-    state.documents.set(document.id, document);
-    state.readDocuments.delete(document.id);
+    const key = documentScopeKey(document);
+    state.documents.set(key, document);
+    state.readDocuments.delete(key);
     for (const alias of filePathAliases(filePath)) getEditStore(state.session).invalidate(alias);
     return filePath;
   }
-
   async #writeFile(state: OctoSessionState, filePath: string, text: string, lease: OperationLease): Promise<void> {
     this.assertCurrent(lease);
     const pending = writeFile(filePath, text, { encoding: "utf8", signal: lease.signal });
@@ -1546,31 +1834,37 @@ async function resolveLoopResource(
 ): Promise<InternalResource> {
   switch (route.kind) {
     case "workspaces": {
-      const result = await readLoopWorkspaces(lease.signal);
+      const result = await readLoopWorkspaces(lease.signal, route.profile);
       runtime.assertCurrent(lease);
       const content = JSON.stringify(result.data, null, 2);
       return { url: route.canonicalPath, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
     }
     case "tasks": {
-      const result = await readLoopTasks(route.workspaceId, lease.signal);
+      const result = await readLoopTasks(route.workspaceId, lease.signal, route.profile);
       runtime.assertCurrent(lease);
       const content = JSON.stringify(result.data, null, 2);
       return { url: route.canonicalPath, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
     }
     case "task": {
-      const result = await readLoopTask(route.workspaceId, route.taskId, lease.signal);
+      const result = await readLoopTask(route.workspaceId, route.taskId, lease.signal, route.profile);
       runtime.assertCurrent(lease);
       const content = JSON.stringify(result.data, null, 2);
       return { url: route.canonicalPath, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
     }
     case "comments": {
-      const result = await readLoopComments(route.workspaceId, route.taskId, lease.signal);
+      const result = await readLoopComments(route.workspaceId, route.taskId, lease.signal, route.profile);
       runtime.assertCurrent(lease);
       const content = JSON.stringify(result.data, null, 2);
       return { url: route.canonicalPath, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
     }
     case "comment": {
-      const snapshot = await readLoopComment(route.workspaceId, route.taskId, route.commentId, lease.signal);
+      const snapshot = await readLoopComment(
+        route.workspaceId,
+        route.taskId,
+        route.commentId,
+        lease.signal,
+        route.profile,
+      );
       runtime.assertCurrent(lease);
       const state = await runtime.sessionState(session, lease);
       const sourcePath = await runtime.recordLoopComment(state, snapshot, lease);
@@ -1600,13 +1894,27 @@ const octoProtocol: ProtocolHandler = {
       payload: "text",
       scope: "workspace",
       tier: (url, _content, session) => {
-        if (isDocsRoot(url.rawHref ?? url.href)) {
+        const rawPath = url.rawHref ?? url.href;
+        const help = parseHelpPath(rawPath);
+        if (help.kind !== "other") {
+          return { tier: "write", policy: "deny", reason: "Native Octo help is local and read-only" };
+        }
+        if (isDocsRoot(rawPath)) {
           return { tier: "write", policy: "deny", reason: "The Octo document list is read-only" };
         }
-        if (/^octo:\/\/drive(?=\/|$)/i.test(url.rawHref ?? url.href)) {
-          return { tier: "write", policy: "deny", reason: "Octo Drive listings are read-only" };
+        const drive = parseDrivePath(rawPath);
+        if (drive.kind === "invalid") {
+          return { tier: "write", policy: "deny", reason: drive.message };
         }
-        const parsed = parseLoopPath(url.rawHref ?? url.href);
+        if (drive.kind === "drive") {
+          if (drive.route.kind === "list") {
+            return { tier: "write", policy: "deny", reason: "Octo Drive listings are read-only" };
+          }
+          return session && runtime.isActive(session)
+            ? { tier: "write", policy: "prompt", reason: "Creating a Drive document or file changes shared content and requires explicit approval" }
+            : { tier: "write", policy: "deny", reason: "Octo tools are not active for this session" };
+        }
+        const parsed = parseLoopPath(rawPath);
         if (parsed.kind === "invalid") {
           return { tier: "write", policy: "deny", reason: parsed.message };
         }
@@ -1625,6 +1933,19 @@ const octoProtocol: ProtocolHandler = {
     },
   },
   async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+    const rawPath = url.rawHref ?? url.href;
+    const help = parseHelpPath(rawPath);
+    if (help.kind === "invalid") throw new Error(help.message);
+    if (help.kind === "help") {
+      const content = nativeHelpText(help.namespace);
+      return {
+        url: help.canonicalPath,
+        content,
+        contentType: "text/markdown",
+        size: Buffer.byteLength(content, "utf8"),
+        immutable: true,
+      };
+    }
     const session = context?.session;
     if (!session) throw new Error("Octo read requires an active tool session");
     let lease = runtime.operationForSignal(session, context?.signal);
@@ -1633,25 +1954,47 @@ const octoProtocol: ProtocolHandler = {
     try {
       runtime.assertCurrent(lease);
       const state = await runtime.sessionState(session, lease);
-      const loop = parseLoopPath(url.rawHref ?? url.href);
+      const loop = parseLoopPath(rawPath);
       if (loop.kind === "invalid") throw new Error(loop.message);
       if (loop.kind === "loop") return await resolveLoopResource(loop.route, session, lease);
-      if (isDocsRoot(url.rawHref ?? url.href)) {
-        const listing = await listDocuments(lease.signal);
+      const docsRoot = parseProfileUrl(rawPath);
+      if (docsRoot.kind === "ok" && /^octo:\/\/docs\/?$/i.test(docsRoot.path)) {
+        const listing = await listDocuments(lease.signal, docsRoot.profile);
         runtime.assertCurrent(lease);
         const content = JSON.stringify(listing, null, 2);
-        return { url: "octo://docs/", content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
+        return {
+          url: `octo://docs/${profileSuffix(docsRoot.profile)}`,
+          content,
+          contentType: "application/json",
+          size: Buffer.byteLength(content),
+          immutable: false,
+        };
       }
-      const driveArgs = driveListArgs(url.rawHref ?? url.href);
-      if (driveArgs) {
-        const listing = await runOctoCliEnvelope(driveArgs, undefined, lease.signal);
+      const drive = parseDrivePath(rawPath);
+      if (drive.kind === "invalid") throw new Error(drive.message);
+      if (drive.kind === "drive") {
+        if (drive.route.kind !== "list") {
+          throw new Error(`Octo Drive creation path '${drive.route.canonicalPath}' is write-only`);
+        }
+        const listing = await runOctoCliEnvelope(
+          drive.route.args,
+          undefined,
+          lease.signal,
+          cliEnvironmentForProfile(drive.route.profile),
+        );
         runtime.assertCurrent(lease);
         const content = JSON.stringify(listing.data, null, 2);
-        return { url: url.rawHref ?? url.href, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
+        return {
+          url: drive.route.canonicalPath,
+          content,
+          contentType: "application/json",
+          size: Buffer.byteLength(content),
+          immutable: false,
+        };
       }
       const target = targetFromInternalUrl(url);
-      if (!target) throw new Error(`Invalid Octo document URL '${url.rawHref ?? url.href}'`);
-      const document = await readDocument(target.id, lease.signal);
+      if (!target) throw new Error(`Invalid Octo document URL '${rawPath}'`);
+      const document = await readDocument(target.id, lease.signal, target.profile);
       runtime.assertCurrent(lease);
       const sourcePath = await runtime.recordRead(state, document, lease);
       return {
@@ -1667,6 +2010,9 @@ const octoProtocol: ProtocolHandler = {
     }
   },
   async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
+    const rawPath = url.rawHref ?? url.href;
+    const help = parseHelpPath(rawPath);
+    if (help.kind !== "other") return protocolWriteError("Native Octo help is local and read-only");
     const session = context?.session;
     if (!session) return protocolWriteError("Octo write requires an active tool session");
     const callId = context?.toolCall?.id ?? "";
@@ -1677,7 +2023,7 @@ const octoProtocol: ProtocolHandler = {
     try {
       runtime.assertCurrent(lease);
       const state = await runtime.sessionState(session, lease);
-      const loop = parseLoopPath(url.rawHref ?? url.href);
+      const loop = parseLoopPath(rawPath);
       if (loop.kind === "invalid") throw new Error(loop.message);
       if (loop.kind === "loop") {
         const prepared = runtime.loopCallFor(session, callId);
@@ -1703,6 +2049,7 @@ const octoProtocol: ProtocolHandler = {
             loop.route.commentId,
             lease,
             lease.signal,
+            loop.route.profile,
           );
           if (!filePath || getEditStore(session).headHash(filePath) !== tag) {
             return protocolWriteError(`Stale or unseen Loop hashline snapshot for '${loop.route.canonicalPath}'; read the comment again before writing`);
@@ -1710,24 +2057,138 @@ const octoProtocol: ProtocolHandler = {
         }
         return protocolWriteResult(await submitPreparedLoopMutation(prepared, state, lease, callId, "write"));
       }
+      const drive = parseDrivePath(rawPath);
+      if (drive.kind === "invalid") throw new Error(drive.message);
+      if (drive.kind === "drive") {
+        if (drive.route.kind === "list") {
+          return protocolWriteError(`Octo Drive listing '${drive.route.canonicalPath}' is read-only`);
+        }
+        await enforcePlanModeWrite(session, drive.route.canonicalPath, {
+          op: "create",
+          signal: lease.signal,
+        });
+        runtime.assertCurrent(lease);
+        if (drive.route.kind === "document") {
+          const result = await createMountedDocument(
+            drive.route.spaceId,
+            drive.route.parentId,
+            drive.route.title,
+            content,
+            drive.route.profile,
+            lease.signal,
+          );
+          runtime.assertCurrent(lease);
+          const identity = safeIdentitySummary(
+            result.identity,
+            typeof result.profile === "string" ? result.profile : undefined,
+            typeof result.gateway === "string" ? result.gateway : undefined,
+          );
+          if (!result.ok) {
+            const partialDocument = result.documentId ? ` Created document ID: ${result.documentId}.` : "";
+            const partialMount = result.mountId ? ` Mount ID: ${result.mountId}.` : "";
+            const editableUrl = result.onlineUrl ? ` Editable document: ${result.onlineUrl}.` : "";
+            return {
+              content: [{
+                type: "text",
+                text: `Octo document creation did not fully complete: ${result.error}.${partialDocument}${partialMount}${editableUrl} Resolved identity: ${JSON.stringify(identity)}.`,
+              }],
+              isError: true,
+            };
+          }
+          const webUrl = result.webUrl ? ` Web URL: ${result.webUrl}.` : "";
+          return {
+            content: [{
+              type: "text",
+              text: `Created and mounted Octo document '${result.documentId}' in mount '${result.mountId}'. Editable URI: ${result.onlineUrl}.${webUrl} Resolved identity: ${JSON.stringify(identity)}.`,
+            }],
+          };
+        }
+        if (drive.route.kind === "mount") {
+          const result = await mountExistingDocument(
+            drive.route.spaceId,
+            drive.route.parentId,
+            drive.route.documentId,
+            drive.route.profile,
+            lease.signal,
+          );
+          runtime.assertCurrent(lease);
+          const identity = safeIdentitySummary(
+            result.identity,
+            typeof result.profile === "string" ? result.profile : undefined,
+            typeof result.gateway === "string" ? result.gateway : undefined,
+          );
+          if (!result.ok) {
+            const partialDocument = result.documentId ? ` Document ID: ${result.documentId}.` : "";
+            const partialMount = result.mountId ? ` Mount ID: ${result.mountId}.` : "";
+            const editableUrl = result.onlineUrl ? ` Editable document: ${result.onlineUrl}.` : "";
+            return {
+              content: [{
+                type: "text",
+                text: `Octo document mount failed: ${result.error}.${partialDocument}${partialMount}${editableUrl} Resolved identity: ${JSON.stringify(identity)}.`,
+              }],
+              isError: true,
+            };
+          }
+          const webUrl = result.webUrl ? ` Web URL: ${result.webUrl}.` : "";
+          return {
+            content: [{
+              type: "text",
+              text: `Mounted existing Octo document '${result.documentId}' in mount '${result.mountId}'. Editable URI: ${result.onlineUrl}.${webUrl} Resolved identity: ${JSON.stringify(identity)}.`,
+            }],
+          };
+        }
+        const result = await createDriveFile(
+          drive.route.spaceId,
+          drive.route.parentId,
+          drive.route.name,
+          content,
+          drive.route.profile,
+          lease.signal,
+        );
+        runtime.assertCurrent(lease);
+        const identity = safeIdentitySummary(
+          result.identity,
+          typeof result.profile === "string" ? result.profile : undefined,
+          typeof result.gateway === "string" ? result.gateway : undefined,
+        );
+        if (!result.ok) {
+          const partialFile = result.fileId ? ` Created file ID: ${result.fileId}.` : "";
+          return {
+            content: [{
+              type: "text",
+              text: `Octo Drive file upload failed: ${result.error}.${partialFile} Resolved identity: ${JSON.stringify(identity)}.`,
+            }],
+            isError: true,
+          };
+        }
+        return {
+          content: [{
+            type: "text",
+            text: `Uploaded Octo Drive file '${drive.route.name}' as '${result.fileId}'. Resolved identity: ${JSON.stringify(identity)}.`,
+          }],
+        };
+      }
       const target = targetFromInternalUrl(url);
-      if (!target) throw new Error(`Invalid Octo document URL '${url.rawHref ?? url.href}'`);
-      const displayPath = runtime.displayPathFor(session, context?.toolCall?.id ?? "", target.canonicalBasePath);
-      const tag = runtime.writeTagFor(session, context?.toolCall?.id);
-      let document = state.readDocuments.get(target.id);
+      if (!target) throw new Error(`Invalid Octo document URL '${rawPath}'`);
+      const displayPath = runtime.displayPathFor(session, callId, target.canonicalBasePath);
+      const tag = runtime.writeTagFor(session, callId);
+      const readSnapshot = findDocumentSnapshot(state.readDocuments, target.id, target.profile);
+      let document = readSnapshot?.document;
       if (tag) {
-        const filePath = document ? await runtime.pathFor(state, document, lease, lease.signal) : undefined;
+        const filePath = readSnapshot
+          ? state.filesById.get(readSnapshot.key)
+          : undefined;
         const currentTag = filePath ? getEditStore(session).headHash(filePath) : null;
         if (!currentTag || currentTag !== tag) {
           throw new Error(`Stale or unseen hashline snapshot for '${displayPath}'; read the document again before writing`);
         }
       }
-      document ??= state.documents.get(target.id);
-      document ??= await readDocument(target.id, lease.signal);
+      document ??= findDocumentSnapshot(state.documents, target.id, target.profile)?.document;
+      document ??= await readDocument(target.id, lease.signal, target.profile);
       runtime.assertCurrent(lease);
       let written: OctoDocument;
       try {
-        written = await writeDocument(document, content, lease.signal);
+        written = await writeDocument(document, content, lease.signal, target.profile);
       } catch (error) {
         throw new Error(`Unable to write Octo document '${displayPath}': ${errorText(error)}`);
       }
@@ -1738,8 +2199,16 @@ const octoProtocol: ProtocolHandler = {
           `Octo document '${displayPath}' was written (version ${written.version}), but its local snapshot could not be refreshed: ${errorText(error)}`,
         );
       }
+      const identity = safeIdentitySummary(
+        written.scope.identity,
+        written.scope.profile,
+        written.scope.gateway,
+      );
       return {
-        content: [{ type: "text", text: `Wrote Octo document '${displayPath}' (${written.type}, version ${written.version})` }],
+        content: [{
+          type: "text",
+          text: `Wrote Octo document '${displayPath}' (${written.type}, version ${written.version}). Resolved identity: ${JSON.stringify(identity)}.`,
+        }],
       };
     } finally {
       if (ownedLease) lease.release();
@@ -1891,7 +2360,13 @@ function openRemoteEdit(
         }
         try {
           runtime.assertRefCurrent(ref, signal);
-          const snapshot = runtime.loopSnapshotFor(session, loop.route.workspaceId, loop.route.taskId, loop.route.commentId);
+          const snapshot = runtime.loopSnapshotFor(
+            session,
+            loop.route.workspaceId,
+            loop.route.taskId,
+            loop.route.commentId,
+            loop.route.profile,
+          );
           const filePath = await runtime.loopFileFor(
             session,
             loop.route.workspaceId,
@@ -1899,6 +2374,7 @@ function openRemoteEdit(
             loop.route.commentId,
             ref,
             signal,
+            loop.route.profile,
           );
           if (!snapshot || !filePath) return { error: `Read Loop comment '${url}' before editing it`, planWritable: false };
           if (
@@ -1921,8 +2397,13 @@ function openRemoteEdit(
       try {
         runtime.assertRefCurrent(ref, signal);
         const sessionState = await runtime.sessionState(session, ref, signal);
-        const document = sessionState.readDocuments.get(parsed.target.id);
-        if (!document) return { error: `Read Octo document '${url}' before editing it`, planWritable: false };
+        const documentSnapshot = findDocumentSnapshot(
+          sessionState.readDocuments,
+          parsed.target.id,
+          parsed.target.profile,
+        );
+        const document = documentSnapshot?.document;
+        if (!document) return { error: `Read Octo document '${url}' before editing it with this profile`, planWritable: false };
         const filePath = await runtime.pathFor(sessionState, document, ref, signal);
         runtime.assertRefCurrent(ref, signal);
         // EditSession has only filesystem sandbox roots; applyRemoteEdit and its writer
@@ -1989,7 +2470,9 @@ async function prepareLoopMutation(
     throw new Error(`Loop comment writes must target the whole comment: '${route.canonicalPath}'`);
   }
   let snapshot = fixedSnapshot;
-  if (route.kind === "comment") snapshot ??= runtime.loopSnapshotFor(session, route.workspaceId, route.taskId, route.commentId);
+  if (route.kind === "comment") {
+    snapshot ??= runtime.loopSnapshotFor(session, route.workspaceId, route.taskId, route.commentId, route.profile);
+  }
   const lease = runtime.beginOperation(session, signal);
   try {
     await enforcePlanModeWrite(session, route.canonicalPath, {
@@ -2002,9 +2485,10 @@ async function prepareLoopMutation(
         !snapshot ||
         snapshot.workspaceId !== route.workspaceId ||
         snapshot.taskId !== route.taskId ||
-        snapshot.commentId !== route.commentId
+        snapshot.commentId !== route.commentId ||
+        snapshot.profile !== route.profile
       ) {
-        throw new Error(`Read Loop comment '${route.canonicalPath}' before writing it`);
+        throw new Error(`Read Loop comment '${route.canonicalPath}' with this profile before writing it`);
       }
       const filePath = await runtime.loopFileFor(
         session,
@@ -2013,6 +2497,7 @@ async function prepareLoopMutation(
         route.commentId,
         lease,
         lease.signal,
+        route.profile,
       );
       if (!filePath) throw new Error(`Read Loop comment '${route.canonicalPath}' before writing it`);
       if (writeTag && getEditStore(session).headHash(filePath) !== writeTag) {
@@ -2034,9 +2519,15 @@ async function prepareLoopMutation(
           attachmentIds,
           suppressExpertIds,
         };
-    const expectedIdentity = snapshot?.identity ?? await currentLoopIdentity(lease.signal);
-    const preview = await previewLoopComment(previewInput, expectedIdentity, lease.signal);
+    const expectedIdentity = snapshot?.identity ?? await currentLoopIdentity(lease.signal, route.profile);
+    const preview = await previewLoopComment(previewInput, expectedIdentity, lease.signal, route.profile);
     runtime.assertCurrent(lease);
+    if (
+      preview.profile !== route.profile ||
+      snapshot && (preview.profile !== snapshot.profile || preview.gateway !== snapshot.gateway)
+    ) {
+      throw new Error("Octo Loop preview identity scope changed; no mutation was submitted");
+    }
     if (!sameLoopIdentity(expectedIdentity, preview.identity)) {
       throw new Error("Octo Loop identity changed while previewing the comment; no mutation was submitted");
     }
@@ -2078,15 +2569,30 @@ async function prepareLoopEditCandidate(
   ) {
     throw new Error("Loop comment edits require one whole-body hashline target");
   }
-  const key = loopCommentKey(route.workspaceId, route.taskId, route.commentId);
-  const fixedSnapshot = runtime.loopSnapshotFor(session, route.workspaceId, route.taskId, route.commentId);
+  const fixedSnapshot = runtime.loopSnapshotFor(
+    session,
+    route.workspaceId,
+    route.taskId,
+    route.commentId,
+    route.profile,
+  );
   const lease = runtime.beginOperation(session, signal);
   let native: EditSession | undefined;
   try {
-    const state = await runtime.sessionState(session, lease);
+    await runtime.sessionState(session, lease);
     const snapshot = fixedSnapshot;
-    const filePath = state.loopFiles.get(key);
-    if (!snapshot || !filePath) throw new Error(`Read Loop comment '${route.canonicalPath}' before editing it`);
+    const filePath = await runtime.loopFileFor(
+      session,
+      route.workspaceId,
+      route.taskId,
+      route.commentId,
+      lease,
+      lease.signal,
+      route.profile,
+    );
+    if (!snapshot || !filePath || snapshot.profile !== route.profile) {
+      throw new Error(`Read Loop comment '${route.canonicalPath}' with this profile before editing it`);
+    }
     if (
       snapshot.workspaceId !== route.workspaceId ||
       snapshot.taskId !== route.taskId ||
@@ -2343,8 +2849,17 @@ const patchedReadExecute: typeof ReadTool.prototype.execute = async function (
   onUpdate,
   context,
 ) {
-  const session = toolSessionOfRead(this);
   const rawPath = typeof params.path === "string" ? params.path : "";
+  const help = parseHelpPath(rawPath);
+  if (help.kind === "invalid") return toolError(help.message) as Awaited<ReturnType<typeof nativeReadExecute>>;
+  if (help.kind === "help") {
+    const content = nativeHelpText(help.namespace);
+    return {
+      content: [{ type: "text", text: content }],
+      details: { resolvedPath: help.canonicalPath, source: "local" },
+    } as Awaited<ReturnType<typeof nativeReadExecute>>;
+  }
+  const session = toolSessionOfRead(this);
   if (isDocsRoot(rawPath)) {
     if (!runtime.isActive(session)) {
       return toolError("Octo tools are not active for this session") as Awaited<ReturnType<typeof nativeReadExecute>>;
@@ -2372,7 +2887,15 @@ const patchedReadExecute: typeof ReadTool.prototype.execute = async function (
       const result = await nativeReadExecute.call(this, toolCallId, params, lease.signal, onUpdate, context) as NativeResult;
       runtime.assertCurrent(lease);
       const filePath = loop.route.kind === "comment"
-        ? await runtime.loopFileFor(session, loop.route.workspaceId, loop.route.taskId, loop.route.commentId, lease, lease.signal)
+        ? await runtime.loopFileFor(
+          session,
+          loop.route.workspaceId,
+          loop.route.taskId,
+          loop.route.commentId,
+          lease,
+          lease.signal,
+          loop.route.profile,
+        )
         : undefined;
       if (loop.route.kind === "comment" && !filePath && !result.isError) {
         return toolError(`Loop comment snapshot for '${loop.route.canonicalPath}' is unavailable in this session; re-read before editing`) as Awaited<ReturnType<typeof nativeReadExecute>>;
@@ -2404,7 +2927,8 @@ const patchedReadExecute: typeof ReadTool.prototype.execute = async function (
     const result = await nativeReadExecute.call(this, toolCallId, params, lease.signal, onUpdate, context) as NativeResult;
     runtime.assertCurrent(lease);
     const state = await runtime.sessionState(session, lease);
-    const filePath = state.filesById.get(parsed.target.id);
+    const snapshot = findDocumentSnapshot(state.readDocuments, parsed.target.id, parsed.target.profile);
+    const filePath = snapshot ? state.filesById.get(snapshot.key) : undefined;
     recordOctoReadSeenLines(session, filePath, result);
     return readOutputForOcto(result, filePath, displayPath, session.cwd) as Awaited<ReturnType<typeof nativeReadExecute>>;
   } catch (error) {
@@ -2522,8 +3046,10 @@ function remoteSectionsFor(input: string): { parsed: HashlineSections; local: Ha
 
 function mapTempPaths(text: string, state: OctoSessionState, session: ToolSession, toolCallId: string): string {
   let result = text;
-  for (const [id, filePath] of state.filesById) {
-    const canonical = `octo://docs/${encodeURIComponent(id)}`;
+  for (const [key, filePath] of state.filesById) {
+    const document = state.documents.get(key) ?? state.readDocuments.get(key);
+    if (!document) continue;
+    const canonical = canonicalDocumentPath(document);
     const displayPath = runtime.displayPathFor(session, toolCallId, canonical);
     for (const alias of filePathAliases(filePath)) result = result.replaceAll(alias, displayPath);
     result = result.replaceAll(canonical, displayPath);
@@ -2610,30 +3136,37 @@ async function applyRemoteEdit(
       if (request.op !== "update" || request.content === undefined) {
         throw new Error(`Octo documents cannot be ${request.op === "delete" ? "deleted" : request.op === "move" ? "renamed" : "created"}`);
       }
-      const id = runtime.idForFile(session, request.path);
-      const document = id ? state.readDocuments.get(id) : undefined;
-      if (!id || !document) throw new Error(`No read snapshot is available for '${request.displayPath}'`);
-      const canonicalPath = `octo://docs/${encodeURIComponent(id)}`;
+      const cacheKey = runtime.idForFile(session, request.path);
+      const document = cacheKey ? state.readDocuments.get(cacheKey) : undefined;
+      if (!cacheKey || !document) throw new Error(`No read snapshot is available for '${request.displayPath}'`);
+      const canonicalPath = canonicalDocumentPath(document);
       await enforcePlanModeWrite(session, canonicalPath, { op: "update", signal: lease.signal });
       runtime.assertCurrent(lease);
       let written: OctoDocument;
       try {
-        written = await writeDocument(document, request.content, lease.signal);
+        written = await writeDocument(document, request.content, lease.signal, document.scope.profile);
       } catch (writeError) {
-        if (/write may have been written/i.test(errorText(writeError))) uncertain.add(id);
+        if (/write may have been written/i.test(errorText(writeError))) uncertain.add(cacheKey);
         throw writeError;
       }
-      committed.add(id);
+      committed.add(cacheKey);
       await runtime.recordEdit(state, written, lease);
       return { written: written.text };
     });
   } catch (error) {
-    const committedPaths = [...committed.keys()].map(id =>
-      runtime.displayPathFor(session, toolCallId, `octo://docs/${encodeURIComponent(id)}`),
-    );
-    const uncertainPaths = [...uncertain.keys()].map(id =>
-      runtime.displayPathFor(session, toolCallId, `octo://docs/${encodeURIComponent(id)}`),
-    );
+    const committedKeys = [...committed.keys()];
+    const uncertainKeys = [...uncertain.keys()];
+    const documentFor = (key: string) => state.documents.get(key) ?? state.readDocuments.get(key);
+    const pathFor = (key: string) => {
+      const document = documentFor(key);
+      return runtime.displayPathFor(
+        session,
+        toolCallId,
+        document ? canonicalDocumentPath(document) : key,
+      );
+    };
+    const committedPaths = committedKeys.map(pathFor);
+    const uncertainPaths = uncertainKeys.map(pathFor);
     const failure = mapTempPaths(errorText(error), state, session, toolCallId);
     const statuses = [
       committedPaths.length > 0 ? `confirmed committed: ${committedPaths.join(", ")}` : "",
@@ -2645,10 +3178,14 @@ async function applyRemoteEdit(
     return {
       content: [{ type: "text", text: message }],
       details: {
-        committedDocuments: [...committed.keys()],
+        committedDocuments: committedKeys.map(key => documentFor(key)?.id ?? key),
         committedPaths,
-        uncertainDocuments: [...uncertain.keys()],
+        uncertainDocuments: uncertainKeys.map(key => documentFor(key)?.id ?? key),
         uncertainPaths,
+        resolvedIdentities: committedKeys.flatMap(key => {
+          const document = documentFor(key);
+          return document ? [safeIdentitySummary(document.scope.identity, document.scope.profile, document.scope.gateway)] : [];
+        }),
       },
       isError: true,
     };
@@ -2665,17 +3202,25 @@ async function applyRemoteEdit(
   if (displayPaths.length > 0) {
     text = `Octo edit ${outcome.isError ? "partially applied or failed" : "completed"} for: ${displayPaths.join(", ")}\n${text}`;
   }
+  const documentFor = (key: string) => state.documents.get(key) ?? state.readDocuments.get(key);
+  const committedKeys = [...committed.keys()];
+  const resolvedIdentities = committedKeys.flatMap(key => {
+    const document = documentFor(key);
+    return document ? [safeIdentitySummary(document.scope.identity, document.scope.profile, document.scope.gateway)] : [];
+  });
   const details = {
     files: outcome.files.map(file => {
-      const id = runtime.idForFile(session, file.path);
-      const canonical = id ? `octo://docs/${encodeURIComponent(id)}` : file.displayPath;
+      const key = runtime.idForFile(session, file.path);
+      const document = key ? documentFor(key) : undefined;
+      const canonical = document ? canonicalDocumentPath(document) : file.displayPath;
       return {
         path: runtime.displayPathFor(session, toolCallId, canonical),
         operation: file.op,
         diff: file.diff,
       };
     }),
-    committedDocuments: [...committed.keys()],
+    committedDocuments: committedKeys.map(key => documentFor(key)?.id ?? key),
+    resolvedIdentities,
     ...(outcome.errorKind ? { errorKind: outcome.errorKind } : {}),
   };
   return {
@@ -2711,7 +3256,7 @@ async function submitPreparedLoopMutation(
         return toolError("Loop comment identity or read snapshot changed after preview; re-read and request approval again");
       }
     }
-    const currentIdentity = await currentLoopIdentity(lease.signal);
+    const currentIdentity = await currentLoopIdentity(lease.signal, prepared.route.profile);
     runtime.assertCurrent(lease);
     if (!sameLoopIdentity(prepared.preview.identity, currentIdentity)) {
       return toolError("Octo Loop identity changed after preview; no mutation was submitted");
@@ -2720,26 +3265,38 @@ async function submitPreparedLoopMutation(
       return toolError("Loop caller or effective arguments changed after preview; no mutation was submitted. Invoke the tool again for a new preview and approval");
     }
     if (prepared.operation === "update") {
+      const snapshot = prepared.snapshot;
+      if (!snapshot || !sameLoopIdentity(snapshot.identity, prepared.preview.identity)) {
+        return toolError("Loop comment identity or read snapshot changed after preview; re-read and request approval again");
+      }
       const updated = await updateLoopComment(prepared.snapshot!, prepared.content, prepared.preview, lease.signal);
+      const identity = safeIdentitySummary(updated.identity, updated.profile, updated.gateway);
       try {
         runtime.assertCurrent(lease);
         await runtime.recordLoopComment(state, updated, lease);
       } catch (error) {
         return toolError(
-          `Loop comment '${prepared.route.canonicalPath}' was successfully updated on the server, but the local snapshot could not be refreshed; do not retry the mutation: ${errorText(error)}`,
+          `Loop comment '${prepared.route.canonicalPath}' was successfully updated on the server, but the local snapshot could not be refreshed; resolved identity: ${JSON.stringify(identity)}. Do not retry the mutation: ${errorText(error)}`,
         );
       }
-      return { content: [{ type: "text", text: `Updated Loop comment '${prepared.route.canonicalPath}'` }] };
+      return {
+        content: [{ type: "text", text: `Updated Loop comment '${prepared.route.canonicalPath}'. Resolved identity: ${JSON.stringify(identity)}.` }],
+        details: { identity },
+      };
     }
-    await createLoopComment(prepared.preview, lease.signal);
+    const created = await createLoopComment(prepared.preview, lease.signal);
+    const identity = safeIdentitySummary(created.identity, created.profile, created.gateway);
     try {
       runtime.assertCurrent(lease);
     } catch (error) {
       return toolError(
-        `Loop comment creation at '${prepared.route.canonicalPath}' was confirmed by the server, but post-submission session validation failed; do not retry the mutation: ${errorText(error)}`,
+        `Loop comment creation at '${prepared.route.canonicalPath}' was confirmed by the server, but post-submission session validation failed; resolved identity: ${JSON.stringify(identity)}. Do not retry the mutation: ${errorText(error)}`,
       );
     }
-    return { content: [{ type: "text", text: `Created Loop comment at '${prepared.route.canonicalPath}'` }] };
+    return {
+      content: [{ type: "text", text: `Created Loop comment at '${prepared.route.canonicalPath}'. Resolved identity: ${JSON.stringify(identity)}.` }],
+      details: { identity },
+    };
   } catch (error) {
     if (error instanceof LoopMutationConfirmedCleanupError) {
       let refreshWarning = "";
@@ -2773,6 +3330,13 @@ async function submitPreparedLoopMutation(
         const id = error.result.data.comment_id;
         if (typeof id === "string") createdCommentId = ` Created comment ID: ${id}.`;
       }
+      const cleanupIdentity = isRecord(error.result)
+        ? safeIdentitySummary(
+            error.result.identity,
+            typeof error.result.profile === "string" ? error.result.profile : undefined,
+            typeof error.result.gateway === "string" ? error.result.gateway : undefined,
+          )
+        : undefined;
       const committedOperation = error.operation === "update"
         ? "update"
         : prepared.operation === "reply" ? "reply" : "creation";
@@ -2780,7 +3344,7 @@ async function submitPreparedLoopMutation(
         content: [{
           type: "text",
           text:
-            `Loop comment ${committedOperation} at '${prepared.route.canonicalPath}' was successfully committed and confirmed by the server. Temporary credential cleanup failed: ${error.diagnostics}.${refreshWarning}${createdCommentId} Do not retry the mutation.`,
+            `Loop comment ${committedOperation} at '${prepared.route.canonicalPath}' was successfully committed and confirmed by the server. Temporary credential cleanup failed: ${error.diagnostics}.${refreshWarning}${createdCommentId}${cleanupIdentity ? ` Resolved identity: ${JSON.stringify(cleanupIdentity)}.` : ""} Do not retry the mutation.`,
         }],
         details: {
           outcome: "confirmed",
@@ -2790,6 +3354,7 @@ async function submitPreparedLoopMutation(
           cleanupDiagnostics: error.diagnostics,
           ...(refreshWarning ? { snapshotRefreshWarning: refreshWarning.trim() } : {}),
           ...(createdCommentId ? { createdCommentId: createdCommentId.trim() } : {}),
+          ...(cleanupIdentity ? { identity: cleanupIdentity } : {}),
         },
       };
     }

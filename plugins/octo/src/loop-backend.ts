@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import {
   isRecord,
   OctoCliError,
+  resolveOctoCliGateway,
   runOctoCliEnvelope,
   type OctoCliEnvelope,
   type OctoCliEnvironment,
@@ -26,6 +27,8 @@ export interface LoopPagination {
 export interface LoopRead<T> {
   readonly data: T;
   readonly identity: LoopIdentity;
+  readonly profile?: string;
+  readonly gateway: string;
   readonly _pagination?: LoopPagination;
 }
 
@@ -46,6 +49,8 @@ export interface LoopCommentSnapshot {
   readonly taskId: string;
   readonly commentId: string;
   readonly identity: LoopIdentity;
+  readonly profile?: string;
+  readonly gateway: string;
   readonly comment: LoopComment;
 }
 
@@ -77,6 +82,8 @@ export interface LoopPreviewExpert extends JsonRecord {
 export interface LoopCommentPreview {
   readonly input: LoopCommentPreviewInput;
   readonly identity: LoopIdentity;
+  readonly profile?: string;
+  readonly gateway: string;
   readonly experts: readonly LoopPreviewExpert[];
 }
 
@@ -213,6 +220,8 @@ interface LoopCredentialSnapshot {
   readonly octoEnv: Readonly<Record<string, string>>;
   readonly profileDir?: string;
   readonly files: ReadonlyMap<string, Buffer>;
+  readonly profile?: string;
+  readonly gateway: string;
   readonly proof: string;
 }
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -254,9 +263,13 @@ function credentialProof(
   octoEnv: Readonly<Record<string, string>>,
   profileDir: string | undefined,
   files: ReadonlyMap<string, Buffer>,
+  profile: string | undefined,
+  gateway: string,
 ): string {
   const hmac = createHmac("sha256", credentialHmacKey);
   hmac.update("profile-dir\u0000").update(profileDir ?? "<task-mode>").update("\u0000");
+  hmac.update("profile\u0000").update(profile ?? "<implicit>").update("\u0000");
+  hmac.update("gateway\u0000").update(gateway).update("\u0000");
   for (const [key, value] of Object.entries(octoEnv).sort(([left], [right]) => left.localeCompare(right))) {
     hmac.update(key).update("\u0000").update(value).update("\u0000");
   }
@@ -300,7 +313,10 @@ async function readProfileFiles(
   return files;
 }
 
-async function captureCredentialSnapshot(signal?: AbortSignal): Promise<LoopCredentialSnapshot> {
+async function captureCredentialSnapshot(
+  profile?: string,
+  signal?: AbortSignal,
+): Promise<LoopCredentialSnapshot> {
   throwIfLoopAborted(signal);
   const octoEnv = Object.fromEntries(
     Object.entries(process.env).filter(
@@ -309,6 +325,9 @@ async function captureCredentialSnapshot(signal?: AbortSignal): Promise<LoopCred
   );
   const home = process.env.HOME || homedir();
   const taskMode = octoEnv.OCTO_CREDENTIAL_MODE === "task";
+  if (profile !== undefined && taskMode) {
+    throw new Error("Explicit Octo profiles are unavailable in task credential mode.");
+  }
   const profileDir = taskMode
     ? undefined
     : resolve(octoEnv.OCTO_CONFIG_DIR || join(home, ".octo-cli"));
@@ -317,7 +336,20 @@ async function captureCredentialSnapshot(signal?: AbortSignal): Promise<LoopCred
     const first = await readProfileFiles(profileDir, signal);
     files = await readProfileFiles(profileDir, signal);
     if (!sameProfileFiles(first, files)) {
-      throw new Error("The active Octo CLI profile changed while being captured; retry the read or preview.");
+      throw new Error("The selected Octo CLI profile changed while being captured; retry the read or preview.");
+    }
+  }
+  const gateway = taskMode
+    ? taskGateway(octoEnv.OCTO_API_BASE_URL)
+    : await resolveOctoCliGateway(profile, signal, {
+      values: octoEnv,
+      ...(profile !== undefined ? { profile } : {}),
+    });
+  if (!gateway) throw new Error("octo-cli did not resolve an API gateway for the selected identity.");
+  if (profileDir) {
+    const currentFiles = await readProfileFiles(profileDir, signal);
+    if (!sameProfileFiles(files, currentFiles)) {
+      throw new Error("The selected Octo CLI profile changed while its gateway was being captured.");
     }
   }
   const currentOctoEnv = Object.fromEntries(
@@ -337,18 +369,28 @@ async function captureCredentialSnapshot(signal?: AbortSignal): Promise<LoopCred
     octoEnv: frozenEnv,
     profileDir,
     files,
-    proof: credentialProof(frozenEnv, profileDir, files),
+    ...(profile !== undefined ? { profile } : {}),
+    gateway,
+    proof: credentialProof(frozenEnv, profileDir, files, profile, gateway),
   });
+}
+
+function taskGateway(configuredGateway: string | undefined): string {
+  const gateway = new URL(configuredGateway || "https://im.deepminer.com.cn");
+  if ((gateway.protocol !== "http:" && gateway.protocol !== "https:") || gateway.origin === "null") {
+    throw new Error("The task credential environment has an invalid Octo API gateway.");
+  }
+  return gateway.origin;
 }
 
 async function assertCurrentCredentialSnapshot(
   expected: LoopCredentialSnapshot,
   signal?: AbortSignal,
 ): Promise<void> {
-  const current = await captureCredentialSnapshot(signal);
+  const current = await captureCredentialSnapshot(expected.profile, signal);
   if (current.proof !== expected.proof) {
     throw new Error(
-      "The active Octo CLI identity or profile changed after preview; re-read and preview again before submitting.",
+      "The active Octo CLI profile, gateway, or identity changed after preview; re-read and preview again before submitting.",
     );
   }
 }
@@ -380,7 +422,11 @@ async function withCredentialSnapshot<T>(
     throwIfLoopAborted(signal);
     // Task credentials are supplied by the task environment, not the host's saved profile.
     const values = { ...snapshot.octoEnv, OCTO_CONFIG_DIR: directory };
-    value = await run({ values, replaceOcto: true });
+    value = await run({
+      values,
+      replaceOcto: true,
+      ...(snapshot.profile !== undefined ? { profile: snapshot.profile } : {}),
+    });
   } catch (error) {
     runFailed = true;
     runError = error;
@@ -450,9 +496,12 @@ async function runLoopCli(
   input?: string,
   signal?: AbortSignal,
   snapshot?: LoopCredentialSnapshot,
+  profile?: string,
 ): Promise<{
   envelope: OctoCliEnvelope;
   identity: LoopIdentity;
+  profile?: string;
+  gateway: string;
   cleanupError?: unknown;
   cleanupFailed?: boolean;
 }> {
@@ -465,7 +514,10 @@ async function runLoopCli(
       "AbortError",
     );
   }
-  const credentials = snapshot ?? await captureCredentialSnapshot(signal);
+  if (snapshot && profile !== undefined && snapshot.profile !== profile) {
+    throw new Error("The requested Loop profile does not match the pinned credential snapshot.");
+  }
+  const credentials = snapshot ?? await captureCredentialSnapshot(profile, signal);
   let runStarted = false;
   let runResult: CredentialSnapshotRun<OctoCliEnvelope>;
   try {
@@ -515,6 +567,8 @@ async function runLoopCli(
   return {
     envelope,
     identity,
+    ...(credentials.profile !== undefined ? { profile: credentials.profile } : {}),
+    gateway: credentials.gateway,
     ...(runResult.cleanupFailed
       ? { cleanupError: runResult.cleanupError, cleanupFailed: true }
       : {}),
@@ -545,8 +599,9 @@ async function readAllPages<T>(
   signal?: AbortSignal,
   totalCap?: number,
   snapshot?: LoopCredentialSnapshot,
+  profile?: string,
 ): Promise<LoopRead<readonly T[]>> {
-  const credentials = snapshot ?? await captureCredentialSnapshot(signal);
+  const credentials = snapshot ?? await captureCredentialSnapshot(profile, signal);
   const values: T[] = [];
   const seen = new Set<string>();
   let identity: LoopIdentity | undefined;
@@ -608,6 +663,8 @@ async function readAllPages<T>(
   return {
     data: deepFreeze(values),
     identity,
+    ...(credentials.profile !== undefined ? { profile: credentials.profile } : {}),
+    gateway: credentials.gateway,
     _pagination: finalPagination,
   };
 }
@@ -645,28 +702,38 @@ function parseComment(value: unknown, taskId: string): LoopComment {
   return deepFreeze(comment) as LoopComment;
 }
 
-export async function readLoopWorkspaces(signal?: AbortSignal): Promise<LoopRead<readonly Readonly<JsonRecord>[]>> {
+export async function readLoopWorkspaces(
+  signal?: AbortSignal,
+  profile?: string,
+): Promise<LoopRead<readonly Readonly<JsonRecord>[]>> {
   return readAllPages(
     (page) => ["loop", "workspace", "list", "--page", String(page), "--page-size", String(PAGE_SIZE)],
     parseWorkspace,
-    (workspace) => requireUuid(workspace.workspace_id, "Loop workspace_id"),
+    (workspace) => requireUuid(workspace.workspace_id, "workspace_id"),
     signal,
+    undefined,
+    undefined,
+    profile,
   );
 }
 
 export async function readLoopTasks(
   workspaceId: string,
   signal?: AbortSignal,
+  profile?: string,
 ): Promise<LoopRead<readonly Readonly<JsonRecord>[]>> {
-  const selectedWorkspaceId = requireUuid(workspaceId, "workspace id");
+  const selectedWorkspaceId = requireUuid(workspaceId, "workspace_id");
   return readAllPages(
     (page) => [
       "loop", "task", "list", "--workspace-id", selectedWorkspaceId,
       "--page", String(page), "--page-size", String(PAGE_SIZE),
     ],
     (value) => parseTask(value, selectedWorkspaceId),
-    (task) => requireUuid(task.task_id, "Loop task_id"),
+    (task) => requireUuid(task.task_id, "task_id"),
     signal,
+    undefined,
+    undefined,
+    profile,
   );
 }
 
@@ -674,36 +741,44 @@ export async function readLoopTask(
   workspaceId: string,
   taskId: string,
   signal?: AbortSignal,
+  profile?: string,
 ): Promise<LoopRead<Readonly<JsonRecord>>> {
-  const selectedWorkspaceId = requireUuid(workspaceId, "workspace id");
-  const selectedTaskId = requireUuid(taskId, "task id");
-  const { envelope, identity } = await runLoopCli([
+  const selectedWorkspaceId = requireUuid(workspaceId, "workspace_id");
+  const selectedTaskId = requireUuid(taskId, "task_id");
+  const result = await runLoopCli([
     "loop", "task", "get", selectedTaskId, "--workspace-id", selectedWorkspaceId,
-  ], undefined, signal);
-  const task = parseTask(envelope.data, selectedWorkspaceId);
-  if (requireUuid(task.task_id, "Loop task_id") !== selectedTaskId) {
+  ], undefined, signal, undefined, profile);
+  const task = parseTask(result.envelope.data, selectedWorkspaceId);
+  if (requireUuid(task.task_id, "task_id") !== selectedTaskId) {
     throw new Error("octo-cli returned a different Loop task than requested");
   }
-  return { data: task, identity };
+  return {
+    data: task,
+    identity: result.identity,
+    ...(result.profile !== undefined ? { profile: result.profile } : {}),
+    gateway: result.gateway,
+  };
 }
 async function readLoopCommentsWithSnapshot(
   workspaceId: string,
   taskId: string,
   signal?: AbortSignal,
   snapshot?: LoopCredentialSnapshot,
+  profile?: string,
 ): Promise<LoopRead<readonly LoopComment[]>> {
-  const selectedWorkspaceId = requireUuid(workspaceId, "workspace id");
-  const selectedTaskId = requireUuid(taskId, "task id");
+  const selectedWorkspaceId = requireUuid(workspaceId, "workspace_id");
+  const selectedTaskId = requireUuid(taskId, "task_id");
   return readAllPages(
     (page) => [
       "loop", "task", "comment", "list", selectedTaskId, "--workspace-id", selectedWorkspaceId,
       "--page", String(page), "--page-size", String(PAGE_SIZE),
     ],
     (value) => parseComment(value, selectedTaskId),
-    (comment) => requireUuid(comment.comment_id, "Loop comment_id"),
+    (comment) => requireUuid(comment.comment_id, "comment_id"),
     signal,
     MAX_COMMENT_RECORDS,
     snapshot,
+    profile,
   );
 }
 
@@ -711,8 +786,9 @@ export function readLoopComments(
   workspaceId: string,
   taskId: string,
   signal?: AbortSignal,
+  profile?: string,
 ): Promise<LoopRead<readonly LoopComment[]>> {
-  return readLoopCommentsWithSnapshot(workspaceId, taskId, signal);
+  return readLoopCommentsWithSnapshot(workspaceId, taskId, signal, undefined, profile);
 }
 
 async function readLoopCommentWithSnapshot(
@@ -721,19 +797,21 @@ async function readLoopCommentWithSnapshot(
   commentId: string,
   signal?: AbortSignal,
   snapshot?: LoopCredentialSnapshot,
+  profile?: string,
 ): Promise<LoopCommentSnapshot> {
-  const selectedWorkspaceId = requireUuid(workspaceId, "workspace id");
-  const selectedTaskId = requireUuid(taskId, "task id");
-  const selectedCommentId = requireUuid(commentId, "comment id");
+  const selectedWorkspaceId = requireUuid(workspaceId, "workspace_id");
+  const selectedTaskId = requireUuid(taskId, "task_id");
+  const selectedCommentId = requireUuid(commentId, "comment_id");
   const comments = await readLoopCommentsWithSnapshot(
     selectedWorkspaceId,
     selectedTaskId,
     signal,
     snapshot,
+    profile,
   );
   let match: LoopComment | undefined;
   for (const comment of comments.data) {
-    if (requireUuid(comment.comment_id, "Loop comment_id") !== selectedCommentId) continue;
+    if (requireUuid(comment.comment_id, "comment_id") !== selectedCommentId) continue;
     if (match) throw new Error(`Loop comment ${selectedCommentId} appeared more than once in task ${selectedTaskId}`);
     match = comment;
   }
@@ -743,6 +821,8 @@ async function readLoopCommentWithSnapshot(
     taskId: selectedTaskId,
     commentId: selectedCommentId,
     identity: comments.identity,
+    ...(comments.profile !== undefined ? { profile: comments.profile } : {}),
+    gateway: comments.gateway,
     comment: match,
   }) as LoopCommentSnapshot;
 }
@@ -752,14 +832,15 @@ export function readLoopComment(
   taskId: string,
   commentId: string,
   signal?: AbortSignal,
+  profile?: string,
 ): Promise<LoopCommentSnapshot> {
-  return readLoopCommentWithSnapshot(workspaceId, taskId, commentId, signal);
+  return readLoopCommentWithSnapshot(workspaceId, taskId, commentId, signal, undefined, profile);
 }
 
-export async function currentLoopIdentity(signal?: AbortSignal): Promise<LoopIdentity> {
+export async function currentLoopIdentity(signal?: AbortSignal, profile?: string): Promise<LoopIdentity> {
   const { identity } = await runLoopCli([
     "loop", "workspace", "list", "--page", "1", "--page-size", "1",
-  ], undefined, signal);
+  ], undefined, signal, undefined, profile);
   return identity;
 }
 
@@ -891,13 +972,19 @@ export async function createLoopComment(
   const credentialSnapshot = credentialSnapshots.get(preview);
   credentialSnapshots.delete(preview);
   if (!credentialSnapshot) throw new Error("The Loop comment preview has no pinned CLI credentials");
+  if (
+    preview.profile !== credentialSnapshot.profile ||
+    preview.gateway !== credentialSnapshot.gateway
+  ) {
+    throw new Error("The Loop comment preview identity scope changed before creation");
+  }
   const input = normalizeCreateInput(preview.input);
   if (preview.input.workspaceId !== input.workspaceId || preview.input.taskId !== input.taskId) {
     throw new Error("The Loop comment preview scope changed before creation");
   }
   await assertCurrentCredentialSnapshot(credentialSnapshot, signal);
   try {
-    const { envelope, identity, cleanupError, cleanupFailed } = await runLoopCli([
+    const { envelope, identity, profile, gateway, cleanupError, cleanupFailed } = await runLoopCli([
       "loop", "task", "comment", "create", input.taskId,
       "--workspace-id", input.workspaceId,
       "--data", "@-",
@@ -916,7 +1003,12 @@ export async function createLoopComment(
         `Loop comment creation outcome is unknown because the pinned CLI identity changed after preview; re-read the task before retrying.${cleanupDiagnostics}`,
       );
     }
-    const result = { data: envelope.data, identity };
+    const result = {
+      data: envelope.data,
+      identity,
+      ...(profile !== undefined ? { profile } : {}),
+      gateway,
+    };
     if (cleanupFailed) throw new LoopMutationConfirmedCleanupError("create", cleanupError, result);
     return result;
   } catch (error) {
@@ -934,6 +1026,14 @@ export async function updateLoopComment(
   const credentialSnapshot = credentialSnapshots.get(preview);
   credentialSnapshots.delete(preview);
   if (!credentialSnapshot) throw new Error("The Loop comment preview has no pinned CLI credentials");
+  if (
+    snapshot.profile !== preview.profile ||
+    snapshot.gateway !== preview.gateway ||
+    credentialSnapshot.profile !== preview.profile ||
+    credentialSnapshot.gateway !== preview.gateway
+  ) {
+    throw new Error("The Loop comment preview was created under a different profile or gateway than its read snapshot");
+  }
   const workspaceId = requireUuid(snapshot.workspaceId, "workspace id");
   const taskId = requireUuid(snapshot.taskId, "task id");
   const commentId = requireUuid(snapshot.commentId, "comment id");
@@ -963,8 +1063,12 @@ export async function updateLoopComment(
     signal,
     credentialSnapshot,
   );
-  if (!sameLoopIdentity(current.identity, snapshot.identity)) {
-    throw new Error("The Octo Loop identity changed since this comment was read; re-read before writing");
+  if (
+    !sameLoopIdentity(current.identity, snapshot.identity) ||
+    current.profile !== snapshot.profile ||
+    current.gateway !== snapshot.gateway
+  ) {
+    throw new Error("The Octo Loop identity, profile, or gateway changed since this comment was read; re-read before writing");
   }
   if (current.comment.content !== snapshot.comment.content) {
     throw new Error("The Loop comment changed since it was read; re-read the latest comment before writing");
@@ -974,7 +1078,7 @@ export async function updateLoopComment(
   await assertCurrentCredentialSnapshot(credentialSnapshot, signal);
 
   try {
-    const { identity, cleanupError, cleanupFailed } = await runLoopCli([
+    const { identity, profile, gateway, cleanupError, cleanupFailed } = await runLoopCli([
       "loop", "comment", "update", commentId,
       "--workspace-id", workspaceId,
       "--data", "@-",
@@ -993,6 +1097,8 @@ export async function updateLoopComment(
       taskId,
       commentId,
       identity,
+      ...(profile !== undefined ? { profile } : {}),
+      gateway,
       comment: deepFreeze({ ...current.comment, content }) as LoopComment,
     };
     if (cleanupFailed) throw new LoopMutationConfirmedCleanupError("update", cleanupError, result);
@@ -1006,9 +1112,10 @@ export async function previewLoopComment(
   input: LoopCommentPreviewInput,
   expectedIdentity?: LoopIdentity,
   signal?: AbortSignal,
+  profile?: string,
 ): Promise<LoopCommentPreview> {
   const normalized = normalizePreviewInput(input);
-  const credentialSnapshot = await captureCredentialSnapshot(signal);
+  const credentialSnapshot = await captureCredentialSnapshot(profile, signal);
   let parentIdentity: LoopIdentity | undefined;
   if (normalized.parentCommentId) {
     const parent = await readLoopCommentWithSnapshot(
@@ -1018,6 +1125,9 @@ export async function previewLoopComment(
       signal,
       credentialSnapshot,
     );
+    if (parent.profile !== credentialSnapshot.profile || parent.gateway !== credentialSnapshot.gateway) {
+      throw new Error("The Loop reply target was read under a different profile or gateway");
+    }
     assertExpectedIdentity(parent.identity, expectedIdentity);
     parentIdentity = parent.identity;
   }
@@ -1034,9 +1144,14 @@ export async function previewLoopComment(
     throw new Error("The Octo Loop credentials changed while previewing the comment");
   }
   const experts = parsePreviewExperts(envelope.data);
-  const preview = deepFreeze({ input: normalized, identity, experts });
+  const preview = deepFreeze({
+    input: normalized,
+    identity,
+    ...(credentialSnapshot.profile !== undefined ? { profile: credentialSnapshot.profile } : {}),
+    gateway: credentialSnapshot.gateway,
+    experts,
+  });
   verifiedPreviews.add(preview);
   credentialSnapshots.set(preview, credentialSnapshot);
   return preview;
-
 }

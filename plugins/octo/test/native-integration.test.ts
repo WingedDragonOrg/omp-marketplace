@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 type FixtureDocument = { version: string; blocks: string[] };
-type PatchRequest = { id: string; ifMatch: string | null };
+type PatchRequest = { id: string; ifMatch: string | null; profile?: string };
 
 function paragraph(text: string) {
   return { type: "paragraph", content: [{ type: "text", text }] };
@@ -35,6 +35,10 @@ function startGateway() {
     ["d_plan_write", { version: "v1", blocks: ["Plan write original"] }],
     ["d_plan_edit", { version: "v1", blocks: ["Plan edit original"] }],
   ]);
+  const profileDocuments = new Map<string, Map<string, FixtureDocument>>([
+    ["profile-a", new Map([["d_profile_native", { version: "v1", blocks: ["Profile original"] }]])],
+    ["profile-b", new Map([["d_profile_native", { version: "v1", blocks: ["Profile original"] }]])],
+  ]);
   let conflictAdvanced = false;
   const cancellationStarted = Promise.withResolvers<void>();
   const cancellationGate = Promise.withResolvers<void>();
@@ -43,11 +47,21 @@ function startGateway() {
   const patches: PatchRequest[] = [];
   const unexpected: string[] = [];
   const docsRequests: string[] = [];
+  const profileRequests: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       const url = new URL(request.url);
+      const authorization = request.headers.get("authorization") ?? "";
+      const profile = authorization === "Bearer bf_native_profile_a_fixture"
+        ? "profile-a"
+        : authorization === "Bearer bf_native_profile_b_fixture"
+          ? "profile-b"
+          : "environment";
+      if (url.pathname.startsWith("/v1/bot/docs/d_profile_native")) {
+        profileRequests.push(`${profile} ${request.method} ${url.pathname}`);
+      }
       if (request.method === "GET" && url.pathname === "/v1/bot/drive/spaces") {
         return Response.json({ spaces: [{ id: "shared:fixture", name: "Fixture space" }], page: { total: 1 } });
       }
@@ -97,13 +111,15 @@ function startGateway() {
           resetStarted.resolve();
           await resetGate.promise;
         }
-        if (!documents.has(metadata[1])) return Response.json({ error: "unknown fixture document" }, { status: 404 });
+        if (!documents.has(metadata[1]) && !profileDocuments.get(profile)?.has(metadata[1])) {
+          return Response.json({ error: "unknown fixture document" }, { status: 404 });
+        }
         return Response.json({ docId: metadata[1], docType: "doc", title: "Local fixture", role: "writer" });
       }
 
       const content = url.pathname.match(/^\/v1\/bot\/docs\/(d_[a-z_]+)\/content$/);
       if (content && request.method === "GET") {
-        const document = documents.get(content[1]);
+        const document = profileDocuments.get(profile)?.get(content[1]) ?? documents.get(content[1]);
         if (!document) return Response.json({ error: "unknown fixture document" }, { status: 404 });
         const response = Response.json({
           docId: content[1],
@@ -119,10 +135,10 @@ function startGateway() {
         return response;
       }
       if (content && request.method === "PATCH") {
-        const document = documents.get(content[1]);
+        const document = profileDocuments.get(profile)?.get(content[1]) ?? documents.get(content[1]);
         if (!document) return Response.json({ error: "unknown fixture document" }, { status: 404 });
         const ifMatch = request.headers.get("if-match");
-        patches.push({ id: content[1], ifMatch });
+        patches.push({ id: content[1], ifMatch, ...(content[1] === "d_profile_native" ? { profile } : {}) });
         if (ifMatch !== document.version) {
           return Response.json({ error: { code: "base_version_stale", message: "stale fixture version" } }, { status: 412 });
         }
@@ -149,12 +165,13 @@ function startGateway() {
       return new Response("unexpected local gateway request", { status: 404 });
     },
   });
-  return { server, documents, patches, unexpected, docsRequests };
+  return { server, documents, patches, unexpected, docsRequests, profileDocuments, profileRequests };
 }
 
-test("real OMP host keeps native provenance and local/Octo read-write-edit behavior", async () => {
+test("real OMP host keeps native provenance and profile-scoped Octo read-write-edit behavior", async () => {
   const gateway = startGateway();
   const cwd = await mkdtemp(join(tmpdir(), "omp-octo-native-"));
+  const home = await mkdtemp(join(tmpdir(), "omp-octo-native-home-"));
   const localFile = join(cwd, "ordinary.md");
   const pluginPath = resolve(import.meta.dir, "../src/index.ts");
   const sdkPath = resolve(import.meta.dir, "../node_modules/@oh-my-pi/pi-coding-agent/src/index.ts");
@@ -328,6 +345,31 @@ try {
   result.octo.httpsAfterEdit = await invoke("read", { path: "https://im.deepminer.com.cn/d/d_octouri" }, "octo-https-after-edit");
   result.octo.writeApproval = tier("write", { path: "octo://docs/d_write", content: "Whole replacement\\n\\nKeep me" });
   result.octo.write = await invoke("write", { path: "octo://docs/d_write", content: "Whole replacement\\n\\nKeep me" }, "octo-write");
+  result.help = {};
+  result.help.canonical = await invoke("read", { path: "octo://_help/docs" }, "help-docs-canonical");
+  result.help.docsAlias = await invoke("read", { path: "octo://docs/_help/" }, "help-docs-alias");
+  result.help.driveAlias = await invoke("read", { path: "octo://drive/_help/" }, "help-drive-alias");
+  result.help.loopAlias = await invoke("read", { path: "octo://loop/_help/" }, "help-loop-alias");
+  result.help.write = await invoke("write", { path: "octo://docs/_help/", content: "must be denied" }, "help-write");
+  result.profile = {};
+  result.profile.path = "octo://docs/d_profile_native?profile=profile-a";
+  result.profile.read = await invoke("read", { path: result.profile.path }, "profile-read-a");
+  result.profile.readHeader = header(result.profile.read.text);
+  result.profile.crossEdit = await invoke(
+    "edit",
+    { input: patch(result.profile.readHeader.replace("?profile=profile-a", "?profile=profile-b"), 1, "Cross-profile write") },
+    "profile-cross-edit",
+  );
+  result.profile.edit = await invoke(
+    "edit",
+    { input: patch(result.profile.readHeader, 1, "Profile A edited") },
+    "profile-edit-a",
+  );
+  result.profile.write = await invoke(
+    "write",
+    { path: result.profile.path, content: "Profile A direct write" },
+    "profile-write-a",
+  );
   result.legacy = { path: "octo://d_legacy" };
   result.legacy.read = await invoke("read", { path: result.legacy.path }, "legacy-read");
   result.legacy.write = await invoke("write", { path: result.legacy.path, content: "Legacy write must stay closed" }, "legacy-write");
@@ -426,10 +468,35 @@ try {
 `;
 
   try {
+    const loginEnv: Record<string, string | undefined> = {
+      ...process.env,
+      HOME: home,
+      OCTO_CONFIG_DIR: join(home, ".octo-cli"),
+      OCTO_API_BASE_URL: `http://127.0.0.1:${gateway.server.port}`,
+      OCTO_CREDENTIAL_MODE: "",
+    };
+    delete loginEnv.OCTO_TOKEN;
+    delete loginEnv.OCTO_BOT_TOKEN;
+    delete loginEnv.OCTO_BOT_ID;
+    delete loginEnv.OCTO_TASK_TOKEN;
+    for (const [profile, bot, token] of [
+      ["profile-a", "ob_profile_a", "bf_native_profile_a_fixture"],
+      ["profile-b", "ob_profile_b", "bf_native_profile_b_fixture"],
+    ]) {
+      const login = Bun.spawn(
+        ["octo-cli", "auth", "login", "--profile", profile, "--bot-id", bot, "--with-token"],
+        { env: loginEnv, stdin: "pipe", stdout: "ignore", stderr: "ignore" },
+      );
+      login.stdin.write(`${token}\n`);
+      login.stdin.end();
+      expect(await login.exited).toBe(0);
+    }
     const child = Bun.spawn([process.execPath, "-e", hostProgram], {
       cwd,
       env: {
         ...process.env,
+        HOME: home,
+        OCTO_CONFIG_DIR: join(home, ".octo-cli"),
         PI_EDIT_VARIANT: "hashline",
         PI_STRICT_EDIT_MODE: "1",
         OCTO_NATIVE_CWD: cwd,
@@ -505,6 +572,20 @@ try {
     expect(result.octo.writeApproval).toBe("write");
     expect(result.octo.write.isError).toBe(false);
     expect(result.octo.write.text).toContain("octo://docs/d_write");
+    expect(result.help.canonical.isError).toBe(false);
+    expect(result.help.canonical.text).toContain("octo://docs/<docId>");
+    expect(result.help.docsAlias.text).toContain("octo://_help/docs");
+    expect(result.help.driveAlias.text).toContain("octo://_help/drive");
+    expect(result.help.loopAlias.text).toContain("octo://_help/loop");
+    expect(result.help.write.isError).toBe(true);
+    expect(result.profile.read.isError).toBe(false);
+    expect(result.profile.read.text).toContain(result.profile.path);
+    expect(result.profile.readHeader).toContain("?profile=profile-a");
+    expect(result.profile.crossEdit.isError).toBe(true);
+    expect(result.profile.edit.isError).toBe(false);
+    expect(result.profile.edit.text).toContain("?profile=profile-a");
+    expect(result.profile.write.isError).toBe(false);
+    expect(result.profile.write.text).toContain(result.profile.path);
     expect(result.legacy.read.isError).toBe(true);
     expect(result.legacy.read.text).toMatch(/octo:\/\/d_legacy|unsupported|not supported|invalid/i);
     expect(result.legacy.write.isError).toBe(true);
@@ -514,6 +595,7 @@ try {
     expect(result.loop.isError).toBe(true);
     expect(gateway.docsRequests.some(request => /d_legacy|d_loop|\/docs\/loop|not-a-doc/.test(request))).toBe(false);
     expect(gateway.docsRequests.some(request => request.includes("d_octouri"))).toBe(true);
+    expect(gateway.docsRequests.some(request => /\/docs\/_help|\/docs\/_help\//.test(request))).toBe(false);
 
     expect(result.https.read.isError).toBe(false);
     expect(result.https.read.text).toContain(result.https.path);
@@ -576,10 +658,18 @@ try {
     expect(gateway.patches.some(patch => patch.id === "d_cross")).toBe(false);
     expect(gateway.patches.some(patch => patch.id === "d_device")).toBe(false);
     expect(gateway.patches.some(patch => patch.id === "d_denied")).toBe(false);
+    expect(gateway.profileDocuments.get("profile-a")?.get("d_profile_native")?.blocks).toEqual(["Profile A direct write"]);
+    expect(gateway.profileDocuments.get("profile-b")?.get("d_profile_native")?.blocks).toEqual(["Profile original"]);
+    expect(gateway.profileRequests.some(request => request === "profile-a GET /v1/bot/docs/d_profile_native")).toBe(true);
+    expect(gateway.profileRequests.some(request => request === "profile-a PATCH /v1/bot/docs/d_profile_native/content")).toBe(true);
+    expect(gateway.profileRequests.some(request => request === "profile-b PATCH /v1/bot/docs/d_profile_native/content")).toBe(false);
 
     expect(gateway.unexpected).toEqual([]);
   } finally {
     gateway.server.stop();
-    await rm(cwd, { recursive: true, force: true });
+    await Promise.all([
+      rm(cwd, { recursive: true, force: true }),
+      rm(home, { recursive: true, force: true }),
+    ]);
   }
 });

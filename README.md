@@ -18,7 +18,6 @@ omp plugin install wtm@winged-dragon-org
 | `dispatcher` | skill | 已确认 spec 与可拆分跨模块任务的实施调度；subagent 承担主体实现，Main 调度、审查、验证及少量低成本配套修改，默认中文交互 |
 | `autoresearch-helper` | skill | 指导编写 `autoresearch.sh`，将抽象目标转为可验证评测，附 `omp -p` 模型评分示例 |
 | `skill-gate` | extension + skill | `when:` frontmatter gates a skill on env vars, os/arch, cwd, marker files or PATH binaries; `/skill-gate` explains each decision |
-| `spec` | skill | `spec-design` — design interview that converges an idea into an implementable spec in `docs/specs/`, one product-level decision at a time |
 | `multica-mention-guard` | extension | Publishes a Multica task's final message verbatim and gates `session_stop` on valid `mention://` targets, reminding once |
 | `omfg` | skill | `omfg` — author a TTSR stream rule that catches the class of failure behind a complaint, with a corpus that scores it; manual invocation only (`/skill:omfg`) |
 | `managed-skill-manager` | skill | `managed-skill-merge` — 审计并合并膨胀的 managed skill 库：按判据聚类、并行无损合并，附 `skill_audit.py`（清单 / 重叠排名 / 结构与链接校验） |
