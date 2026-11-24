@@ -7,7 +7,7 @@ omp plugin marketplace add WingedDragonOrg/omp-marketplace
 omp plugin install octo@winged-dragon-org
 ```
 
-需要在运行 OMP 的环境中安装并配置 `octo-cli`。默认使用 CLI 的 `default` profile。对原生 Docs、Drive 列表及创建 URI、Loop 读写可通过唯一、非空的 `?profile=<name>` 选择已配置的 profile；HTTPS Docs 别名会规范化为原生 Docs 路径，也支持此参数。省略时使用 CLI 默认 profile。格式错误、重复或未知查询参数，以及 task credential mode 下显式指定 profile 都会报错，不会静默丢弃参数或回退身份；所选身份贯穿读取、预览、写入和编辑快照。设置 `OCTO_BOT_ID`、`OCTO_TOKEN` 或 `OCTO_BOT_TOKEN` 时，沿用 CLI 的环境凭据优先级。CLI 身份、权限和服务端错误会传给调用方。
+需要在运行 OMP 的环境中安装并配置 `octo-cli`。在 `/settings` → **Tools** → **Available Tools** 的 **Octo profile** 设置原生工具使用的 profile，默认是 `default`。原生 URI 和 HTTPS Docs 别名也可通过唯一、非空的 `?profile=<name>` 为单次操作选择 profile，优先于设置。设置为 `default` 时，环境凭据 `OCTO_BOT_ID`、`OCTO_TOKEN` 或 `OCTO_BOT_TOKEN` 沿用 CLI 的优先级；设置其他 profile 或在 URI 显式指定时使用该 profile。task credential mode 使用任务身份，忽略设置并拒绝 URI 显式指定 profile。格式错误、重复或未知查询参数会报错；所选身份贯穿读取、预览、写入和编辑快照。认证或权限错误会提示选择 profile 或更改设置。
 
 插件针对 OMP 18.18.7 的内部协议和原生工具接口实现；升级 OMP 后应先验证兼容性。Octo 文档的 `edit` 使用 OMP 的 hashline 模式，包含按行范围读取和快照校验。某些模型会将 hashline 自动切换为其他编辑模式；如需固定 hashline，可将 `edit.mode` 设为 `hashline` 并在启动 OMP 前设置 `PI_STRICT_EDIT_MODE=1`。
 
@@ -31,7 +31,7 @@ omp plugin install octo@winged-dragon-org
 
 使用原生 `read` 查看本地 URL 帮助：`octo://_help/docs`、`octo://_help/drive` 或 `octo://_help/loop`。URI 的最后一段指定 Docs、Drive 或 Loop 帮助；帮助内容不访问服务端。
 
-原生 Octo URI 可附加唯一、非空的 `?profile=<name>`，选择已配置的 CLI profile。它适用于 Docs、Drive 列表和两种创建 URI、Loop 读取与变更；HTTPS Docs 别名在规范化为原生 Docs 路径后也支持此参数。省略时使用 CLI 默认 profile。未知、重复或格式错误的查询参数、空 profile 值，以及 task credential mode 下显式指定 profile 都会失败，不会忽略参数或切换身份。
+原生 Octo URI 可附加唯一、非空的 `?profile=<name>`，选择已配置的 CLI profile，优先于 **Octo profile** 设置。它适用于 Docs、Drive 列表和创建 URI、Loop 读取与变更；HTTPS Docs 别名在规范化为原生 Docs 路径后也支持此参数。未知、重复或格式错误的查询参数、空 profile 值，以及 task credential mode 下显式指定 profile 都会失败，不会忽略参数或切换身份。
 
 路径使用 `octo://docs/<docId>` 或 `https://im.deepminer.com.cn/d/<docId>`。普通文档以 Markdown 呈现，HTML 文档以 HTML 源码呈现；表格、白板及其他类型不支持。文档中不能直接表示的富文本节点以标记显示；无法证明无损的修改会被拒绝。已有文档的 `write` 表示整体替换；`write` 和 `edit` 都使用服务端版本检查。
 

@@ -186,7 +186,11 @@ function cliFailure(
 ): OctoCliError {
   const confirmedRejection =
     errorType === "auth_error" || errorType === "permission" || errorType === "validation";
-  return new OctoCliError(diagnostics, mutation && !confirmedRejection ? "unknown" : "rejected", errorType);
+  const profileHint = process.env.OCTO_CREDENTIAL_MODE !== "task" &&
+    (errorType === "auth_error" || errorType === "permission")
+    ? "\nChoose another identity with ?profile=<name> in the Octo URI or change octo.profile in Settings → Tools."
+    : "";
+  return new OctoCliError(diagnostics + profileHint, mutation && !confirmedRejection ? "unknown" : "rejected", errorType);
 }
 
 export function runOctoCliEnvelope(
@@ -297,7 +301,11 @@ export function runOctoCliEnvelope(
       const diagnostic = code === 0
         ? [`octo-cli returned invalid JSON: ${output}`, errors].filter(Boolean).join("\n")
         : [output, errors].filter(Boolean).join("\n") || `octo-cli exited with ${code ?? exitSignal}`;
-      reject(cliFailure(diagnostic, undefined, mutation && childStarted));
+      let errorType: string | undefined;
+      try {
+        errorType = errorTypeFromEnvelope(JSON.parse(errors));
+      } catch {}
+      reject(cliFailure(diagnostic, errorType, mutation && childStarted));
       return;
     }
 

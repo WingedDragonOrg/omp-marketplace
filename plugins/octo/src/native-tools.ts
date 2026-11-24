@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { realpathSync } from "node:fs";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
@@ -68,6 +69,25 @@ const octoEnabled = lookup("octo.enabled") ?? register({
 });
 const ordered = orderedSettings() as Array<typeof octoEnabled>;
 if (!ordered.includes(octoEnabled)) ordered.push(octoEnabled);
+const octoProfile = lookup("octo.profile") ?? register({
+  id: "octo.profile",
+  type: "string",
+  default: "default",
+  ui: {
+    tab: "tools",
+    group: "Available Tools",
+    label: "Octo profile",
+    description: "Default Octo CLI profile for native tools",
+  },
+});
+if (!ordered.includes(octoProfile)) ordered.push(octoProfile);
+const profileContext = new AsyncLocalStorage<string | undefined>();
+
+function withOctoProfile<T>(session: ToolSession, action: () => T): T {
+  const configured = octoProfile.get(session.settings) as string;
+  const profile = configured === "default" || process.env.OCTO_CREDENTIAL_MODE === "task" ? undefined : configured;
+  return profileContext.run(profile, action);
+}
 
 type ToolResult = {
   content: Array<{ type: string; text?: string; [key: string]: unknown }>;
@@ -519,11 +539,14 @@ function decodeDocumentId(id: string): string | undefined {
     return undefined;
   }
 }
-function parseProfileUrl(rawPath: string): ParsedProfileUrl {
+function parseProfileUrl(rawPath: string, useConfiguredProfile = true): ParsedProfileUrl {
   if (rawPath.includes("#")) return { kind: "invalid", message: `Octo native URLs do not support fragments: '${rawPath}'` };
   const queryIndex = rawPath.indexOf("?");
   const path = queryIndex < 0 ? rawPath : rawPath.slice(0, queryIndex);
-  if (queryIndex < 0) return { kind: "ok", path, rawQuery: "" };
+  if (queryIndex < 0) {
+    const profile = useConfiguredProfile ? profileContext.getStore() : undefined;
+    return { kind: "ok", path, ...(profile !== undefined ? { profile } : {}), rawQuery: "" };
+  }
   const rawQuery = rawPath.slice(queryIndex + 1);
   const entries = [...new URLSearchParams(rawQuery)];
   if (entries.length !== 1 || entries[0]?.[0] !== "profile") {
@@ -548,7 +571,7 @@ function parseHelpPath(rawPath: string): ParsedHelpPath {
   const nativePath = rawPath.split(/[?#]/, 1)[0]!;
   const matches = /^octo:\/\/(?:_help|docs\/_help|drive\/_help|loop\/_help)(?:\/([^/?#]+))?\/?$/i.exec(nativePath);
   if (!matches) return { kind: "other" };
-  const parsedUrl = parseProfileUrl(rawPath);
+  const parsedUrl = parseProfileUrl(rawPath, false);
   if (parsedUrl.kind === "invalid") return { kind: "invalid", message: parsedUrl.message };
   if (parsedUrl.profile !== undefined) {
     return { kind: "invalid", message: "Local Octo help URLs do not accept a profile selector" };
@@ -2222,7 +2245,7 @@ const nativeEditExecute = EditTool.prototype.execute;
 const nativeEditOpenArgStream = EditTool.prototype.openArgStream;
 const editStreams = new WeakMap<EditTool, Map<string, EditStreamState>>();
 const editStreamTools = new Set<EditTool>();
-const patchedWriteExecute: typeof WriteTool.prototype.execute = async function (
+const executeWriteWithProfile: typeof WriteTool.prototype.execute = async function (
   this: WriteTool,
   toolCallId,
   params,
@@ -2841,7 +2864,7 @@ function recordOctoReadSeenLines(session: ToolSession, filePath: string | undefi
 }
 
 
-const patchedReadExecute: typeof ReadTool.prototype.execute = async function (
+const executeReadWithProfile: typeof ReadTool.prototype.execute = async function (
   this: ReadTool,
   toolCallId,
   params,
@@ -3023,7 +3046,7 @@ const patchedEditOpenArgStream: typeof EditTool.prototype.openArgStream = functi
       if (state.branch === "pending") state.chunks.push(delta);
     },
     end(args: unknown) {
-      selectStreamBranch(state, args);
+      withOctoProfile(session, () => selectStreamBranch(state, args));
       state.argsJson = JSON.stringify(args);
     },
     cancel() {
@@ -3413,7 +3436,7 @@ function formatLoopApprovalDetails(prepared: LoopPreparedCall, args: unknown): s
 
 
 
-const patchedEditExecute: typeof EditTool.prototype.execute = async function (
+const executeEditWithProfile: typeof EditTool.prototype.execute = async function (
   this: EditTool,
   toolCallId,
   params,
@@ -3656,6 +3679,16 @@ const patchedEditExecute: typeof EditTool.prototype.execute = async function (
   } finally {
     lease.release();
   }
+};
+
+const patchedReadExecute: typeof ReadTool.prototype.execute = function (this: ReadTool, ...args) {
+  return withOctoProfile(toolSessionOfRead(this), () => executeReadWithProfile.apply(this, args));
+};
+const patchedWriteExecute: typeof WriteTool.prototype.execute = function (this: WriteTool, ...args) {
+  return withOctoProfile(toolSessionOfWrite(this), () => executeWriteWithProfile.apply(this, args));
+};
+const patchedEditExecute: typeof EditTool.prototype.execute = function (this: EditTool, ...args) {
+  return withOctoProfile(toolSessionOfEdit(this), () => executeEditWithProfile.apply(this, args));
 };
 
 function normalizedInputForToolCall(event: { toolName: string; input: unknown }, aliases: Map<string, string>): { input?: Record<string, unknown>; error?: string; writeTag?: string } {
@@ -4350,6 +4383,11 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
     const generationAtCall = runtime.captureManagerGeneration(context.sessionManager);
     const capturedTools = captureSessionTools(pi, context.sessionManager);
     await runtime.activateManager(context.sessionManager);
+    const tool = event.toolName === "read" ? capturedTools.read : event.toolName === "write" ? capturedTools.write : capturedTools.edit;
+    const session = tool && toolSessionFromNativeTool(tool);
+    const configured = session ? octoProfile.get(session.settings) as string : "default";
+    const profile = configured === "default" || process.env.OCTO_CREDENTIAL_MODE === "task" ? undefined : configured;
+    return profileContext.run(profile, async () => {
     if (event.toolName !== "read" && event.toolName !== "write" && event.toolName !== "edit") return;
     const aliases = new Map<string, string>();
     const rewritten = normalizedInputForToolCall(event, aliases);
@@ -4466,6 +4504,7 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
       return { input: isolatedInput };
     }
     return rewritten.input ? { input: rewritten.input } : undefined;
+    });
   });
   pi.on("tool_approval_requested", (event, context) => {
     if (event.toolName === "write" || event.toolName === "edit") {

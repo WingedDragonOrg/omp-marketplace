@@ -103,6 +103,9 @@ function startGateway() {
       }
       const metadata = url.pathname.match(/^\/v1\/bot\/docs\/(d_[a-z_]+)$/);
       if (request.method === "GET" && metadata) {
+        if (metadata[1] === "d_forbidden") {
+          return Response.json({ error: { code: "permission_denied", message: "fixture denied" } }, { status: 403 });
+        }
         if (metadata[1] === "d_cancel") {
           cancellationStarted.resolve();
           await cancellationGate.promise;
@@ -370,6 +373,19 @@ try {
     { path: result.profile.path, content: "Profile A direct write" },
     "profile-write-a",
   );
+  const profileSetting = settingRegistry.lookup("octo.profile");
+  result.configuredProfile = { entry: settingsUi.createSettingsHost().entries.find(entry => entry.path === "octo.profile") || null };
+  if (profileSetting) {
+    profileSetting.set(settings, "profile-b");
+    result.configuredProfile.read = await invoke("read", { path: "octo://docs/d_profile_native" }, "configured-profile-read");
+    result.configuredProfile.header = header(result.configuredProfile.read.text);
+    result.configuredProfile.edit = await invoke("edit", { input: patch(result.configuredProfile.header, 1, "Profile B edited") }, "configured-profile-edit");
+    result.configuredProfile.forbidden = await invoke("read", { path: "octo://docs/d_forbidden" }, "configured-profile-forbidden");
+    result.configuredProfile.explicit = await invoke("read", { path: "octo://docs/d_profile_native?profile=profile-a" }, "configured-profile-explicit");
+    profileSetting.set(settings, "missing-profile");
+    result.configuredProfile.missing = await invoke("read", { path: "octo://docs/" }, "configured-profile-missing");
+    profileSetting.set(settings, "default");
+  }
   result.legacy = { path: "octo://d_legacy" };
   result.legacy.read = await invoke("read", { path: result.legacy.path }, "legacy-read");
   result.legacy.write = await invoke("write", { path: result.legacy.path, content: "Legacy write must stay closed" }, "legacy-write");
@@ -586,6 +602,16 @@ try {
     expect(result.profile.edit.text).toContain("?profile=profile-a");
     expect(result.profile.write.isError).toBe(false);
     expect(result.profile.write.text).toContain(result.profile.path);
+    expect(result.configuredProfile.entry).not.toBeNull();
+    expect(result.configuredProfile.read.isError).toBe(false);
+    expect(result.configuredProfile.edit.isError).toBe(false);
+    expect(result.configuredProfile.explicit.text).toContain("Profile A direct write");
+    expect(result.configuredProfile.missing.isError).toBe(true);
+    expect(result.configuredProfile.missing.text).toContain("?profile=");
+    expect(result.configuredProfile.missing.text).toContain("octo.profile");
+    expect(result.configuredProfile.forbidden.isError).toBe(true);
+    expect(result.configuredProfile.forbidden.text).toContain("?profile=");
+    expect(result.configuredProfile.forbidden.text).toContain("octo.profile");
     expect(result.legacy.read.isError).toBe(true);
     expect(result.legacy.read.text).toMatch(/octo:\/\/d_legacy|unsupported|not supported|invalid/i);
     expect(result.legacy.write.isError).toBe(true);
@@ -659,10 +685,10 @@ try {
     expect(gateway.patches.some(patch => patch.id === "d_device")).toBe(false);
     expect(gateway.patches.some(patch => patch.id === "d_denied")).toBe(false);
     expect(gateway.profileDocuments.get("profile-a")?.get("d_profile_native")?.blocks).toEqual(["Profile A direct write"]);
-    expect(gateway.profileDocuments.get("profile-b")?.get("d_profile_native")?.blocks).toEqual(["Profile original"]);
+    expect(gateway.profileDocuments.get("profile-b")?.get("d_profile_native")?.blocks).toEqual(["Profile B edited"]);
     expect(gateway.profileRequests.some(request => request === "profile-a GET /v1/bot/docs/d_profile_native")).toBe(true);
     expect(gateway.profileRequests.some(request => request === "profile-a PATCH /v1/bot/docs/d_profile_native/content")).toBe(true);
-    expect(gateway.profileRequests.some(request => request === "profile-b PATCH /v1/bot/docs/d_profile_native/content")).toBe(false);
+    expect(gateway.profileRequests.filter(request => request === "profile-b PATCH /v1/bot/docs/d_profile_native/content")).toHaveLength(1);
 
     expect(gateway.unexpected).toEqual([]);
   } finally {
