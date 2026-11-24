@@ -20,7 +20,7 @@ Known relocation (omp 18.2.x): `pi-coding-agent/modes/theme/*` → `@oh-my-pi/pi
 1. Rewrite imports to the new specifier (follow the barrel for types/importable API; the host's own `pi-coding-agent/src/index.ts` shows the canonical barrel).
 2. Bump `@oh-my-pi/*` devDeps in the plugin's `package.json` to the running version, `bun install`, then `bun run typecheck` + `bun test`. `bun install` creates an untracked `bun.lock` — delete it (repo convention: no lockfiles committed).
 3. Bump the plugin version in **4 places** (cache dir is version-keyed; no bump = stale copy keeps running): `plugins/<name>/package.json`, `plugins/<name>/.omp-plugin/plugin.json`, `.omp-plugin/marketplace.json`, `.claude-plugin/marketplace.json` (two mirrors must stay byte-identical; `node scripts/check-catalog.mjs` verifies, commit hook enforces).
-4. Commit, push, run `./upgrade.sh` (updates local marketplace, force-reinstalls all installed plugins locally, then the same over SSH on `my-mini`).
+4. Commit, push, run `./upgrade.sh` on `my-mini` (updates local marketplace, force-reinstalls all installed plugins locally, then the same over SSH on `my-mbp`).
 5. Confirm the installed copy: check the new `cache/plugins/*___<newversion>` dir contains the migrated import.
 
 ## Verify resolution the way the runtime does

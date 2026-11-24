@@ -2,7 +2,7 @@
 set -euo pipefail
 
 readonly MARKETPLACE="winged-dragon-org"
-readonly REMOTE_HOST="my-mini"
+readonly REMOTE_HOST="my-mbp"
 
 list_installed_plugins() {
   omp plugin list |
