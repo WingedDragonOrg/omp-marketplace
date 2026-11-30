@@ -219,7 +219,7 @@
       "name": "octo",
       "description": "Read and edit Octo documents and Loop comments using native Oh My Pi tools",
       "source": "./octo",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "development",
       "keywords": ["octo", "documents", "loop", "read", "edit"],
       "author": {

@@ -48,6 +48,7 @@ function startGateway() {
   const unexpected: string[] = [];
   const docsRequests: string[] = [];
   const profileRequests: string[] = [];
+  const profileListRequests: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -59,6 +60,9 @@ function startGateway() {
         : authorization === "Bearer bf_native_profile_b_fixture"
           ? "profile-b"
           : "environment";
+      if (url.pathname === "/v1/bot/docs") {
+        profileListRequests.push(`${profile} ${request.method} ${url.pathname}`);
+      }
       if (url.pathname.startsWith("/v1/bot/docs/d_profile_native")) {
         profileRequests.push(`${profile} ${request.method} ${url.pathname}`);
       }
@@ -168,7 +172,7 @@ function startGateway() {
       return new Response("unexpected local gateway request", { status: 404 });
     },
   });
-  return { server, documents, patches, unexpected, docsRequests, profileDocuments, profileRequests };
+  return { server, documents, patches, unexpected, docsRequests, profileDocuments, profileRequests, profileListRequests };
 }
 
 test("real OMP host keeps native provenance and profile-scoped Octo read-write-edit behavior", async () => {
@@ -181,10 +185,13 @@ test("real OMP host keeps native provenance and profile-scoped Octo read-write-e
   const runtimeInitPath = resolve(import.meta.dir, "../node_modules/@oh-my-pi/pi-coding-agent/src/modes/runtime-init.ts");
 
   const hostProgram = `
-import * as settingRegistry from ${JSON.stringify(resolve(import.meta.dir, "../node_modules/@oh-my-pi/pi-coding-agent/src/config/registry.ts"))};
-import * as settingsUi from ${JSON.stringify(resolve(import.meta.dir, "../node_modules/@oh-my-pi/pi-coding-agent/src/config/settings-ui.ts"))};
+// The host must load before its source submodules install compatibility hooks.
 const sdk = await import(${JSON.stringify(sdkPath)});
+const settingRegistry = await import(${JSON.stringify(resolve(import.meta.dir, "../node_modules/@oh-my-pi/pi-coding-agent/src/config/registry.ts"))});
+const settingsUi = await import(${JSON.stringify(resolve(import.meta.dir, "../node_modules/@oh-my-pi/pi-coding-agent/src/config/settings-ui.ts"))});
 const runtime = await import(${JSON.stringify(runtimeInitPath)});
+// Load the source SDK graph before the host's legacy extension resolver.
+await import(process.env.OCTO_NATIVE_PLUGIN);
 const { AgentRegistry, Settings, SessionManager, createAgentSession } = sdk;
 const cwd = process.env.OCTO_NATIVE_CWD;
 const gateway = process.env.OCTO_NATIVE_GATEWAY;
@@ -380,6 +387,22 @@ try {
     result.configuredProfile.read = await invoke("read", { path: "octo://docs/d_profile_native" }, "configured-profile-read");
     result.configuredProfile.header = header(result.configuredProfile.read.text);
     result.configuredProfile.edit = await invoke("edit", { input: patch(result.configuredProfile.header, 1, "Profile B edited") }, "configured-profile-edit");
+    result.configuredProfile.grep = await invoke(
+      "grep",
+      { pattern: "Profile B edited", path: "octo://docs/d_profile_native" },
+      "configured-profile-grep",
+    );
+    result.configuredProfile.explicitGrep = await invoke(
+      "grep",
+      { pattern: "Profile A direct write", path: "octo://docs/d_profile_native?profile=profile-a" },
+      "configured-profile-explicit-grep",
+    );
+    result.configuredProfile.glob = await invoke("glob", { path: "octo://docs/*" }, "configured-profile-glob");
+    result.configuredProfile.explicitGlob = await invoke(
+      "glob",
+      { path: "octo://docs/*?profile=profile-a" },
+      "configured-profile-explicit-glob",
+    );
     result.configuredProfile.forbidden = await invoke("read", { path: "octo://docs/d_forbidden" }, "configured-profile-forbidden");
     result.configuredProfile.explicit = await invoke("read", { path: "octo://docs/d_profile_native?profile=profile-a" }, "configured-profile-explicit");
     profileSetting.set(settings, "missing-profile");
@@ -605,6 +628,17 @@ try {
     expect(result.configuredProfile.entry).not.toBeNull();
     expect(result.configuredProfile.read.isError).toBe(false);
     expect(result.configuredProfile.edit.isError).toBe(false);
+    expect(result.configuredProfile.grep.isError).toBe(false);
+    expect(result.configuredProfile.grep.text).toContain("Profile B edited");
+    expect(result.configuredProfile.explicitGrep.isError).toBe(false);
+    expect(result.configuredProfile.explicitGrep.text).toContain("Profile A direct write");
+    for (const glob of [result.configuredProfile.glob, result.configuredProfile.explicitGlob]) {
+      expect(glob.isError).toBe(false);
+      expect(glob.text).toContain("d_list_1");
+      expect(glob.text).toContain("d_list_101");
+    }
+    expect(gateway.profileListRequests).toContain("profile-b GET /v1/bot/docs");
+    expect(gateway.profileListRequests).toContain("profile-a GET /v1/bot/docs");
     expect(result.configuredProfile.explicit.text).toContain("Profile A direct write");
     expect(result.configuredProfile.missing.isError).toBe(true);
     expect(result.configuredProfile.missing.text).toContain("?profile=");
@@ -698,4 +732,4 @@ try {
       rm(home, { recursive: true, force: true }),
     ]);
   }
-});
+}, 60_000);

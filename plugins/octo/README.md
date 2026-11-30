@@ -35,6 +35,8 @@ omp plugin install octo@winged-dragon-org
 
 路径使用 `octo://docs/<docId>` 或 `https://im.deepminer.com.cn/d/<docId>`。普通文档以 Markdown 呈现，HTML 文档以 HTML 源码呈现；表格、白板及其他类型不支持。文档中不能直接表示的富文本节点以标记显示；无法证明无损的修改会被拒绝。已有文档的 `write` 表示整体替换；`write` 和 `edit` 都使用服务端版本检查。
 
+`grep` 可搜索单篇文档或 Loop 评论，并使用当前 Octo profile。`glob octo://docs/*` 列出可读取的普通文档和 HTML 文档；也可用 `octo://docs/*?profile=<name>` 指定身份。表格和白板不包含在 glob 结果中。
+
 新建资源用 `write` 并选择以下 URI，两者创建的资源不同：
 
 - `octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>?profile=<name>`：内容作为文本创建 Drive 文件/blob。返回的是 Drive 文件资源，不是 Octo 在线文档，不能用 `octo://docs/<docId>` 的 Docs 编辑流程修改。
@@ -49,3 +51,7 @@ Loop 使用 `octo://loop/workspaces/<workspaceId>/tasks/<taskId>`；其下的 `/
 二进制附件通过 `octo-cli loop attachment upload --workspace-id <workspaceId> --task-id <taskId> --file <本地文件>` 上传；通过 `octo-cli loop attachment download <attachmentId> --workspace-id <workspaceId> --output <本地文件>` 下载。上传结果的 `attachment_id` 可用于评论的 `attachment_ids`。
 
 普通文件和其他 URI 仍交由 OMP 原生工具处理。
+
+### 模型触发评测
+
+运行 `python3 plugins/octo/test/trigger-eval.py [provider/model]`，使用真实 OMP 和模型评估首轮工具选择；默认模型为 `openai-codex/gpt-6.1-terra`。评测包含 Octo 正例和本地文件、概念问答等近邻负例，分别输出触发、目标命名空间、调用参数和汇总。工具调用被拦截，不会执行读写；结果只衡量首轮选择，不代表操作成功率。评测禁用其他扩展、技能和项目上下文，结果不能直接代表完整会话。
