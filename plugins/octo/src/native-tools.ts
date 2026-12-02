@@ -3542,44 +3542,6 @@ async function prepareNativeWriteMutation(
         identity: pin.identity,
         gateway: pin.gateway,
       });
-PUT 3779.=3796:
-    const state = await runtime.sessionState(session, generation);
-    await enforcePlanModeWrite(session, source.route.canonicalPath, { op: "update" });
-    const pin = await captureLoopCredentialPin(source.route.profile, binding);
-    runtime.assertGeneration(generation);
-    const found = findDriveSnapshot(state.driveNodes, source.route.fileId, source.route.profile, {
-      identity: pin.identity,
-      gateway: pin.gateway,
-    });
-    if (!found) throw new Error(`Drive node '${source.route.canonicalPath}' must be read before it can be moved or renamed`);
-    const snapshot = found.snapshot;
-    const targetProfile = destination.route.profile ?? pin.profile;
-    if (
-      snapshot.scope.profile !== pin.profile ||
-      snapshot.scope.gateway !== pin.gateway ||
-      !sameLoopIdentity(snapshot.scope.identity as LoopIdentity, pin.identity)
-    ) {
-      throw new Error("Drive MV source snapshot belongs to another identity, profile, or gateway; read the source again before moving it");
-    }
-    if (targetProfile !== undefined && targetProfile !== pin.profile) {
-      throw new Error("Drive MV destination profile does not match the pinned source identity");
-    }
-PUT 3906.=3917:
-    await enforcePlanModeWrite(session, route.canonicalPath, { op: "update" });
-    const pin = await captureLoopCredentialPin(route.profile, binding);
-    runtime.assertGeneration(generation);
-    const found = findLoopTaskSnapshot(state.loopTasks, route.workspaceId, route.taskId, route.profile, {
-      identity: pin.identity,
-      gateway: pin.gateway,
-    });
-    if (!found) throw new Error(`Read Loop task '${route.canonicalPath}' before editing it`);
-    const filePath = state.loopTaskFiles.get(found.key);
-    if (!filePath) throw new Error(`Loop task hashline file for '${route.canonicalPath}' is unavailable; re-read before editing`);
-    if (
-      found.snapshot.profile !== pin.profile ||
-      found.snapshot.gateway !== pin.gateway ||
-      !sameLoopIdentity(found.snapshot.identity, pin.identity)
-    ) throw new Error("Loop task snapshot belongs to another identity, profile, or gateway; re-read before editing");
       if (!match) throw new Error(`No Loop task snapshot is available for '${loop.route.canonicalPath}'; read it before updating`);
       if (
         match.snapshot.profile !== pin.profile ||
@@ -3827,12 +3789,15 @@ async function prepareNativeEditMutation(
     const generation = runtime.generationRef(session);
     const binding = nativeLoopBinding(generation, callId);
     const state = await runtime.sessionState(session, generation);
-    const found = findDriveSnapshot(state.driveNodes, source.route.fileId, source.route.profile);
-    if (!found) throw new Error(`Drive node '${source.route.canonicalPath}' must be read before it can be moved or renamed`);
-    const snapshot = found.snapshot;
     await enforcePlanModeWrite(session, source.route.canonicalPath, { op: "update" });
     const pin = await captureLoopCredentialPin(source.route.profile, binding);
     runtime.assertGeneration(generation);
+    const found = findDriveSnapshot(state.driveNodes, source.route.fileId, source.route.profile, {
+      identity: pin.identity,
+      gateway: pin.gateway,
+    });
+    if (!found) throw new Error(`Drive node '${source.route.canonicalPath}' must be read before it can be moved or renamed`);
+    const snapshot = found.snapshot;
     const targetProfile = destination.route.profile ?? pin.profile;
     if (
       snapshot.scope.profile !== pin.profile ||
@@ -3954,12 +3919,15 @@ async function prepareNativeEditMutation(
   if (loop.kind === "loop" && loop.route.kind === "task") {
     const route = loop.route;
     await enforcePlanModeWrite(session, route.canonicalPath, { op: "update" });
-    const found = findLoopTaskSnapshot(state.loopTasks, route.workspaceId, route.taskId, route.profile);
+    const pin = await captureLoopCredentialPin(route.profile, binding);
+    runtime.assertGeneration(generation);
+    const found = findLoopTaskSnapshot(state.loopTasks, route.workspaceId, route.taskId, route.profile, {
+      identity: pin.identity,
+      gateway: pin.gateway,
+    });
     if (!found) throw new Error(`Read Loop task '${route.canonicalPath}' before editing it`);
     const filePath = state.loopTaskFiles.get(found.key);
     if (!filePath) throw new Error(`Loop task hashline file for '${route.canonicalPath}' is unavailable; re-read before editing`);
-    const pin = await captureLoopCredentialPin(route.profile, binding);
-    runtime.assertGeneration(generation);
     if (
       found.snapshot.profile !== pin.profile ||
       found.snapshot.gateway !== pin.gateway ||
