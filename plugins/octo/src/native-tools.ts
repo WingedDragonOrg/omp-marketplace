@@ -116,7 +116,6 @@ const octoProfile = lookup("octo.profile") ?? register({
 if (!ordered.includes(octoProfile)) ordered.push(octoProfile);
 const profileContext = new AsyncLocalStorage<string | undefined>();
 const explicitProfileContext = new AsyncLocalStorage<string>();
-const nativeToolCallContext = new AsyncLocalStorage<string>();
 
 function withOctoProfile<T>(session: ToolSession, action: () => T): T {
   const configured = octoProfile.get(session.settings) as string;
@@ -1590,6 +1589,7 @@ function toolSessionOfWrite(tool: WriteTool): ToolSession {
 
 
 class OctoNativeRuntime {
+  readonly nativeToolCallContext = new AsyncLocalStorage<{ callId: string; sourcePath?: string }>();
   #managerStates = new WeakMap<object, ManagerState>();
   #liveManagers = new Set<object>();
   #toolStates = new WeakMap<ToolSession, OctoSessionState>();
@@ -1911,18 +1911,6 @@ class OctoNativeRuntime {
     const state = await this.sessionState(session, ref, signal);
     const match = findLoopSnapshot(state.loopComments, workspaceId, taskId, commentId, profile);
     return match ? state.loopFiles.get(match.key) : undefined;
-  }
-  async loopTaskFileFor(
-    session: ToolSession,
-    workspaceId: string,
-    taskId: string,
-    ref: GenerationRef,
-    signal?: AbortSignal,
-    profile?: string,
-  ): Promise<string | undefined> {
-    const state = await this.sessionState(session, ref, signal);
-    const match = findLoopTaskSnapshot(state.loopTasks, workspaceId, taskId, profile);
-    return match ? state.loopTaskFiles.get(match.key) : undefined;
   }
 
   async recordHtmlDocument(
@@ -2475,6 +2463,7 @@ async function resolveLoopResource(
       runtime.assertCurrent(lease);
       const state = await runtime.sessionState(session, lease);
       const sourcePath = await runtime.recordLoopTask(state, route.workspaceId, route.taskId, result, lease);
+      runtime.nativeToolCallContext.getStore()!.sourcePath = sourcePath;
       const content = JSON.stringify(result.data, null, 2);
       return {
         url: route.canonicalPath,
@@ -2602,7 +2591,7 @@ const octoProtocol: ProtocolHandler = {
     }
     const session = context?.session;
     if (!session) throw new Error("Octo read requires an active tool session");
-    const callId = nativeToolCallContext.getStore() ?? "";
+    const callId = runtime.nativeToolCallContext.getStore()?.callId ?? "";
     return withOctoProfile(session, async () => {
       let lease = runtime.operationForSignal(session, context?.signal);
       const ownedLease = !lease;
@@ -4137,14 +4126,7 @@ const executeReadWithProfile: typeof ReadTool.prototype.execute = async function
           loop.route.profile,
         )
         : loop.route.kind === "task"
-          ? await runtime.loopTaskFileFor(
-            session,
-            loop.route.workspaceId,
-            loop.route.taskId,
-            lease,
-            lease.signal,
-            loop.route.profile,
-          )
+          ? runtime.nativeToolCallContext.getStore()?.sourcePath
           : undefined;
       if ((loop.route.kind === "comment" || loop.route.kind === "task") && !filePath && !result.isError) {
         return toolError(`Loop resource snapshot for '${loop.route.canonicalPath}' is unavailable in this session; re-read before editing`) as Awaited<ReturnType<typeof nativeReadExecute>>;
@@ -5180,7 +5162,7 @@ const executeEditWithProfile: typeof EditTool.prototype.execute = async function
 
 const patchedReadExecute: typeof ReadTool.prototype.execute = function (this: ReadTool, ...args) {
   return withOctoProfile(toolSessionOfRead(this), () =>
-    nativeToolCallContext.run(args[0], () => executeReadWithProfile.apply(this, args))
+    runtime.nativeToolCallContext.run({ callId: args[0] }, () => executeReadWithProfile.apply(this, args))
   );
 };
 
@@ -5296,12 +5278,12 @@ const patchedGlobExecute: typeof GlobTool.prototype.execute = function (
 };
 const patchedWriteExecute: typeof WriteTool.prototype.execute = function (this: WriteTool, ...args) {
   return withOctoProfile(toolSessionOfWrite(this), () =>
-    nativeToolCallContext.run(args[0], () => executeWriteWithProfile.apply(this, args))
+    runtime.nativeToolCallContext.run({ callId: args[0] }, () => executeWriteWithProfile.apply(this, args))
   );
 };
 const patchedEditExecute: typeof EditTool.prototype.execute = function (this: EditTool, ...args) {
   return withOctoProfile(toolSessionOfEdit(this), () =>
-    nativeToolCallContext.run(args[0], () => executeEditWithProfile.apply(this, args))
+    runtime.nativeToolCallContext.run({ callId: args[0] }, () => executeEditWithProfile.apply(this, args))
   );
 };
 

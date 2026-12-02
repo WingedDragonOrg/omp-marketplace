@@ -82,8 +82,10 @@ test("real OMP routes Drive MV and Loop task CRUD through octo-cli with approval
       }
 
       let body: Record<string, unknown> | undefined;
+      let rawBody = "";
       if (request.method === "POST" || request.method === "PATCH") {
-        const value: unknown = await request.json();
+        rawBody = await request.text();
+        const value: unknown = JSON.parse(rawBody);
         if (value === null || typeof value !== "object" || Array.isArray(value)) {
           return Response.json({ error: { code: "invalid_body", message: "expected an object" } }, { status: 400 });
         }
@@ -98,7 +100,7 @@ test("real OMP routes Drive MV and Loop task CRUD through octo-cli with approval
         return Response.json({ url: `${gatewayUrl}/signed-content` });
       }
       if (request.method === "POST" && url.pathname === `${drivePath}/move`) {
-        const parent = body?.parent_id;
+        const parent = rawBody.match(/"parent_id"\s*:\s*"?(\d+)"?/)?.[1];
         const space = body?.target_space_id;
         driveNode = {
           ...driveNode,
@@ -206,11 +208,19 @@ globalThis.fetch = (input, init) => {
 const sessions = [];
 const prompts = [];
 function gate() { return { started: Promise.withResolvers(), release: Promise.withResolvers() }; }
+async function waitForPrompt(pending, operation, label) {
+  const outcome = await Promise.race([
+    pending.started.promise.then(prompt => ({ kind: "prompt", prompt })),
+    operation.then(result => ({ kind: "completed", result })),
+  ]);
+  if (outcome.kind !== "prompt") throw new Error(label + " completed before requesting approval: " + JSON.stringify(outcome.result));
+  return outcome.prompt;
+}
 async function openSession(name) {
   const gates = [];
   const settings = Settings.isolated({
     "edit.enforceSeenLines": false,
-    "tools.approvalMode": "write",
+    "tools.approvalMode": "always-ask",
     "tools.approval": {},
     "tools.xdev": true,
     "edit.mode": "hashline",
@@ -288,12 +298,13 @@ try {
   const source = "octo://drive/files/${driveFileId}";
   const target = "octo://drive/spaces/drive-space-b/folders/${targetParentId}/files/renamed%20name.md";
   const driveRead = await invoke(primary, "read", { path: source }, "drive-read-primary");
+  if (driveRead.isError) throw new Error("Drive read failed: " + driveRead.text);
   const driveContent = await invoke(primary, "read", { path: source + "/content" }, "drive-content-primary");
   const crossSessionMove = await invoke(secondary, "edit", { input: movePatch(source, target) }, "drive-cross-session-move");
   const beforeIdentity = await stats();
   const driveGate = gate(); primary.gates.push(driveGate);
   const pendingDriveMove = invoke(primary, "edit", { input: movePatch(source, target) }, "drive-identity-race");
-  const drivePrompt = await driveGate.started.promise;
+  const drivePrompt = await waitForPrompt(driveGate, pendingDriveMove, "Drive MV");
   await relogin(${JSON.stringify(tokenB)});
   driveGate.release.resolve();
   const identityRejectedMove = await pendingDriveMove;
@@ -316,7 +327,7 @@ try {
 
   const staleGate = gate(); primary.gates.push(staleGate);
   const pendingStaleUpdate = invoke(primary, "write", { path: taskPath, content: JSON.stringify({ title: "Must not overwrite B" }) }, "task-stale-update");
-  const stalePrompt = await staleGate.started.promise;
+  const stalePrompt = await waitForPrompt(staleGate, pendingStaleUpdate, "Loop task update");
   await control("/__set-task", { task_id: ${JSON.stringify(taskId)}, title: "Remote B" });
   const sameSessionReadB = await invoke(primary, "read", { path: taskPath }, "task-read-b-during-approval");
   staleGate.release.resolve();
