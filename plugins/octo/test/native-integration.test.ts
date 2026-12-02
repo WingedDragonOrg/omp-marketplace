@@ -232,6 +232,14 @@ const created = await createAgentSession({
 });
 const session = created.session;
 const sessions = [session];
+function useLazyToolDescriptions(target) {
+  const infos = target.getAllToolInfos();
+  target.getAllToolInfos = () => infos.map(info => ({
+    ...info,
+    get description() { return target.getToolByName(info.name).description; },
+  }));
+}
+useLazyToolDescriptions(session);
 async function openAdditionalSession(name, options = {}) {
   const additionalSettings = Settings.isolated({
     "tools.approvalMode": options.approvalMode || "write",
@@ -261,6 +269,7 @@ async function openAdditionalSession(name, options = {}) {
     toolNames: options.toolNames,
     agentRegistry: new AgentRegistry(),
   }).then(value => value.session);
+  useLazyToolDescriptions(additional);
   sessions.push(additional);
   await runtime.initializeExtensions(additional, {
     mode: "rpc",

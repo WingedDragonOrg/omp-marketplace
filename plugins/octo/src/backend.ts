@@ -115,9 +115,13 @@ export class OctoCliError extends Error {
   }
 }
 
-function mutationResource(args: readonly string[]): "document" | "comment" | undefined {
+function mutationResource(args: readonly string[]): "document" | "comment" | "task" | "drive" | "drive-mount" | undefined {
   if (
-    (args[0] === "docs" && args[1] === "content" && args[2] === "edit") ||
+    (args[0] === "docs" && (
+      args[1] === "create" ||
+      args[1] === "import" ||
+      args[1] === "content" && args[2] === "edit"
+    )) ||
     (args[0] === "html" && args[1] === "publish")
   ) {
     return "document";
@@ -128,13 +132,26 @@ function mutationResource(args: readonly string[]): "document" | "comment" | und
   ) {
     return "comment";
   }
+  if (args[0] === "loop" && args[1] === "task" && (args[2] === "create" || args[2] === "update")) {
+    return "task";
+  }
+  if (
+    args[0] === "drive" &&
+    (args[1] === "upload" && args[2] === "file" ||
+      args[1] === "file" && (args[2] === "move" || args[2] === "rename"))
+  ) {
+    return "drive";
+  }
+  if (args[0] === "drive" && args[1] === "doc" && args[2] === "mount") {
+    return "drive-mount";
+  }
   return undefined;
 }
 
 function canceledError(
   signal: AbortSignal,
   mutationStarted = false,
-  resource?: "document" | "comment",
+  resource?: "document" | "comment" | "task" | "drive" | "drive-mount",
   diagnostics = "",
 ): Error {
   const reason = signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted.");
@@ -151,6 +168,30 @@ function canceledError(
       "AbortError",
     );
   }
+  if (resource === "task") {
+    return new OctoCliError(
+      `${reason.message}${detail}; the Loop task mutation may have been submitted; re-read the task to verify its current state.`,
+      "unknown",
+      undefined,
+      "AbortError",
+    );
+  }
+  if (resource === "drive") {
+    return new OctoCliError(
+      `${reason.message}${detail}; the Drive node mutation may have been submitted; re-read the node to verify its current state.`,
+      "unknown",
+      undefined,
+      "AbortError",
+    );
+  }
+  if (resource === "drive-mount") {
+    return new OctoCliError(
+      `${reason.message}${detail}; the Drive mount may have been submitted; re-read the target before attempting recovery.`,
+      "unknown",
+      undefined,
+      "AbortError",
+    );
+  }
   return new OctoCliError(
     `${reason.message}${detail}; the comment write may have been submitted; re-read the comment to verify its current state.`,
     "unknown",
@@ -159,7 +200,10 @@ function canceledError(
   );
 }
 
-function throwIfAborted(signal?: AbortSignal, resource?: "document" | "comment"): void {
+function throwIfAborted(
+  signal?: AbortSignal,
+  resource?: "document" | "comment" | "task" | "drive" | "drive-mount",
+): void {
   if (signal?.aborted) throw canceledError(signal, false, resource);
 }
 
@@ -233,7 +277,9 @@ export function runOctoCliEnvelope(
     ? ["--profile", environment.profile]
     : cliEnv.OCTO_BOT_ID || cliEnv.OCTO_TOKEN || cliEnv.OCTO_BOT_TOKEN ||
       cliEnv.OCTO_CREDENTIAL_MODE === "task" ? [] : ["--profile", "default"];
-  const retryArgs = args[0] === "loop" && mutation ? ["--no-retry"] : [];
+  const retryArgs = mutation && !args.includes("--no-retry")
+    ? ["--no-retry"]
+    : [];
   const child = spawn("octo-cli", [...identityArgs, ...args, ...retryArgs, "--format", "json"], {
     stdio: ["pipe", "pipe", "pipe"],
     signal,
@@ -467,6 +513,39 @@ export async function listDocuments(
 }
 
 
+export function parseReadDocumentEnvelopes(
+  id: string,
+  metadataEnvelope: OctoCliEnvelope,
+  contentEnvelope: OctoCliEnvelope | undefined,
+  htmlSourceEnvelope: OctoCliEnvelope | undefined,
+  scope: OctoCliScope,
+): OctoDocument {
+  if (!id) throw new Error("A document ID is required.");
+  assertSameScope(scopeFromEnvelope(metadataEnvelope, scope.profile, scope.gateway), scope);
+  const metadata = requireRecord(metadataEnvelope.data, "document metadata");
+  if (metadata.docType === "doc") {
+    if (!contentEnvelope) throw new Error("Octo docs.get identified a doc document without a content response.");
+    assertSameScope(scopeFromEnvelope(contentEnvelope, scope.profile, scope.gateway), scope);
+    const content = requireRecord(contentEnvelope.data, "document content");
+    const version = requireString(content.baseVersion, "document baseVersion");
+    const sourceDocument = asProseMirrorNode(content.doc, "document body");
+    if (sourceDocument.type !== "doc") throw new Error("Octo docs.content.get returned a body that is not a ProseMirror doc");
+    return snapshot(id, "doc", renderDocument(sourceDocument), version, scope, { sourceDocument });
+  }
+  if (metadata.docType === "html") {
+    if (!htmlSourceEnvelope) throw new Error("Octo docs.get identified an HTML document without an HTML source response.");
+    assertSameScope(scopeFromEnvelope(htmlSourceEnvelope, scope.profile, scope.gateway), scope);
+    const slug = requireString(metadata.octoDocSlug, "HTML document slug from docs.get metadata");
+    const source = requireRecord(htmlSourceEnvelope.data, "HTML source");
+    const sourceSlug = requireString(source.slug, "HTML source slug");
+    if (sourceSlug !== slug) throw new Error(`Octo HTML source returned slug ${sourceSlug} for metadata slug ${slug}`);
+    const version = requirePositiveInteger(source.version, "HTML source version");
+    const text = requireStringAllowEmpty(source.html, "HTML source");
+    return snapshot(id, "html", text, version, scope, { slug });
+  }
+  throw new Error(`Unsupported Octo document type "${String(metadata.docType)}"; only doc and html documents are supported.`);
+}
+
 export async function readDocument(
   id: string,
   signal?: AbortSignal,
@@ -475,42 +554,21 @@ export async function readDocument(
   const environment = cliEnvironment(profile);
   const scope = await resolveOctoCliScope(profile, signal, environment);
   if (!scope) throw new Error("octo-cli did not resolve an API gateway for the selected identity.");
-  const gateway = scope.gateway;
   const metadataEnvelope = await runOctoCliEnvelope(["docs", "get", id], undefined, signal, environment);
-  assertSameScope(scopeFromEnvelope(metadataEnvelope, profile, gateway), scope);
   const metadata = requireRecord(metadataEnvelope.data, "document metadata");
-  const docType = metadata.docType;
-
-  if (docType === "doc") {
-    const contentEnvelope = await runOctoCliEnvelope(["docs", "content", "get", id], undefined, signal, environment);
-    assertSameScope(scopeFromEnvelope(contentEnvelope, profile, gateway), scope);
-    const content = requireRecord(contentEnvelope.data, "document content");
-    const version = requireString(content.baseVersion, "document baseVersion");
-    const sourceDocument = asProseMirrorNode(content.doc, "document body");
-    if (sourceDocument.type !== "doc") throw new Error("Octo docs.content.get returned a body that is not a ProseMirror doc");
-    const text = renderDocument(sourceDocument);
-    const currentScope = await resolveOctoCliScope(profile, signal, environment);
-    if (!currentScope) throw new Error("octo-cli did not resolve an API gateway after reading the document.");
-    assertSameScope(currentScope, scope);
-    return snapshot(id, "doc", text, version, scope, { sourceDocument });
-  }
-
-  if (docType === "html") {
+  let contentEnvelope: OctoCliEnvelope | undefined;
+  let htmlSourceEnvelope: OctoCliEnvelope | undefined;
+  if (metadata.docType === "doc") {
+    contentEnvelope = await runOctoCliEnvelope(["docs", "content", "get", id], undefined, signal, environment);
+  } else if (metadata.docType === "html") {
     const slug = requireString(metadata.octoDocSlug, "HTML document slug from docs.get metadata");
-    const sourceEnvelope = await runOctoCliEnvelope(["html", "source", slug], undefined, signal, environment);
-    assertSameScope(scopeFromEnvelope(sourceEnvelope, profile, gateway), scope);
-    const source = requireRecord(sourceEnvelope.data, "HTML source");
-    const sourceSlug = requireString(source.slug, "HTML source slug");
-    if (sourceSlug !== slug) throw new Error(`Octo HTML source returned slug ${sourceSlug} for metadata slug ${slug}`);
-    const version = requirePositiveInteger(source.version, "HTML source version");
-    const text = requireStringAllowEmpty(source.html, "HTML source");
-    const currentScope = await resolveOctoCliScope(profile, signal, environment);
-    if (!currentScope) throw new Error("octo-cli did not resolve an API gateway after reading the document.");
-    assertSameScope(currentScope, scope);
-    return snapshot(id, "html", text, version, scope, { slug });
+    htmlSourceEnvelope = await runOctoCliEnvelope(["html", "source", slug], undefined, signal, environment);
   }
-
-  throw new Error(`Unsupported Octo document type "${String(docType)}"; only doc and html documents are supported.`);
+  const document = parseReadDocumentEnvelopes(id, metadataEnvelope, contentEnvelope, htmlSourceEnvelope, scope);
+  const currentScope = await resolveOctoCliScope(profile, signal, environment);
+  if (!currentScope) throw new Error("octo-cli did not resolve an API gateway after reading the document.");
+  assertSameScope(currentScope, scope);
+  return document;
 }
 
 async function assertCurrentSnapshot(document: OctoDocument, signal?: AbortSignal): Promise<void> {

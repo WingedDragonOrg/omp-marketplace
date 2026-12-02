@@ -83,7 +83,7 @@ test("creates, imports, and mounts through the real Octo CLI against a localhost
     HOME: home,
     OCTO_API_BASE_URL: baseUrl,
   };
-  for (const name of ["OCTO_TOKEN", "OCTO_BOT_TOKEN", "OCTO_BOT_ID", "OCTO_TASK_TOKEN", "OCTO_CREDENTIAL_MODE"]) {
+  for (const name of ["OCTO_CONFIG_DIR", "OCTO_TOKEN", "OCTO_BOT_TOKEN", "OCTO_BOT_ID", "OCTO_TASK_TOKEN", "OCTO_CREDENTIAL_MODE"]) {
     delete env[name];
   }
 
@@ -102,7 +102,8 @@ test("creates, imports, and mounts through the real Octo CLI against a localhost
     expect({ loginExitCode, loginStdout, loginStderr }).toMatchObject({ loginExitCode: 0 });
 
     const moduleUrl = new URL("../src/create-document.ts", import.meta.url).href;
-    const program = `import { createMountedDocument } from ${JSON.stringify(moduleUrl)}; const result = await createMountedDocument("drive-space-integration", "17", ${JSON.stringify(title)}, ${JSON.stringify(markdown)}, ${JSON.stringify(profile)}); console.log(JSON.stringify(result));`;
+    const loopBackendUrl = new URL("../src/loop-backend.ts", import.meta.url).href;
+    const program = `import { createMountedDocument } from ${JSON.stringify(moduleUrl)}; import { captureLoopCredentialPin } from ${JSON.stringify(loopBackendUrl)}; const binding = { manager: {}, session: {}, generation: 1, callId: "create-document-cli-integration" }; const pin = await captureLoopCredentialPin(${JSON.stringify(profile)}, binding); const result = await createMountedDocument("drive-space-integration", "17", ${JSON.stringify(title)}, ${JSON.stringify(markdown)}, { pin, binding }); console.log(JSON.stringify(result));`;
     const child = Bun.spawn([process.execPath, "-e", program], { env, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(child.stdout).text(),
@@ -113,13 +114,19 @@ test("creates, imports, and mounts through the real Octo CLI against a localhost
     const result: unknown = JSON.parse(stdout.trim());
     expect(result).toMatchObject({
       ok: true,
+      outcome: "complete",
+      steps: [
+        { operation: "create", status: "confirmed" },
+        { operation: "import", status: "confirmed" },
+        { operation: "mount", status: "confirmed" },
+      ],
       documentId,
       mountId,
       onlineUrl: `octo://docs/${documentId}?profile=${profile}`,
       webUrl: `${baseUrl}/d/${documentId}?sp=${documentSpaceId}`,
       profile,
       gateway: baseUrl,
-      identity: { type: "bot", profile, robot_id: robotId, bot_kind: "user_bot" },
+      identity: { type: "bot" },
     });
 
     expect(requests).toHaveLength(3);

@@ -31,6 +31,28 @@ export interface LoopRead<T> {
   readonly gateway: string;
   readonly _pagination?: LoopPagination;
 }
+export interface LoopCredentialPin {
+  readonly identity: LoopIdentity;
+  readonly profile?: string;
+  readonly gateway: string;
+}
+
+export interface LoopCredentialPinBinding {
+  readonly manager: object;
+  readonly session: object;
+  readonly generation: number;
+  readonly callId: string;
+}
+
+export interface LoopCredentialPinRunResult {
+  readonly envelope: OctoCliEnvelope;
+  readonly identity: LoopIdentity;
+  readonly profile?: string;
+  readonly gateway: string;
+  readonly cleanupError?: unknown;
+  readonly cleanupFailed?: boolean;
+}
+
 
 export interface LoopAttachment extends JsonRecord {
   readonly id: string;
@@ -137,6 +159,65 @@ export class LoopMutationConfirmedCleanupError extends LoopMutationConfirmedResp
     this.cleanupDiagnostics = cleanupDiagnostics;
   }
 }
+export class LoopCredentialPinConfirmedResponseError extends Error {
+  readonly outcome = "confirmed";
+  readonly diagnostics: string;
+  readonly result: unknown;
+
+  constructor(diagnostics: string, result: unknown, cause?: unknown) {
+    super(diagnostics, { cause });
+    this.name = "LoopCredentialPinConfirmedResponseError";
+    this.diagnostics = diagnostics;
+    this.result = result;
+  }
+}
+
+export class LoopTaskMutationOutcomeUnknownError extends Error {
+  readonly outcome = "unknown";
+  readonly operation: "create" | "update";
+  readonly diagnostics: string;
+  readonly errorType?: string;
+
+  constructor(operation: "create" | "update", diagnostics: string, cause?: unknown) {
+    super(diagnostics, { cause });
+    this.name = "LoopTaskMutationOutcomeUnknownError";
+    this.operation = operation;
+    this.diagnostics = diagnostics;
+    this.errorType = cause instanceof OctoCliError ? cause.errorType : undefined;
+  }
+}
+
+export class LoopTaskMutationConfirmedResponseError extends Error {
+  readonly outcome = "confirmed";
+  readonly operation: "create" | "update";
+  readonly diagnostics: string;
+  readonly result: unknown;
+
+  constructor(operation: "create" | "update", diagnostics: string, result: unknown, cause?: unknown) {
+    super(diagnostics, { cause });
+    this.name = "LoopTaskMutationConfirmedResponseError";
+    this.operation = operation;
+    this.diagnostics = diagnostics;
+    this.result = result;
+  }
+}
+
+export class LoopTaskMutationConfirmedCleanupError extends LoopTaskMutationConfirmedResponseError {
+  readonly cleanupDiagnostics: string;
+
+  constructor(operation: "create" | "update", cleanupError: unknown, result: unknown) {
+    const cleanupDiagnostics = errorText(cleanupError);
+    super(
+      operation,
+      `Loop task ${operation} was confirmed by octo-cli, but private credential snapshot cleanup failed: ${cleanupDiagnostics}`,
+      result,
+      cleanupError,
+    );
+    this.name = "LoopTaskMutationConfirmedCleanupError";
+    this.cleanupDiagnostics = cleanupDiagnostics;
+  }
+}
+
 
 
 const PAGE_SIZE = 20;
@@ -224,6 +305,37 @@ interface LoopCredentialSnapshot {
   readonly gateway: string;
   readonly proof: string;
 }
+
+interface LoopCredentialPinState {
+  readonly credentials: LoopCredentialSnapshot;
+  readonly identity: LoopIdentity;
+  readonly binding: LoopCredentialPinBinding;
+}
+
+const credentialPinsSymbol = Symbol.for("oh-my-pi.octo.loop.credential-pins.v1");
+const existingCredentialPins = globalCredentialState[credentialPinsSymbol];
+const credentialPins = (() => {
+  if (existingCredentialPins instanceof WeakMap) {
+    return existingCredentialPins as WeakMap<object, LoopCredentialPinState>;
+  }
+  if (existingCredentialPins !== undefined) {
+    throw new Error("Invalid process-wide Octo Loop credential pin registry");
+  }
+  const generated = new WeakMap<object, LoopCredentialPinState>();
+  Object.defineProperty(globalThis, credentialPinsSymbol, {
+    value: generated,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+  return generated;
+})();
+
+interface LoopCliRunOptions {
+  readonly preserveCleanupFailure?: boolean;
+  readonly confirmResponseOnIdentityFailure?: boolean;
+}
+
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 
@@ -491,12 +603,73 @@ function isLoopCommentMutation(args: readonly string[]): boolean {
   );
 }
 
+function isLoopTaskMutation(args: readonly string[]): boolean {
+  return args[0] === "loop" && args[1] === "task" &&
+    (args[2] === "create" || args[2] === "update");
+}
+
+function loopTaskMutationOperation(args: readonly string[]): "create" | "update" | undefined {
+  return isLoopTaskMutation(args) ? args[2] as "create" | "update" : undefined;
+}
+
+function validateCredentialPinBinding(binding: LoopCredentialPinBinding): LoopCredentialPinBinding {
+  if (
+    !binding ||
+    typeof binding !== "object" ||
+    !binding.manager ||
+    typeof binding.manager !== "object" ||
+    !binding.session ||
+    typeof binding.session !== "object" ||
+    !Number.isSafeInteger(binding.generation) ||
+    binding.generation < 0 ||
+    typeof binding.callId !== "string" ||
+    binding.callId.length === 0
+  ) {
+    throw new Error("A Loop credential pin requires manager, session, generation, and callId binding.");
+  }
+  return Object.freeze({
+    manager: binding.manager,
+    session: binding.session,
+    generation: binding.generation,
+    callId: binding.callId,
+  });
+}
+
+function requireCredentialPinState(
+  pin: LoopCredentialPin,
+  binding: LoopCredentialPinBinding,
+): LoopCredentialPinState {
+  if (!pin || typeof pin !== "object") throw new Error("Invalid Loop credential pin.");
+  const state = credentialPins.get(pin);
+  if (!state) throw new Error("Loop credential pin is not registered in this process.");
+  const expectedBinding = validateCredentialPinBinding(binding);
+  if (
+    expectedBinding.manager !== state.binding.manager ||
+    expectedBinding.session !== state.binding.session ||
+    expectedBinding.generation !== state.binding.generation ||
+    expectedBinding.callId !== state.binding.callId
+  ) {
+    throw new Error("Loop credential pin belongs to a different manager, session, generation, or call.");
+  }
+  if (
+    pin.identity !== state.identity ||
+    pin.profile !== state.credentials.profile ||
+    pin.gateway !== state.credentials.gateway ||
+    !sameLoopIdentity(pin.identity, state.identity)
+  ) {
+    throw new Error("Loop credential pin identity or scope was altered.");
+  }
+  return state;
+}
+
+
 async function runLoopCli(
   args: string[],
   input?: string,
   signal?: AbortSignal,
   snapshot?: LoopCredentialSnapshot,
   profile?: string,
+  options: LoopCliRunOptions = {},
 ): Promise<{
   envelope: OctoCliEnvelope;
   identity: LoopIdentity;
@@ -505,10 +678,14 @@ async function runLoopCli(
   cleanupError?: unknown;
   cleanupFailed?: boolean;
 }> {
-  if (signal?.aborted && isLoopCommentMutation(args)) {
+  if (signal?.aborted && (
+    isLoopCommentMutation(args) ||
+    isLoopTaskMutation(args)
+  )) {
     const reason = signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted.");
+    const operation = loopTaskMutationOperation(args);
     throw new OctoCliError(
-      `${reason.message}; the comment write was not started.`,
+      `${reason.message}; the ${operation ? `Loop task ${operation}` : "Loop comment"} write was not started.`,
       "rejected",
       undefined,
       "AbortError",
@@ -526,10 +703,18 @@ async function runLoopCli(
       return runOctoCliEnvelope(args, input, signal, environment);
     }, signal);
   } catch (error) {
+    const taskOperation = loopTaskMutationOperation(args);
     if (isLoopCommentMutation(args) && !runStarted) {
       const diagnostics = errorText(error);
       throw new OctoCliError(
         `${diagnostics}; the comment write was not started.`,
+        "rejected",
+      );
+    }
+    if (taskOperation && !runStarted) {
+      const diagnostics = errorText(error);
+      throw new OctoCliError(
+        `${diagnostics}; the task ${taskOperation} was not started.`,
         "rejected",
       );
     }
@@ -540,25 +725,52 @@ async function runLoopCli(
   try {
     identity = identityFromEnvelope(envelope, credentials.proof);
   } catch (error) {
-    if (!isLoopCommentMutation(args)) throw error;
-    const operation = args[3] === "create" ? "create" : "update";
-    const result = { data: envelope.data };
-    if (runResult.cleanupFailed) {
-      throw new LoopMutationConfirmedCleanupError(
+    if (isLoopCommentMutation(args)) {
+      const operation = args[3] === "create" ? "create" : "update";
+      const result = { data: envelope.data };
+      if (runResult.cleanupFailed) {
+        throw new LoopMutationConfirmedCleanupError(
+          operation,
+          runResult.cleanupError,
+          result,
+          errorText(error),
+        );
+      }
+      throw new LoopMutationConfirmedResponseError(
         operation,
-        runResult.cleanupError,
+        `Loop comment ${operation} was confirmed by octo-cli, but its response identity could not be validated: ${errorText(error)}`,
         result,
-        errorText(error),
+        error,
       );
     }
-    throw new LoopMutationConfirmedResponseError(
-      operation,
-      `Loop comment ${operation} was confirmed by octo-cli, but its response identity could not be validated: ${errorText(error)}`,
-      result,
-      error,
-    );
+    const taskOperation = loopTaskMutationOperation(args);
+    if (taskOperation) {
+      const result = { data: envelope.data };
+      if (runResult.cleanupFailed) {
+        throw new LoopTaskMutationConfirmedCleanupError(taskOperation, runResult.cleanupError, result);
+      }
+      throw new LoopTaskMutationConfirmedResponseError(
+        taskOperation,
+        `Loop task ${taskOperation} was confirmed by octo-cli, but its response identity could not be validated: ${errorText(error)}`,
+        result,
+        error,
+      );
+    }
+    if (options.confirmResponseOnIdentityFailure) {
+      throw new LoopCredentialPinConfirmedResponseError(
+        `octo-cli returned a successful response, but its identity could not be validated: ${errorText(error)}`,
+        { data: envelope.data },
+        error,
+      );
+    }
+    throw error;
   }
-  if (runResult.cleanupFailed && !isLoopCommentMutation(args)) {
+  if (
+    runResult.cleanupFailed &&
+    !isLoopCommentMutation(args) &&
+    !isLoopTaskMutation(args) &&
+    !options.preserveCleanupFailure
+  ) {
     throw new Error(
       `The Octo Loop operation completed, but its private credential snapshot could not be removed: ${errorText(runResult.cleanupError)}`,
       { cause: runResult.cleanupError },
@@ -572,6 +784,149 @@ async function runLoopCli(
     ...(runResult.cleanupFailed
       ? { cleanupError: runResult.cleanupError, cleanupFailed: true }
       : {}),
+  };
+}
+
+export async function captureLoopCredentialPin(
+  profile: string | undefined,
+  binding: LoopCredentialPinBinding,
+  signal?: AbortSignal,
+): Promise<LoopCredentialPin> {
+  const selectedBinding = validateCredentialPinBinding(binding);
+  const credentials = await captureCredentialSnapshot(profile, signal);
+  const identityCommand = credentials.octoEnv.OCTO_CREDENTIAL_MODE === "task"
+    ? ["loop", "workspace", "list", "--page", "1", "--page-size", "1"]
+    : ["auth", "status"];
+  const result = await runLoopCli(identityCommand, undefined, signal, credentials);
+  const pin = deepFreeze({
+    identity: result.identity,
+    ...(result.profile !== undefined ? { profile: result.profile } : {}),
+    gateway: result.gateway,
+  });
+  credentialPins.set(pin, {
+    credentials,
+    identity: result.identity,
+    binding: selectedBinding,
+  });
+  return pin;
+}
+
+export async function assertLoopCredentialPinCurrent(
+  pin: LoopCredentialPin,
+  binding: LoopCredentialPinBinding,
+  signal?: AbortSignal,
+): Promise<void> {
+  const state = requireCredentialPinState(pin, binding);
+  try {
+    await assertCurrentCredentialSnapshot(state.credentials, signal);
+  } catch (error) {
+    throw new OctoCliError(
+      `${errorText(error)}; the pinned request was not started.`,
+      "rejected",
+      undefined,
+      "CredentialSnapshotError",
+    );
+  }
+}
+
+export async function runLoopCliWithCredentialPin(
+  args: string[],
+  input: string | undefined,
+  pin: LoopCredentialPin,
+  binding: LoopCredentialPinBinding,
+  signal?: AbortSignal,
+): Promise<LoopCredentialPinRunResult> {
+  const state = requireCredentialPinState(pin, binding);
+  const { credentials } = state;
+  const selectedArgs = [...args];
+  if (selectedArgs.some((arg) =>
+    arg === "--profile" || arg.startsWith("--profile=") ||
+    arg === "--bot-id" || arg.startsWith("--bot-id=")
+  )) {
+    throw new OctoCliError(
+      "A pinned Octo call cannot override its selected identity; the request was not started.",
+      "rejected",
+    );
+  }
+  if (
+    credentials.octoEnv.OCTO_CREDENTIAL_MODE === "task" &&
+    selectedArgs[0] !== "loop"
+  ) {
+    throw new OctoCliError(
+      "OCTO_CREDENTIAL_MODE=task only allows Loop commands; the pinned request was not started.",
+      "rejected",
+    );
+  }
+  await assertLoopCredentialPinCurrent(pin, binding, signal);
+  const result = await runLoopCli(
+    selectedArgs,
+    input,
+    signal,
+    credentials,
+    undefined,
+    { preserveCleanupFailure: true, confirmResponseOnIdentityFailure: true },
+  );
+  if (
+    !sameLoopIdentity(result.identity, pin.identity) ||
+    result.profile !== pin.profile ||
+    result.gateway !== pin.gateway
+  ) {
+    throw new LoopCredentialPinConfirmedResponseError(
+      "octo-cli returned a successful response, but the actual identity or gateway did not match the pinned scope.",
+      { data: result.envelope.data },
+    );
+  }
+  return result;
+}
+
+export async function readLoopWorkspacesWithCredentialPin(
+  pin: LoopCredentialPin,
+  binding: LoopCredentialPinBinding,
+  signal?: AbortSignal,
+): Promise<LoopRead<readonly Readonly<JsonRecord>[]>> {
+  const state = requireCredentialPinState(pin, binding);
+  await assertCurrentCredentialSnapshot(state.credentials, signal);
+  return readAllPages(
+    (page) => ["loop", "workspace", "list", "--page", String(page), "--page-size", String(PAGE_SIZE)],
+    parseWorkspace,
+    (workspace) => requireUuid(workspace.workspace_id, "workspace_id"),
+    signal,
+    undefined,
+    state.credentials,
+  );
+}
+
+export async function readLoopTaskWithCredentialPin(
+  workspaceId: string,
+  taskId: string,
+  pin: LoopCredentialPin,
+  binding: LoopCredentialPinBinding,
+  signal?: AbortSignal,
+): Promise<LoopRead<Readonly<JsonRecord>>> {
+  const workspace = requireUuid(workspaceId, "workspace_id");
+  const task = requireUuid(taskId, "task_id");
+  const result = await runLoopCliWithCredentialPin(
+    ["loop", "task", "get", task, "--workspace-id", workspace],
+    undefined,
+    pin,
+    binding,
+    signal,
+  );
+  if (result.cleanupFailed) {
+    throw new Error(
+      `The Loop task read completed, but its private credential snapshot could not be removed: ${errorText(result.cleanupError)}`,
+      { cause: result.cleanupError },
+    );
+  }
+  const data = parseTask(result.envelope.data, workspace);
+  if (requireUuid(data.task_id, "task_id") !== task) {
+    throw new Error("octo-cli returned a different Loop task than requested");
+  }
+  return {
+    data,
+    identity: result.identity,
+    ...(result.profile !== undefined ? { profile: result.profile } : {}),
+    gateway: result.gateway,
   };
 }
 

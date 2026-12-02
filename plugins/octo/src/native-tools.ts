@@ -37,6 +37,8 @@ import { resolveOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/output-
 import { formatGroupedPaths } from "@oh-my-pi/pi-utils";
 
 import {
+  assertLoopCredentialPinCurrent,
+  captureLoopCredentialPin,
   createLoopComment,
   currentLoopIdentity,
   LoopMutationConfirmedCleanupError,
@@ -45,7 +47,7 @@ import {
   previewLoopComment,
   readLoopComment,
   readLoopComments,
-  readLoopTask,
+  readLoopTaskWithCredentialPin,
   readLoopTasks,
   readLoopWorkspaces,
   sameLoopIdentity,
@@ -53,7 +55,36 @@ import {
   type LoopCommentPreview,
   type LoopCommentPreviewInput,
   type LoopCommentSnapshot,
+  type LoopCredentialPin,
+  type LoopCredentialPinBinding,
+  type LoopIdentity,
+  type LoopRead,
 } from "./loop-backend.ts";
+import {
+  commitLoopTaskMutation,
+  prepareLoopTaskCreate,
+  prepareLoopTaskUpdate,
+  type LoopTaskMutationPlan,
+} from "./loop-task-crud.ts";
+import {
+  createHtmlDocument,
+  readHtmlDocument,
+  updateHtmlDocument,
+  type HtmlCreateResult,
+  type HtmlDocumentSnapshot,
+  type HtmlDriveTarget,
+} from "./html-crud.ts";
+import {
+  moveDriveNode,
+  planDriveNodeMove,
+  readDriveContent,
+  readDriveNode,
+  type DriveCredentialBinding,
+  type DriveMoveTarget,
+  type DriveMutationPlanStep,
+  type DriveMutationResult,
+  type DriveNodeSnapshot,
+} from "./drive-crud.ts";
 import { isRecord, listDocuments, readDocument, runOctoCliEnvelope, writeDocument, type OctoDocument } from "./backend.ts";
 import { createDriveFile, createMountedDocument, mountExistingDocument } from "./create-document.ts";
 import { getNativeHelp, type NativeHelpNamespace } from "./native-help.ts";
@@ -85,6 +116,7 @@ const octoProfile = lookup("octo.profile") ?? register({
 if (!ordered.includes(octoProfile)) ordered.push(octoProfile);
 const profileContext = new AsyncLocalStorage<string | undefined>();
 const explicitProfileContext = new AsyncLocalStorage<string>();
+const nativeToolCallContext = new AsyncLocalStorage<string>();
 
 function withOctoProfile<T>(session: ToolSession, action: () => T): T {
   const configured = octoProfile.get(session.settings) as string;
@@ -119,6 +151,7 @@ type OctoTarget = {
 type LoopRoute =
   | { kind: "workspaces"; canonicalPath: string; profile?: string }
   | { kind: "tasks"; workspaceId: string; canonicalPath: string; profile?: string }
+  | { kind: "taskCreate"; workspaceId: string; canonicalPath: string; profile?: string }
   | { kind: "task"; workspaceId: string; taskId: string; canonicalPath: string; profile?: string }
   | { kind: "comments"; workspaceId: string; taskId: string; canonicalPath: string; profile?: string }
   | { kind: "comment"; workspaceId: string; taskId: string; commentId: string; canonicalPath: string; selector?: string; profile?: string }
@@ -135,9 +168,19 @@ type DriveRoute =
   | { kind: "list"; args: string[]; canonicalPath: string; profile?: string }
   | { kind: "document"; spaceId: string; parentId: string; title: string; canonicalPath: string; profile?: string }
   | { kind: "mount"; spaceId: string; parentId: string; documentId: string; canonicalPath: string; profile?: string }
-  | { kind: "file"; spaceId: string; parentId: string; name: string; canonicalPath: string; profile?: string };
+  | { kind: "file"; spaceId: string; parentId: string; name: string; canonicalPath: string; profile?: string }
+  | { kind: "htmlDocument"; spaceId: string; parentId: string; title: string; canonicalPath: string; profile?: string }
+  | { kind: "node"; fileId: string; canonicalPath: string; profile?: string }
+  | { kind: "content"; fileId: string; canonicalPath: string; profile?: string };
 type ParsedDrivePath =
   | { kind: "drive"; route: DriveRoute }
+  | { kind: "other" }
+  | { kind: "invalid"; message: string };
+type HtmlRoute =
+  | { kind: "document"; docRef: string; canonicalPath: string; profile?: string }
+  | { kind: "create"; title: string; canonicalPath: string; profile?: string };
+type ParsedHtmlPath =
+  | { kind: "html"; route: HtmlRoute }
   | { kind: "other" }
   | { kind: "invalid"; message: string };
 type LoopPreparedCall = {
@@ -150,6 +193,79 @@ type LoopPreparedCall = {
   snapshot?: LoopCommentSnapshot;
   requestFingerprint: string;
 };
+type NativeMutationBase = {
+  session: ToolSession;
+  toolName: "write" | "edit";
+  callId: string;
+  routePath: string;
+  profile?: string;
+  pin: LoopCredentialPin;
+  binding: LoopCredentialPinBinding;
+  requestFingerprint: string;
+  effectiveArgs: Record<string, unknown>;
+  callerArgs: Record<string, unknown>;
+  callerFingerprint: string;
+  review: readonly string[];
+};
+type NativeMutationPreparedCall =
+  | (NativeMutationBase & {
+    kind: "loop-task";
+    route: Extract<LoopRoute, { kind: "task" | "taskCreate" }>;
+    plan: LoopTaskMutationPlan;
+  })
+  | (NativeMutationBase & {
+    kind: "html-create";
+    title: string;
+    content: string;
+    idempotencyKey: string;
+    driveTarget?: HtmlDriveTarget;
+  })
+  | (NativeMutationBase & {
+    kind: "html-update";
+    snapshot: HtmlDocumentSnapshot;
+    content: string;
+  })
+  | (NativeMutationBase & {
+    kind: "drive-document";
+    spaceId: string;
+    parentId: string;
+    title: string;
+    content: string;
+  })
+  | (NativeMutationBase & {
+    kind: "drive-html";
+    spaceId: string;
+    parentId: string;
+    title: string;
+    content: string;
+    idempotencyKey: string;
+  })
+  | (NativeMutationBase & {
+    kind: "drive-mount";
+    spaceId: string;
+    parentId: string;
+    documentId: string;
+  })
+  | (NativeMutationBase & {
+    kind: "drive-file";
+    spaceId: string;
+    parentId: string;
+    name: string;
+    content: string;
+  })
+  | (NativeMutationBase & {
+    kind: "drive-move";
+    snapshot: DriveNodeSnapshot;
+    target: DriveMoveTarget;
+    steps: readonly DriveMutationPlanStep[];
+  });
+function nativeMutationRequestUnchanged(prepared: NativeMutationPreparedCall, currentArgs: unknown): boolean {
+  return (
+    toolArgsFingerprint(currentArgs) === prepared.requestFingerprint &&
+    toolArgsFingerprint(prepared.effectiveArgs) === prepared.requestFingerprint &&
+    toolArgsFingerprint(prepared.callerArgs) === prepared.callerFingerprint
+  );
+}
 type LoopCallerRequest = {
   generation: number;
   session: ToolSession;
@@ -318,7 +434,23 @@ type LoopApprovalState = {
   approved: boolean;
   consumed: boolean;
 };
-type DisplayCall = { aliases: Map<string, string>; writeTag?: string; loop?: LoopPreparedCall; managerState: ManagerState; generation: number };
+type NativeMutationApprovalState = {
+  toolName: "write" | "edit";
+  mutation: NativeMutationPreparedCall;
+  managerState: ManagerState;
+  generation: number;
+  displayed: boolean;
+  approved: boolean;
+  consumed: boolean;
+};
+type DisplayCall = {
+  aliases: Map<string, string>;
+  writeTag?: string;
+  loop?: LoopPreparedCall;
+  mutation?: NativeMutationPreparedCall;
+  managerState: ManagerState;
+  generation: number;
+};
 type ManagerRef = {
   getSessionId?: () => string;
   getSessionFile?: () => string | undefined;
@@ -332,6 +464,7 @@ type ManagerState = {
   sessions: Set<OctoSessionState>;
   calls: Map<string, DisplayCall>;
   approvalCalls: Map<string, LoopApprovalState>;
+  mutationApprovalCalls: Map<string, NativeMutationApprovalState>;
 };
 type ManagerGeneration = { manager: object; managerState: ManagerState; generation: number };
 type GenerationRef = {
@@ -345,6 +478,7 @@ type OperationLease = GenerationRef & {
   released: boolean;
   release(): void;
 };
+type LoopTaskReadSnapshot = LoopRead<Readonly<Record<string, unknown>>>;
 type OctoSessionState = {
   session: ToolSession;
   manager: object;
@@ -356,6 +490,11 @@ type OctoSessionState = {
   idsByFile: Map<string, string>;
   loopComments: Map<string, LoopCommentSnapshot>;
   loopFiles: Map<string, string>;
+  loopTasks: Map<string, LoopTaskReadSnapshot>;
+  loopTaskFiles: Map<string, string>;
+  htmlDocuments: Map<string, HtmlDocumentSnapshot>;
+  htmlFiles: Map<string, string>;
+  driveNodes: Map<string, DriveNodeSnapshot>;
   pendingWrites: Set<Promise<void>>;
   rootPromise?: Promise<string>;
 };
@@ -380,6 +519,93 @@ function findDocumentSnapshot(
       throw new Error("Multiple Octo document snapshots match this URL profile; read it again to select a single identity scope.");
     }
     match = { key, document };
+  }
+  return match;
+}
+function htmlSnapshotKey(snapshot: HtmlDocumentSnapshot): string {
+  return JSON.stringify([
+    snapshot.id,
+    snapshot.scope.profile ?? null,
+    snapshot.scope.gateway,
+    toolArgsFingerprint(snapshot.scope.identity),
+  ]);
+}
+
+function findHtmlSnapshot(
+  snapshots: ReadonlyMap<string, HtmlDocumentSnapshot>,
+  docRef: string,
+  profile: string | undefined,
+  scope: { identity: LoopIdentity; gateway: string },
+): { key: string; snapshot: HtmlDocumentSnapshot } | undefined {
+  let match: { key: string; snapshot: HtmlDocumentSnapshot } | undefined;
+  for (const [key, snapshot] of snapshots) {
+    if (snapshot.id !== docRef || snapshot.scope.profile !== profile) continue;
+    if (
+      snapshot.scope.gateway !== scope.gateway ||
+      !sameLoopIdentity(snapshot.scope.identity as LoopIdentity, scope.identity)
+    ) continue;
+    if (match) throw new Error("Multiple HTML snapshots match this identity; read the source again to select one operation.");
+    match = { key, snapshot };
+  }
+  return match;
+}
+
+function loopTaskSnapshotKey(
+  workspaceId: string,
+  taskId: string,
+  snapshot: Pick<LoopTaskReadSnapshot, "identity" | "profile" | "gateway">,
+): string {
+  return JSON.stringify([workspaceId, taskId, snapshot.profile ?? null, snapshot.gateway, toolArgsFingerprint(snapshot.identity)]);
+}
+
+function findLoopTaskSnapshot(
+  snapshots: ReadonlyMap<string, LoopTaskReadSnapshot>,
+  workspaceId: string,
+  taskId: string,
+  profile: string | undefined,
+  scope: { identity: LoopIdentity; gateway: string },
+): { key: string; snapshot: LoopTaskReadSnapshot } | undefined {
+  let match: { key: string; snapshot: LoopTaskReadSnapshot } | undefined;
+  for (const [key, snapshot] of snapshots) {
+    if (
+      snapshot.profile !== profile ||
+      snapshot.gateway !== scope.gateway ||
+      !sameLoopIdentity(snapshot.identity, scope.identity) ||
+      !isRecord(snapshot.data) ||
+      (snapshot.data.id !== taskId && snapshot.data.task_id !== taskId) ||
+      snapshot.data.workspace_id !== undefined && snapshot.data.workspace_id !== workspaceId
+    ) continue;
+    if (match) throw new Error("Multiple Loop task snapshots match this identity, profile, and gateway; read the task again to select one.");
+    match = { key, snapshot };
+  }
+  return match;
+}
+
+function driveSnapshotKey(snapshot: DriveNodeSnapshot): string {
+  return JSON.stringify([
+    snapshot.metadata.id,
+    snapshot.scope.profile ?? null,
+    snapshot.scope.gateway,
+    toolArgsFingerprint(snapshot.scope.identity),
+  ]);
+}
+
+function findDriveSnapshot(
+  snapshots: ReadonlyMap<string, DriveNodeSnapshot>,
+  fileId: string,
+  profile: string | undefined,
+  scope: { identity: LoopIdentity; gateway: string },
+): { key: string; snapshot: DriveNodeSnapshot } | undefined {
+  let match: { key: string; snapshot: DriveNodeSnapshot } | undefined;
+  for (const [key, snapshot] of snapshots) {
+    if (
+      snapshot.metadata.id !== fileId ||
+      snapshot.scope.profile !== profile ||
+      snapshot.scope.gateway !== scope.gateway ||
+      !sameLoopIdentity(snapshot.scope.identity as LoopIdentity, scope.identity)
+    ) continue;
+    if (match) throw new Error("Multiple Drive node snapshots match this identity, profile, and gateway; read the node again to select one.");
+    match = { key, snapshot };
   }
   return match;
 }
@@ -672,6 +898,35 @@ function parseDrivePath(rawPath: string): ParsedDrivePath {
       },
     };
   }
+  if (segments[0] === "files") {
+    const fileId = segments[1] ?? "";
+    if (!/^\d+$/.test(fileId)) {
+      return { kind: "invalid", message: `Invalid decimal Drive file ID in '${rawPath}'` };
+    }
+    if (segments.length === 2) {
+      return {
+        kind: "drive",
+        route: {
+          kind: "node",
+          fileId,
+          canonicalPath: withProfile(`octo://drive/files/${fileId}`),
+          ...(profile !== undefined ? { profile } : {}),
+        },
+      };
+    }
+    if (segments.length === 3 && segments[2] === "content") {
+      return {
+        kind: "drive",
+        route: {
+          kind: "content",
+          fileId,
+          canonicalPath: withProfile(`octo://drive/files/${fileId}/content`),
+          ...(profile !== undefined ? { profile } : {}),
+        },
+      };
+    }
+    return { kind: "invalid", message: `Unsupported Octo Drive file path '${rawPath}'` };
+  }
   if (segments[0] !== "spaces" || !segments[1]) {
     return { kind: "invalid", message: `Unsupported Octo Drive path '${rawPath}'` };
   }
@@ -737,6 +992,19 @@ function parseDrivePath(rawPath: string): ParsedDrivePath {
       },
     };
   }
+  if (segments[4] === "html") {
+    return {
+      kind: "drive",
+      route: {
+        kind: "htmlDocument",
+        spaceId,
+        parentId,
+        title: name,
+        canonicalPath: withProfile(`octo://drive/spaces/${encodeURIComponent(spaceId)}/folders/${parentId}/html/${encodeURIComponent(name)}`),
+        ...(profile !== undefined ? { profile } : {}),
+      },
+    };
+  }
   if (segments[4] === "documents") {
     return {
       kind: "drive",
@@ -764,6 +1032,53 @@ function parseDrivePath(rawPath: string): ParsedDrivePath {
     };
   }
   return { kind: "invalid", message: `Unsupported Octo Drive path '${rawPath}'` };
+}
+
+
+function parseHtmlPath(rawPath: string): ParsedHtmlPath {
+  if (!/^octo:\/\/html(?=\/|$)/i.test(rawPath)) return { kind: "other" };
+  const parsedUrl = parseProfileUrl(rawPath);
+  if (parsedUrl.kind === "invalid") return { kind: "invalid", message: parsedUrl.message };
+  const rest = parsedUrl.path.slice("octo://html".length);
+  const rawSegments = rest === "" || rest === "/" ? [] : rest.slice(1).split("/");
+  const segments: string[] = [];
+  for (const rawSegment of rawSegments) {
+    let segment: string;
+    try {
+      segment = decodeURIComponent(rawSegment);
+    } catch {
+      return { kind: "invalid", message: `Invalid URI-encoded HTML path segment in '${rawPath}'` };
+    }
+    if (!segment || /[/?#\\\u0000-\u001f\u007f]/.test(segment)) {
+      return { kind: "invalid", message: `Invalid HTML path segment in '${rawPath}'` };
+    }
+    segments.push(segment);
+  }
+  const profile = parsedUrl.profile;
+  const withProfile = (path: string): string => `${path}${profileSuffix(profile)}`;
+  if (segments.length === 1) {
+    return {
+      kind: "html",
+      route: {
+        kind: "document",
+        docRef: segments[0]!,
+        canonicalPath: withProfile(`octo://html/${encodeURIComponent(segments[0]!)}`),
+        ...(profile !== undefined ? { profile } : {}),
+      },
+    };
+  }
+  if (segments.length === 2 && segments[0] === "documents") {
+    return {
+      kind: "html",
+      route: {
+        kind: "create",
+        title: segments[1]!,
+        canonicalPath: withProfile(`octo://html/documents/${encodeURIComponent(segments[1]!)}`),
+        ...(profile !== undefined ? { profile } : {}),
+      },
+    };
+  }
+  return { kind: "invalid", message: `Unsupported Octo HTML path '${rawPath}'` };
 }
 
 
@@ -879,6 +1194,17 @@ function parseLoopPath(rawPath: string): ParsedLoopPath {
   const workspacePath = `octo://loop/workspaces/${encodeURIComponent(workspaceId)}`;
   if (segments.length === 3 && segments[2] === "tasks") {
     return { kind: "loop", route: { kind: "tasks", workspaceId, canonicalPath: withProfile(`${workspacePath}/tasks`), ...routeProfile } };
+  }
+  if (segments.length === 4 && segments[2] === "tasks" && segments[3] === "new") {
+    return {
+      kind: "loop",
+      route: {
+        kind: "taskCreate",
+        workspaceId,
+        canonicalPath: withProfile(`${workspacePath}/tasks/new`),
+        ...routeProfile,
+      },
+    };
   }
   if (segments[2] !== "tasks" || !LOOP_UUID_PATTERN.test(segments[3] ?? "")) return fail();
   const taskId = segments[3]!;
@@ -1027,6 +1353,9 @@ function loopCallerRequestUnchanged(
 function isLoopMutation(route: LoopRoute): route is Extract<LoopRoute, { kind: "comment" | "create" | "reply" }> {
   return route.kind === "comment" || route.kind === "create" || route.kind === "reply";
 }
+function isLoopTaskMutation(route: LoopRoute): route is Extract<LoopRoute, { kind: "task" | "taskCreate" }> {
+  return route.kind === "task" || route.kind === "taskCreate";
+}
 
 function isOctoLikePath(value: string): boolean {
   return OCTO_SCHEME_PREFIX.test(value) || HTTP_OCTO_PREFIX.test(value);
@@ -1040,7 +1369,12 @@ function isLoopPathLike(value: string): boolean {
 }
 
 function isRemoteOctoPathLike(value: string): boolean {
-  return isDocsPathLike(value) || isLoopPathLike(value);
+  return (
+    isDocsPathLike(value) ||
+    isLoopPathLike(value) ||
+    parseDrivePath(value).kind !== "other" ||
+    parseHtmlPath(value).kind !== "other"
+  );
 }
 
 
@@ -1275,6 +1609,7 @@ class OctoNativeRuntime {
         sessions: new Set(),
         calls: new Map(),
         approvalCalls: new Map(),
+        mutationApprovalCalls: new Map(),
       };
       this.#managerStates.set(key, state);
       this.#liveManagers.add(key);
@@ -1494,6 +1829,11 @@ class OctoNativeRuntime {
         idsByFile: new Map(),
         loopComments: new Map(),
         loopFiles: new Map(),
+        loopTasks: new Map(),
+        loopTaskFiles: new Map(),
+        htmlDocuments: new Map(),
+        htmlFiles: new Map(),
+        driveNodes: new Map(),
         pendingWrites: new Set(),
       };
       this.#toolStates.set(session, state);
@@ -1571,6 +1911,70 @@ class OctoNativeRuntime {
     const state = await this.sessionState(session, ref, signal);
     const match = findLoopSnapshot(state.loopComments, workspaceId, taskId, commentId, profile);
     return match ? state.loopFiles.get(match.key) : undefined;
+  }
+  async loopTaskFileFor(
+    session: ToolSession,
+    workspaceId: string,
+    taskId: string,
+    ref: GenerationRef,
+    signal?: AbortSignal,
+    profile?: string,
+  ): Promise<string | undefined> {
+    const state = await this.sessionState(session, ref, signal);
+    const match = findLoopTaskSnapshot(state.loopTasks, workspaceId, taskId, profile);
+    return match ? state.loopTaskFiles.get(match.key) : undefined;
+  }
+
+  async recordHtmlDocument(
+    state: OctoSessionState,
+    snapshot: HtmlDocumentSnapshot,
+    lease: OperationLease,
+  ): Promise<string> {
+    this.assertCurrent(lease);
+    const key = htmlSnapshotKey(snapshot);
+    let filePath = state.htmlFiles.get(key);
+    if (!filePath) {
+      state.rootPromise ??= mkdtemp(path.join(os.tmpdir(), "omp-octo-native-")).then(root => realpath(root).catch(() => root));
+      const root = await state.rootPromise;
+      this.assertCurrent(lease);
+      filePath = canonicalExistingPath(path.join(root, `html-${encodeURIComponent(snapshot.id)}-${randomUUID()}.html`));
+      state.htmlFiles.set(key, filePath);
+    }
+    await this.#writeFile(state, filePath, snapshot.text, lease);
+    this.assertCurrent(lease);
+    state.htmlDocuments.set(key, snapshot);
+    getEditStore(state.session).recordSnapshot(filePath, snapshot.text);
+    return filePath;
+  }
+
+  async recordLoopTask(
+    state: OctoSessionState,
+    workspaceId: string,
+    taskId: string,
+    snapshot: LoopTaskReadSnapshot,
+    lease: OperationLease,
+  ): Promise<string> {
+    this.assertCurrent(lease);
+    const key = loopTaskSnapshotKey(workspaceId, taskId, snapshot);
+    let filePath = state.loopTaskFiles.get(key);
+    if (!filePath) {
+      state.rootPromise ??= mkdtemp(path.join(os.tmpdir(), "omp-octo-native-")).then(root => realpath(root).catch(() => root));
+      const root = await state.rootPromise;
+      this.assertCurrent(lease);
+      filePath = canonicalExistingPath(path.join(root, `loop-task-${taskId}-${randomUUID()}.json`));
+      state.loopTaskFiles.set(key, filePath);
+    }
+    const content = JSON.stringify(snapshot.data, null, 2);
+    await this.#writeFile(state, filePath, content, lease);
+    this.assertCurrent(lease);
+    state.loopTasks.set(key, snapshot);
+    getEditStore(state.session).recordSnapshot(filePath, content);
+    return filePath;
+  }
+
+  recordDriveNode(state: OctoSessionState, snapshot: DriveNodeSnapshot, lease: OperationLease): void {
+    this.assertCurrent(lease);
+    state.driveNodes.set(driveSnapshotKey(snapshot), snapshot);
   }
 
   async recordRead(state: OctoSessionState, document: OctoDocument, lease: OperationLease): Promise<string> {
@@ -1665,6 +2069,7 @@ class OctoNativeRuntime {
     writeTag?: string,
     trackGeneration = false,
     loop?: LoopPreparedCall,
+    mutation?: NativeMutationPreparedCall,
   ): void {
     const state = this.#managerStates.get(manager as object);
     if (!state || !state.active || state.cleanup) return;
@@ -1674,11 +2079,13 @@ class OctoNativeRuntime {
     }
     state.calls.delete(callId);
     state.approvalCalls.delete(callId);
-    if (aliases.size === 0 && !writeTag && !trackGeneration && !loop) return;
+    state.mutationApprovalCalls.delete(callId);
+    if (aliases.size === 0 && !writeTag && !trackGeneration && !loop && !mutation) return;
     state.calls.set(callId, {
       aliases,
       ...(writeTag ? { writeTag } : {}),
       ...(loop ? { loop } : {}),
+      ...(mutation ? { mutation } : {}),
       managerState: state,
       generation: state.generation,
     });
@@ -1688,6 +2095,7 @@ class OctoNativeRuntime {
       const oldestCall = state.calls.get(oldest);
       state.calls.delete(oldest);
       state.approvalCalls.delete(oldest);
+      state.mutationApprovalCalls.delete(oldest);
       if (oldestCall?.loop) {
         clearLoopCallerRequest(manager as object, oldest, oldestCall.generation, oldestCall.loop.session, oldestCall.loop.preview.identity);
       }
@@ -1702,6 +2110,41 @@ class OctoNativeRuntime {
       return undefined;
     }
     return call.loop;
+  }
+  nativeMutationFor(session: ToolSession, callId: string): NativeMutationPreparedCall | undefined {
+    const manager = sessionManagerOf(session);
+    const state = manager ? this.#managerStates.get(manager as object) : undefined;
+    const call = state?.calls.get(callId);
+    if (
+      !state ||
+      !call ||
+      call.managerState !== state ||
+      call.generation !== state.generation ||
+      call.mutation?.session !== session ||
+      call.mutation.callId !== callId
+    ) return undefined;
+    return call.mutation;
+  }
+  hasNativeMutationForApproval(
+    session: ToolSession,
+    toolName: "write" | "edit",
+    args: unknown,
+    callId?: string,
+  ): boolean {
+    const manager = sessionManagerOf(session);
+    const state = manager ? this.#managerStates.get(manager as object) : undefined;
+    if (!state || !state.active || !!state.cleanup || state.identity !== sessionIdentity(manager!)) return false;
+    const candidates = callId ? [state.calls.get(callId)] : [...state.calls.values()];
+    return candidates.some(call => {
+      const mutation = call?.mutation;
+      return !!mutation &&
+        call.managerState === state &&
+        call.generation === state.generation &&
+        mutation.session === session &&
+        mutation.toolName === toolName &&
+        (!callId || mutation.callId === callId) &&
+        nativeMutationRequestUnchanged(mutation, args);
+    });
   }
 
   approvalCallFor(
@@ -1739,6 +2182,43 @@ class OctoNativeRuntime {
     candidate.displayed = true;
     return candidate.loop;
   }
+  nativeApprovalCallFor(
+    manager: ManagerRef,
+    toolName: "write" | "edit",
+    args: unknown,
+  ): NativeMutationPreparedCall | null | undefined {
+    const state = this.#managerStateFor(manager);
+    if (!state) return undefined;
+    const fingerprint = toolArgsFingerprint(args);
+    let candidate: NativeMutationApprovalState | undefined;
+    let matches = 0;
+    let pending = 0;
+    for (const [callId, approval] of state.mutationApprovalCalls) {
+      if (approval.toolName !== toolName) continue;
+      const call: DisplayCall | undefined = state.calls.get(callId);
+      if (
+        approval.managerState !== state ||
+        approval.generation !== state.generation ||
+        !call ||
+        call.managerState !== state ||
+        call.generation !== state.generation ||
+        call.mutation !== approval.mutation ||
+        approval.mutation.binding.manager !== manager ||
+        approval.mutation.binding.callId !== callId
+      ) {
+        state.mutationApprovalCalls.delete(callId);
+        continue;
+      }
+      pending += 1;
+      if (approval.mutation.requestFingerprint === fingerprint && nativeMutationRequestUnchanged(approval.mutation, args)) {
+        candidate = approval;
+        matches += 1;
+      }
+    }
+    if (matches !== 1 || !candidate) return pending > 0 ? null : undefined;
+    candidate.displayed = true;
+    return candidate.mutation;
+  }
 
   setApprovalCall(manager: ManagerRef, toolName: "write" | "edit", callId: string): void {
     const state = this.#managerStateFor(manager);
@@ -1755,6 +2235,20 @@ class OctoNativeRuntime {
     });
   }
 
+  setNativeMutationApprovalCall(manager: ManagerRef, toolName: "write" | "edit", callId: string): void {
+    const state = this.#managerStateFor(manager);
+    const call = state?.calls.get(callId);
+    if (!state || !call?.mutation || call.managerState !== state || call.generation !== state.generation) return;
+    state.mutationApprovalCalls.set(callId, {
+      toolName,
+      mutation: call.mutation,
+      managerState: state,
+      generation: state.generation,
+      displayed: false,
+      approved: false,
+      consumed: false,
+    });
+  }
   resolveApprovalCall(manager: ManagerRef, toolName: "write" | "edit", callId: string, approved: boolean): void {
     const state = this.#managerStateFor(manager);
     const approval = state?.approvalCalls.get(callId);
@@ -1775,6 +2269,32 @@ class OctoNativeRuntime {
   }
 
 
+  resolveNativeMutationApprovalCall(
+    manager: ManagerRef,
+    toolName: "write" | "edit",
+    callId: string,
+    approved: boolean,
+  ): void {
+    const state = this.#managerStateFor(manager);
+    const approval = state?.mutationApprovalCalls.get(callId);
+    const call = state?.calls.get(callId);
+    if (!state || !approval || approval.toolName !== toolName) return;
+    if (
+      !call ||
+      call.managerState !== state ||
+      call.generation !== state.generation ||
+      approval.managerState !== state ||
+      approval.generation !== state.generation ||
+      call.mutation !== approval.mutation ||
+      approval.mutation.binding.manager !== manager ||
+      approval.mutation.binding.callId !== callId
+    ) {
+      state.mutationApprovalCalls.delete(callId);
+      return;
+    }
+    approval.approved = approved && approval.displayed &&
+      nativeMutationRequestUnchanged(approval.mutation, approval.mutation.effectiveArgs);
+  }
   consumeLoopApproval(
     session: ToolSession,
     callId: string,
@@ -1812,6 +2332,46 @@ class OctoNativeRuntime {
   }
 
 
+  consumeNativeMutationApproval(
+    session: ToolSession,
+    callId: string,
+    prepared: NativeMutationPreparedCall,
+    toolName: "write" | "edit",
+    currentArgs: unknown,
+  ): boolean {
+    const manager = sessionManagerOf(session);
+    const state = manager ? this.#managerStates.get(manager as object) : undefined;
+    const call = state?.calls.get(callId);
+    const approval = state?.mutationApprovalCalls.get(callId);
+    if (
+      !manager ||
+      !state ||
+      !state.active ||
+      !!state.cleanup ||
+      state.identity !== sessionIdentity(manager) ||
+      !approval ||
+      approval.toolName !== toolName ||
+      approval.managerState !== state ||
+      approval.generation !== state.generation ||
+      !approval.displayed ||
+      !approval.approved ||
+      approval.consumed ||
+      approval.mutation !== prepared ||
+      !call ||
+      call.mutation !== prepared ||
+      call.managerState !== state ||
+      call.generation !== state.generation ||
+      prepared.session !== session ||
+      prepared.toolName !== toolName ||
+      prepared.binding.manager !== manager ||
+      prepared.binding.session !== session ||
+      prepared.binding.generation !== state.generation ||
+      prepared.binding.callId !== callId ||
+      !nativeMutationRequestUnchanged(prepared, currentArgs)
+    ) return false;
+    approval.consumed = true;
+    return true;
+  }
   finishCall(manager: ManagerRef, callId: string): void {
     clearLoopApprovalCandidatesForCall(manager as object, callId);
     const state = this.#managerStates.get(manager as object);
@@ -1821,6 +2381,7 @@ class OctoNativeRuntime {
     }
     state?.calls.delete(callId);
     state?.approvalCalls.delete(callId);
+    state?.mutationApprovalCalls.delete(callId);
   }
 
 
@@ -1837,6 +2398,7 @@ class OctoNativeRuntime {
     state.controller = new AbortController();
     state.calls.clear();
     state.approvalCalls.clear();
+    state.mutationApprovalCalls.clear();
     const sessions = [...state.sessions];
     state.sessions.clear();
     return Promise.all(sessions.map(session => this.#disposeSession(session))).then(() => undefined);
@@ -1846,6 +2408,8 @@ class OctoNativeRuntime {
     clearEditStreamsForSession(state.session);
     for (const filePath of state.idsByFile.keys()) getEditStore(state.session).invalidate(filePath);
     for (const filePath of state.loopFiles.values()) getEditStore(state.session).invalidate(filePath);
+    for (const filePath of state.loopTaskFiles.values()) getEditStore(state.session).invalidate(filePath);
+    for (const filePath of state.htmlFiles.values()) getEditStore(state.session).invalidate(filePath);
     if (this.#toolStates.get(state.session) === state) this.#toolStates.delete(state.session);
     state.documents.clear();
     state.readDocuments.clear();
@@ -1853,6 +2417,11 @@ class OctoNativeRuntime {
     state.idsByFile.clear();
     state.loopComments.clear();
     state.loopFiles.clear();
+    state.loopTasks.clear();
+    state.loopTaskFiles.clear();
+    state.htmlDocuments.clear();
+    state.htmlFiles.clear();
+    state.driveNodes.clear();
     await Promise.allSettled([...state.pendingWrites]);
     if (state.rootPromise) {
       try {
@@ -1870,10 +2439,21 @@ const runtimeHost = globalThis as unknown as Record<PropertyKey, unknown>;
 const runtime = (runtimeHost[runtimeSlot] as OctoNativeRuntime | undefined) ?? new OctoNativeRuntime();
 if (!runtimeHost[runtimeSlot]) Object.defineProperty(runtimeHost, runtimeSlot, { value: runtime });
 
+function nativeLoopBinding(ref: GenerationRef, callId: string): LoopCredentialPinBinding {
+  if (!callId) throw new Error("Octo read/write requires the originating native tool call ID.");
+  return Object.freeze({
+    manager: ref.manager,
+    session: ref.session,
+    generation: ref.generation,
+    callId,
+  });
+}
+
 async function resolveLoopResource(
   route: LoopRoute,
   session: ToolSession,
   lease: OperationLease,
+  callId: string,
 ): Promise<InternalResource> {
   switch (route.kind) {
     case "workspaces": {
@@ -1889,11 +2469,24 @@ async function resolveLoopResource(
       return { url: route.canonicalPath, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
     }
     case "task": {
-      const result = await readLoopTask(route.workspaceId, route.taskId, lease.signal, route.profile);
+      const binding = nativeLoopBinding(lease, callId);
+      const pin = await captureLoopCredentialPin(route.profile, binding, lease.signal);
+      const result = await readLoopTaskWithCredentialPin(route.workspaceId, route.taskId, pin, binding, lease.signal);
       runtime.assertCurrent(lease);
+      const state = await runtime.sessionState(session, lease);
+      const sourcePath = await runtime.recordLoopTask(state, route.workspaceId, route.taskId, result, lease);
       const content = JSON.stringify(result.data, null, 2);
-      return { url: route.canonicalPath, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
+      return {
+        url: route.canonicalPath,
+        content,
+        contentType: "application/json",
+        size: Buffer.byteLength(content, "utf8"),
+        sourcePath,
+        immutable: false,
+      };
     }
+    case "taskCreate":
+      throw new Error(`Loop task creation path '${route.canonicalPath}' is write-only`);
     case "comments": {
       const result = await readLoopComments(route.workspaceId, route.taskId, lease.signal, route.profile);
       runtime.assertCurrent(lease);
@@ -1950,11 +2543,24 @@ const octoProtocol: ProtocolHandler = {
           return { tier: "write", policy: "deny", reason: drive.message };
         }
         if (drive.kind === "drive") {
-          if (drive.route.kind === "list") {
-            return { tier: "write", policy: "deny", reason: "Octo Drive listings are read-only" };
+          if (
+            drive.route.kind === "list" ||
+            drive.route.kind === "node" ||
+            drive.route.kind === "content"
+          ) {
+            return { tier: "write", policy: "deny", reason: "Octo Drive listings and node/content reads are read-only" };
           }
           return session && runtime.isActive(session)
-            ? { tier: "write", policy: "prompt", reason: "Creating a Drive document or file changes shared content and requires explicit approval" }
+            ? { tier: "write", policy: "prompt", reason: "Octo Drive creation, mounts, and moves change shared content and require explicit approval" }
+            : { tier: "write", policy: "deny", reason: "Octo tools are not active for this session" };
+        }
+        const html = parseHtmlPath(rawPath);
+        if (html.kind === "invalid") {
+          return { tier: "write", policy: "deny", reason: html.message };
+        }
+        if (html.kind === "html") {
+          return session && runtime.isActive(session)
+            ? { tier: "write", policy: "prompt", reason: "HTML document creation and updates change shared content and require explicit approval" }
             : { tier: "write", policy: "deny", reason: "Octo tools are not active for this session" };
         }
         const parsed = parseLoopPath(rawPath);
@@ -1962,8 +2568,13 @@ const octoProtocol: ProtocolHandler = {
           return { tier: "write", policy: "deny", reason: parsed.message };
         }
         if (parsed.kind === "loop") {
+          if (isLoopTaskMutation(parsed.route)) {
+            return session && runtime.isActive(session)
+              ? { tier: "write", policy: "prompt", reason: "Loop task changes may assign work, notify participants, or trigger workflow effects and require explicit approval" }
+              : { tier: "write", policy: "deny", reason: "Octo tools are not active for this session" };
+          }
           if (!isLoopMutation(parsed.route) || parsed.route.kind === "comment" && parsed.route.selector) {
-            return { tier: "write", policy: "deny", reason: "Only Loop comment creation, replies, and whole-body updates are writable" };
+            return { tier: "write", policy: "deny", reason: "Only Loop task creation/updates and comment creation, replies, and whole-body updates are writable" };
           }
           return session && runtime.isActive(session)
             ? { tier: "write", policy: "prompt", reason: "Loop comment changes can trigger notifications or expert activity and require explicit approval" }
@@ -1991,6 +2602,7 @@ const octoProtocol: ProtocolHandler = {
     }
     const session = context?.session;
     if (!session) throw new Error("Octo read requires an active tool session");
+    const callId = nativeToolCallContext.getStore() ?? "";
     return withOctoProfile(session, async () => {
       let lease = runtime.operationForSignal(session, context?.signal);
       const ownedLease = !lease;
@@ -2000,7 +2612,7 @@ const octoProtocol: ProtocolHandler = {
       const state = await runtime.sessionState(session, lease);
       const loop = parseLoopPath(rawPath);
       if (loop.kind === "invalid") throw new Error(loop.message);
-      if (loop.kind === "loop") return await resolveLoopResource(loop.route, session, lease);
+      if (loop.kind === "loop") return await resolveLoopResource(loop.route, session, lease, callId);
       const docsRoot = parseProfileUrl(rawPath);
       if (docsRoot.kind === "ok" && /^octo:\/\/docs\/?$/i.test(docsRoot.path)) {
         if (context?.skipDirectoryListing) {
@@ -2024,9 +2636,70 @@ const octoProtocol: ProtocolHandler = {
           immutable: false,
         };
       }
+      const html = parseHtmlPath(rawPath);
+      if (html.kind === "invalid") throw new Error(html.message);
+      if (html.kind === "html") {
+        if (html.route.kind === "create") {
+          throw new Error(`HTML document creation path '${html.route.canonicalPath}' is write-only`);
+        }
+        const binding = nativeLoopBinding(lease, callId);
+        const pin = await captureLoopCredentialPin(html.route.profile, binding, lease.signal);
+        const snapshot = await readHtmlDocument(html.route.docRef, {
+          profile: html.route.profile,
+          credentialPin: pin,
+          binding,
+          signal: lease.signal,
+        });
+        runtime.assertCurrent(lease);
+        const sourcePath = await runtime.recordHtmlDocument(state, snapshot, lease);
+        return {
+          url: html.route.canonicalPath,
+          content: snapshot.text,
+          contentType: "text/plain",
+          size: Buffer.byteLength(snapshot.text, "utf8"),
+          sourcePath,
+          immutable: false,
+        };
+      }
       const drive = parseDrivePath(rawPath);
       if (drive.kind === "invalid") throw new Error(drive.message);
       if (drive.kind === "drive") {
+        if (drive.route.kind === "node") {
+          const binding = nativeLoopBinding(lease, callId);
+          const pin = await captureLoopCredentialPin(drive.route.profile, binding, lease.signal);
+          const credential: DriveCredentialBinding = { pin, binding };
+          const snapshot = await readDriveNode(drive.route.fileId, credential, lease.signal);
+          runtime.assertCurrent(lease);
+          runtime.recordDriveNode(state, snapshot, lease);
+          const content = JSON.stringify(snapshot.metadata.raw, null, 2);
+          return {
+            url: drive.route.canonicalPath,
+            content,
+            contentType: "application/json",
+            size: Buffer.byteLength(content),
+            immutable: false,
+          };
+        }
+        if (drive.route.kind === "content") {
+          const binding = nativeLoopBinding(lease, callId);
+          const pin = await captureLoopCredentialPin(drive.route.profile, binding, lease.signal);
+          const content = await readDriveContent(drive.route.fileId, { pin, binding }, lease.signal);
+          runtime.assertCurrent(lease);
+          runtime.recordDriveNode(state, content.node, lease);
+          const contentType =
+            content.contentType === "application/json" ||
+            content.contentType === "text/markdown" ||
+            content.contentType === "text/plain"
+              ? content.contentType
+              : "text/plain";
+          return {
+            url: drive.route.canonicalPath,
+            content: content.text,
+            contentType,
+            size: Buffer.byteLength(content.text, "utf8"),
+            immutable: false,
+          };
+        }
         if (drive.route.kind !== "list") {
           throw new Error(`Octo Drive creation path '${drive.route.canonicalPath}' is write-only`);
         }
@@ -2136,113 +2809,7 @@ const octoProtocol: ProtocolHandler = {
       const drive = parseDrivePath(rawPath);
       if (drive.kind === "invalid") throw new Error(drive.message);
       if (drive.kind === "drive") {
-        if (drive.route.kind === "list") {
-          return protocolWriteError(`Octo Drive listing '${drive.route.canonicalPath}' is read-only`);
-        }
-        await enforcePlanModeWrite(session, drive.route.canonicalPath, {
-          op: "create",
-          signal: lease.signal,
-        });
-        runtime.assertCurrent(lease);
-        if (drive.route.kind === "document") {
-          const result = await createMountedDocument(
-            drive.route.spaceId,
-            drive.route.parentId,
-            drive.route.title,
-            content,
-            drive.route.profile,
-            lease.signal,
-          );
-          runtime.assertCurrent(lease);
-          const identity = safeIdentitySummary(
-            result.identity,
-            typeof result.profile === "string" ? result.profile : undefined,
-            typeof result.gateway === "string" ? result.gateway : undefined,
-          );
-          if (!result.ok) {
-            const partialDocument = result.documentId ? ` Created document ID: ${result.documentId}.` : "";
-            const partialMount = result.mountId ? ` Mount ID: ${result.mountId}.` : "";
-            const editableUrl = result.onlineUrl ? ` Editable document: ${result.onlineUrl}.` : "";
-            return {
-              content: [{
-                type: "text",
-                text: `Octo document creation did not fully complete: ${result.error}.${partialDocument}${partialMount}${editableUrl} Resolved identity: ${JSON.stringify(identity)}.`,
-              }],
-              isError: true,
-            };
-          }
-          const webUrl = result.webUrl ? ` Web URL: ${result.webUrl}.` : "";
-          return {
-            content: [{
-              type: "text",
-              text: `Created and mounted Octo document '${result.documentId}' in mount '${result.mountId}'. Editable URI: ${result.onlineUrl}.${webUrl} Resolved identity: ${JSON.stringify(identity)}.`,
-            }],
-          };
-        }
-        if (drive.route.kind === "mount") {
-          const result = await mountExistingDocument(
-            drive.route.spaceId,
-            drive.route.parentId,
-            drive.route.documentId,
-            drive.route.profile,
-            lease.signal,
-          );
-          runtime.assertCurrent(lease);
-          const identity = safeIdentitySummary(
-            result.identity,
-            typeof result.profile === "string" ? result.profile : undefined,
-            typeof result.gateway === "string" ? result.gateway : undefined,
-          );
-          if (!result.ok) {
-            const partialDocument = result.documentId ? ` Document ID: ${result.documentId}.` : "";
-            const partialMount = result.mountId ? ` Mount ID: ${result.mountId}.` : "";
-            const editableUrl = result.onlineUrl ? ` Editable document: ${result.onlineUrl}.` : "";
-            return {
-              content: [{
-                type: "text",
-                text: `Octo document mount failed: ${result.error}.${partialDocument}${partialMount}${editableUrl} Resolved identity: ${JSON.stringify(identity)}.`,
-              }],
-              isError: true,
-            };
-          }
-          const webUrl = result.webUrl ? ` Web URL: ${result.webUrl}.` : "";
-          return {
-            content: [{
-              type: "text",
-              text: `Mounted existing Octo document '${result.documentId}' in mount '${result.mountId}'. Editable URI: ${result.onlineUrl}.${webUrl} Resolved identity: ${JSON.stringify(identity)}.`,
-            }],
-          };
-        }
-        const result = await createDriveFile(
-          drive.route.spaceId,
-          drive.route.parentId,
-          drive.route.name,
-          content,
-          drive.route.profile,
-          lease.signal,
-        );
-        runtime.assertCurrent(lease);
-        const identity = safeIdentitySummary(
-          result.identity,
-          typeof result.profile === "string" ? result.profile : undefined,
-          typeof result.gateway === "string" ? result.gateway : undefined,
-        );
-        if (!result.ok) {
-          const partialFile = result.fileId ? ` Created file ID: ${result.fileId}.` : "";
-          return {
-            content: [{
-              type: "text",
-              text: `Octo Drive file upload failed: ${result.error}.${partialFile} Resolved identity: ${JSON.stringify(identity)}.`,
-            }],
-            isError: true,
-          };
-        }
-        return {
-          content: [{
-            type: "text",
-            text: `Uploaded Octo Drive file '${drive.route.name}' as '${result.fileId}'. Resolved identity: ${JSON.stringify(identity)}.`,
-          }],
-        };
+        return protocolWriteError("Drive mutations require a prepared identity-bound native approval; no request was submitted");
       }
       const target = targetFromInternalUrl(url);
       if (!target) throw new Error(`Invalid Octo document URL '${rawPath}'`);
@@ -2308,6 +2875,19 @@ const executeWriteWithProfile: typeof WriteTool.prototype.execute = async functi
   context,
 ) {
   const session = toolSessionOfWrite(this);
+  const nativeMutation = runtime.nativeMutationFor(session, toolCallId);
+  if (nativeMutation) {
+    if (
+      nativeMutation.toolName !== "write" ||
+      !nativeMutationRequestUnchanged(nativeMutation, params)
+    ) {
+      return toolError("Native Octo mutation arguments changed after preview; no mutation was submitted. Invoke the write again for new approval") as Awaited<ReturnType<typeof nativeWriteExecute>>;
+    }
+    return await submitNativeMutation(nativeMutation, params, signal) as Awaited<ReturnType<typeof nativeWriteExecute>>;
+  }
+  if (isNativeWriteMutationArgs(params)) {
+    return toolError("Native Octo mutation has no matching identity-bound preview and approval; no mutation was submitted") as Awaited<ReturnType<typeof nativeWriteExecute>>;
+  }
   const loopPrepared = runtime.loopCallFor(session, toolCallId);
   if (
     loopPrepared &&
@@ -2776,10 +3356,22 @@ function isLoopWriteApprovalArgs(args: unknown): boolean {
     const parsed = parseLoopPath(unwrapWritePath(rawPath).path);
     return parsed.kind === "loop" &&
       isLoopMutation(parsed.route) &&
-      !(parsed.route.kind === "comment" && parsed.route.selector !== undefined);
+      (parsed.route.kind !== "comment" || parsed.route.selector === undefined);
   } catch {
     return false;
   }
+}
+function isNativeWriteMutationArgs(args: unknown): boolean {
+  if (!isRecord(args)) return false;
+  const rawPath = pathString(args);
+  if (!rawPath) return false;
+  const path = unwrapWritePath(rawPath).path;
+  const html = parseHtmlPath(path);
+  const drive = parseDrivePath(path);
+  const loop = parseLoopPath(path);
+  return html.kind !== "other" ||
+    drive.kind !== "other" ||
+    (loop.kind === "loop" && isLoopTaskMutation(loop.route));
 }
 
 async function prepareLoopWriteCall(
@@ -2791,6 +3383,7 @@ async function prepareLoopWriteCall(
   const rawPath = pathString(params);
   const parsed = parseLoopPath(unwrapWritePath(rawPath).path);
   if (parsed.kind === "other") return undefined;
+  if (parsed.kind === "loop" && isLoopTaskMutation(parsed.route)) return undefined;
   if (parsed.kind === "invalid") throw new Error(parsed.message);
   if (!isLoopMutation(parsed.route)) throw new Error(`Loop URI '${parsed.route.canonicalPath}' is read-only`);
   const values = typeof params === "object" && params !== null ? params as Record<string, unknown> : {};
@@ -2831,8 +3424,610 @@ async function prepareLoopEditCall(
     candidate.snapshot,
   );
 }
+async function prepareNativeWriteMutation(
+  session: ToolSession,
+  params: Record<string, unknown>,
+  callerArgs: Record<string, unknown>,
+  callerFingerprint: string,
+  callId: string,
+  requestFingerprint: string,
+): Promise<NativeMutationPreparedCall | undefined> {
+  const rawPath = pathString(params);
+  if (!rawPath) return undefined;
+  const path = unwrapWritePath(rawPath).path;
+  const html = parseHtmlPath(path);
+  const loop = parseLoopPath(path);
+  const drive = parseDrivePath(path);
+  if (html.kind === "invalid") throw new Error(html.message);
+  if (loop.kind === "invalid") throw new Error(loop.message);
+  if (drive.kind === "invalid") throw new Error(drive.message);
+  const isTaskMutation = loop.kind === "loop" && isLoopTaskMutation(loop.route);
+  if (html.kind === "other" && drive.kind === "other" && !isTaskMutation) return undefined;
+  const content = params.content;
+  if (typeof content !== "string") {
+    throw new Error("Octo native create/update writes require string content.");
+  }
+  const generation = runtime.generationRef(session);
+  const binding = nativeLoopBinding(generation, callId);
+  const effectiveArgs = params;
+  if (html.kind === "html") {
+    if (html.route.kind === "create") {
+      await enforcePlanModeWrite(session, html.route.canonicalPath, { op: "create" });
+      const pin = await captureLoopCredentialPin(html.route.profile, binding);
+      runtime.assertGeneration(generation);
+      const idempotencyKey = randomUUID();
+      return {
+        session,
+        toolName: "write",
+        callId,
+        routePath: html.route.canonicalPath,
+        ...(html.route.profile !== undefined ? { profile: html.route.profile } : {}),
+        pin,
+        binding,
+        requestFingerprint,
+        effectiveArgs,
+        callerArgs,
+        callerFingerprint,
+        kind: "html-create",
+        title: html.route.title,
+        content,
+        idempotencyKey,
+        review: [
+          `Operation: create HTML document at ${html.route.canonicalPath}`,
+          `Title: ${html.route.title}`,
+          `HTML source:\n${content}`,
+          `Creation idempotency key: ${idempotencyKey}; server-side lookup/recovery is unsupported, so an unknown result must not be retried.`,
+          `Resolved identity: ${JSON.stringify(safeIdentitySummary(pin.identity, pin.profile, pin.gateway))}`,
+        ],
+      };
+    }
+    await enforcePlanModeWrite(session, html.route.canonicalPath, { op: "update" });
+    const pin = await captureLoopCredentialPin(html.route.profile, binding);
+    runtime.assertGeneration(generation);
+    const state = await runtime.sessionState(session, generation);
+    const match = findHtmlSnapshot(state.htmlDocuments, html.route.docRef, html.route.profile, {
+      identity: pin.identity,
+      gateway: pin.gateway,
+    });
+    if (!match) throw new Error(`No HTML source snapshot is available for '${html.route.canonicalPath}'; read it before updating`);
+    if (
+      match.snapshot.scope.profile !== pin.profile ||
+      match.snapshot.scope.gateway !== pin.gateway ||
+      !sameLoopIdentity(match.snapshot.scope.identity as LoopIdentity, pin.identity)
+    ) {
+      throw new Error("The HTML source snapshot belongs to another credential identity, profile, or gateway; re-read before updating.");
+    }
+    return {
+      session,
+      toolName: "write",
+      callId,
+      routePath: html.route.canonicalPath,
+      ...(html.route.profile !== undefined ? { profile: html.route.profile } : {}),
+      pin,
+      binding,
+      requestFingerprint,
+      effectiveArgs,
+      callerArgs,
+      callerFingerprint,
+      kind: "html-update",
+      snapshot: match.snapshot,
+      content,
+      review: [
+        `Operation: update HTML source ${html.route.canonicalPath}`,
+        `Base version: ${match.snapshot.version}; next version: ${Number(match.snapshot.version) + 1}`,
+        `Replacement HTML:\n${content}`,
+        `Resolved identity: ${JSON.stringify(safeIdentitySummary(pin.identity, pin.profile, pin.gateway))}`,
+      ],
+    };
+  }
+
+  if (loop.kind === "loop" && isLoopTaskMutation(loop.route)) {
+    const operation = loop.route.kind === "taskCreate" ? "create" : "update";
+    await enforcePlanModeWrite(session, loop.route.canonicalPath, { op: operation });
+    const pin = await captureLoopCredentialPin(loop.route.profile, binding);
+    runtime.assertGeneration(generation);
+    let fields: unknown;
+    try {
+      fields = JSON.parse(content);
+    } catch (error) {
+      throw new Error(`Loop task ${operation} content must be a JSON object: ${errorText(error)}`);
+    }
+    if (!isRecord(fields)) throw new Error(`Loop task ${operation} content must be a JSON object`);
+    let plan: LoopTaskMutationPlan;
+    if (loop.route.kind === "taskCreate") {
+      plan = await prepareLoopTaskCreate(loop.route.workspaceId, fields, pin, binding);
+    } else {
+      const state = await runtime.sessionState(session, generation);
+      const match = findLoopTaskSnapshot(state.loopTasks, loop.route.workspaceId, loop.route.taskId, loop.route.profile, {
+        identity: pin.identity,
+        gateway: pin.gateway,
+      });
+PUT 3779.=3796:
+    const state = await runtime.sessionState(session, generation);
+    await enforcePlanModeWrite(session, source.route.canonicalPath, { op: "update" });
+    const pin = await captureLoopCredentialPin(source.route.profile, binding);
+    runtime.assertGeneration(generation);
+    const found = findDriveSnapshot(state.driveNodes, source.route.fileId, source.route.profile, {
+      identity: pin.identity,
+      gateway: pin.gateway,
+    });
+    if (!found) throw new Error(`Drive node '${source.route.canonicalPath}' must be read before it can be moved or renamed`);
+    const snapshot = found.snapshot;
+    const targetProfile = destination.route.profile ?? pin.profile;
+    if (
+      snapshot.scope.profile !== pin.profile ||
+      snapshot.scope.gateway !== pin.gateway ||
+      !sameLoopIdentity(snapshot.scope.identity as LoopIdentity, pin.identity)
+    ) {
+      throw new Error("Drive MV source snapshot belongs to another identity, profile, or gateway; read the source again before moving it");
+    }
+    if (targetProfile !== undefined && targetProfile !== pin.profile) {
+      throw new Error("Drive MV destination profile does not match the pinned source identity");
+    }
+PUT 3906.=3917:
+    await enforcePlanModeWrite(session, route.canonicalPath, { op: "update" });
+    const pin = await captureLoopCredentialPin(route.profile, binding);
+    runtime.assertGeneration(generation);
+    const found = findLoopTaskSnapshot(state.loopTasks, route.workspaceId, route.taskId, route.profile, {
+      identity: pin.identity,
+      gateway: pin.gateway,
+    });
+    if (!found) throw new Error(`Read Loop task '${route.canonicalPath}' before editing it`);
+    const filePath = state.loopTaskFiles.get(found.key);
+    if (!filePath) throw new Error(`Loop task hashline file for '${route.canonicalPath}' is unavailable; re-read before editing`);
+    if (
+      found.snapshot.profile !== pin.profile ||
+      found.snapshot.gateway !== pin.gateway ||
+      !sameLoopIdentity(found.snapshot.identity, pin.identity)
+    ) throw new Error("Loop task snapshot belongs to another identity, profile, or gateway; re-read before editing");
+      if (!match) throw new Error(`No Loop task snapshot is available for '${loop.route.canonicalPath}'; read it before updating`);
+      if (
+        match.snapshot.profile !== pin.profile ||
+        match.snapshot.gateway !== pin.gateway ||
+        !sameLoopIdentity(match.snapshot.identity, pin.identity)
+      ) {
+        throw new Error("The Loop task snapshot belongs to another credential identity, profile, or gateway; re-read before updating.");
+      }
+      plan = await prepareLoopTaskUpdate(
+        loop.route.workspaceId,
+        loop.route.taskId,
+        match.snapshot,
+        fields,
+        pin,
+        binding,
+      );
+    }
+    runtime.assertGeneration(generation);
+    const review = plan.review;
+    return {
+      session,
+      toolName: "write",
+      callId,
+      routePath: loop.route.canonicalPath,
+      ...(loop.route.profile !== undefined ? { profile: loop.route.profile } : {}),
+      pin,
+      binding,
+      requestFingerprint,
+      effectiveArgs,
+      callerArgs,
+      callerFingerprint,
+      kind: "loop-task",
+      route: loop.route,
+      plan,
+      review: [
+        `Operation: Loop task ${operation} in workspace ${plan.workspaceId}${plan.taskId ? `, task ${plan.taskId}` : ""}`,
+        `Fields (only these fields are submitted):\n${JSON.stringify(plan.fields, null, 2)}`,
+        review.notice,
+        `Execution may be triggered: ${review.executionMayBeTriggered}; assignment may affect execution: ${review.assignmentMayAffectExecution}; handoff may invoke execution: ${review.handoffMayInvokeExecution}; cancellation may occur: ${review.cancellationMayOccur}; notifications may occur: ${review.notificationsMayOccur}; status may affect execution: ${review.statusMayAffectExecution}.`,
+        `Resolved identity: ${JSON.stringify(safeIdentitySummary(pin.identity, pin.profile, pin.gateway))}`,
+      ],
+    };
+  }
+
+  if (drive.kind === "drive") {
+    if (drive.route.kind === "list" || drive.route.kind === "node" || drive.route.kind === "content") {
+      throw new Error(`Octo Drive route '${drive.route.canonicalPath}' is read-only`);
+    }
+    const operation = drive.route.kind === "mount" ? "update" : "create";
+    await enforcePlanModeWrite(session, drive.route.canonicalPath, { op: operation });
+    const pin = await captureLoopCredentialPin(drive.route.profile, binding);
+    runtime.assertGeneration(generation);
+    const identityReview = `Resolved identity: ${JSON.stringify(safeIdentitySummary(pin.identity, pin.profile, pin.gateway))}`;
+    if (drive.route.kind === "document") {
+      return {
+        session, toolName: "write", callId, routePath: drive.route.canonicalPath,
+        ...(drive.route.profile !== undefined ? { profile: drive.route.profile } : {}),
+        pin, binding, requestFingerprint, effectiveArgs, callerArgs, callerFingerprint,
+        kind: "drive-document",
+        spaceId: drive.route.spaceId, parentId: drive.route.parentId, title: drive.route.title, content,
+        review: [`Create Markdown document '${drive.route.title}' and mount it in Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`, `Body:\n${content}`, identityReview],
+      };
+    }
+    if (drive.route.kind === "mount") {
+      return {
+        session, toolName: "write", callId, routePath: drive.route.canonicalPath,
+        ...(drive.route.profile !== undefined ? { profile: drive.route.profile } : {}),
+        pin, binding, requestFingerprint, effectiveArgs, callerArgs, callerFingerprint,
+        kind: "drive-mount",
+        spaceId: drive.route.spaceId, parentId: drive.route.parentId, documentId: drive.route.documentId,
+        review: [`Mount existing document ${drive.route.documentId} in Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`, identityReview],
+      };
+    }
+    if (drive.route.kind === "file") {
+      return {
+        session, toolName: "write", callId, routePath: drive.route.canonicalPath,
+        ...(drive.route.profile !== undefined ? { profile: drive.route.profile } : {}),
+        pin, binding, requestFingerprint, effectiveArgs, callerArgs, callerFingerprint,
+        kind: "drive-file",
+        spaceId: drive.route.spaceId, parentId: drive.route.parentId, name: drive.route.name, content,
+        review: [`Upload text file '${drive.route.name}' to Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`, `Body:\n${content}`, identityReview],
+      };
+    }
+    const idempotencyKey = randomUUID();
+    return {
+      session, toolName: "write", callId, routePath: drive.route.canonicalPath,
+      ...(drive.route.profile !== undefined ? { profile: drive.route.profile } : {}),
+      pin, binding, requestFingerprint, effectiveArgs, callerArgs, callerFingerprint,
+      kind: "drive-html",
+      spaceId: drive.route.spaceId, parentId: drive.route.parentId, title: drive.route.title, content, idempotencyKey,
+      review: [
+        `Create HTML document '${drive.route.title}' and mount it in Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`,
+        `HTML source:\n${content}`,
+        `Creation idempotency key: ${idempotencyKey}; server-side lookup/recovery is unsupported, so an unknown result must not be retried.`,
+        identityReview,
+      ],
+    };
+  }
+  return undefined;
+}
 
 
+
+function isNativeEditApprovalArgs(args: unknown): boolean {
+  if (!isRecord(args)) return false;
+  const directPath = pathString(args);
+  if (directPath && (
+    parseHtmlPath(directPath).kind !== "other" ||
+    parseDrivePath(directPath).kind !== "other" ||
+    (() => {
+      const route = parseLoopPath(directPath);
+      return route.kind === "loop" && isLoopTaskMutation(route.route);
+    })()
+  )) return true;
+  const input = inputString(args);
+  const sections = hashlineSections(input);
+  if (sections?.sections.some(section => {
+    const html = parseHtmlPath(section.path);
+    const drive = parseDrivePath(section.path);
+    const loop = parseLoopPath(section.path);
+    return html.kind !== "other" || drive.kind !== "other" ||
+      (loop.kind === "loop" && isLoopTaskMutation(loop.route));
+  })) return true;
+  return input.split(/\r?\n/).some(line => {
+    const header = PATCH_FILE_HEADER.exec(line) ?? PATCH_MOVE_HEADER.exec(line);
+    if (!header) return false;
+    const html = parseHtmlPath(header[2]!.trim());
+    const drive = parseDrivePath(header[2]!.trim());
+    const loop = parseLoopPath(header[2]!.trim());
+    return html.kind !== "other" || drive.kind !== "other" ||
+      (loop.kind === "loop" && isLoopTaskMutation(loop.route));
+  });
+}
+
+async function prepareNativeHashlineReplacement(
+  tool: EditTool,
+  session: ToolSession,
+  input: string,
+  routePath: string,
+  filePath: string,
+  before: string,
+  resolveTarget: (url: string) => boolean,
+  lease: OperationLease,
+): Promise<string> {
+  const parsed = hashlineSections(input);
+  const remote = remoteSectionsFor(input);
+  if (
+    !parsed ||
+    parsed.sections.length !== 1 ||
+    !remote ||
+    remote.local.length !== 0 ||
+    remote.remote.length !== 1 ||
+    hasNonHashlinePatchTarget(input)
+  ) {
+    throw new Error(`Native Octo edits for '${routePath}' require exactly one whole-resource hashline target`);
+  }
+  const section = parsed.sections[0]!;
+  if (!resolveTarget(section.path)) throw new Error(`Hashline target changed while preparing '${section.path}'`);
+  const store = getEditStore(session);
+  const headTag = store.headHash(filePath);
+  if (section.tag !== headTag || store.byHashText(filePath, section.tag) !== before) {
+    throw new Error(`Stale native Octo hashline snapshot for '${routePath}'; read the latest resource before editing`);
+  }
+  const seenLines = store.seenLines(filePath, section.tag);
+  if (!seenLines) throw new Error(`Hashline provenance is missing for '${routePath}'; read the resource before editing`);
+  const stagedStore = new EditStore();
+  const stagedTag = stagedStore.recordSnapshot(filePath, before);
+  stagedStore.recordSeenLines(filePath, stagedTag, seenLines);
+  const native = new EditSession(
+    stagedStore,
+    remoteEditPolicy(tool, false, lease.signal),
+    undefined,
+    async (_error, url): Promise<EditUrlResolution> => {
+      if (!resolveTarget(url)) {
+        return { error: `Native Octo edit target changed while preparing '${url}'`, planWritable: false };
+      }
+      return { path: filePath, planWritable: true };
+    },
+  );
+  try {
+    native.setArgsJson(JSON.stringify({ input }));
+    native.finish();
+    let candidate: string | undefined;
+    const outcome = await native.apply({ lspFlush: false }, async (error, request: EditWriteRequest) => {
+      if (error) throw error;
+      runtime.assertCurrent(lease);
+      if (request.op !== "update" || request.content === undefined) {
+        throw new Error(`Native Octo resources cannot be ${request.op === "delete" ? "deleted" : request.op === "move" ? "renamed" : "created"} through a body edit`);
+      }
+      candidate = request.content;
+      return { written: request.content };
+    });
+    if (outcome.isError) throw new Error(outcome.text || "Native Octo hashline edit preview failed");
+    runtime.assertCurrent(lease);
+    return candidate ?? before;
+  } finally {
+    native.close();
+  }
+}
+
+async function prepareNativeEditMutation(
+  tool: EditTool,
+  params: Record<string, unknown>,
+  callerArgs: Record<string, unknown>,
+  callerFingerprint: string,
+  callId: string,
+  requestFingerprint: string,
+): Promise<NativeMutationPreparedCall | undefined> {
+  const session = toolSessionOfEdit(tool);
+  const input = inputString(params);
+  const directPath = pathString(params);
+  const lines = input.split(/\r?\n/);
+  const fileHeaders = lines.flatMap((line, index) => {
+    const match = PATCH_FILE_HEADER.exec(line);
+    return match ? [{ index, match }] : [];
+  });
+  const moveHeaders = lines.flatMap((line, index) => {
+    const match = PATCH_MOVE_HEADER.exec(line);
+    return match ? [{ index, match }] : [];
+  });
+  const patchPaths = [...fileHeaders, ...moveHeaders].map(header => header.match[2]!.trim());
+  const drivePatch = patchPaths.some(path => parseDrivePath(path).kind !== "other");
+
+  if (drivePatch) {
+    if (directPath || fileHeaders.length !== 1 || moveHeaders.length !== 1) {
+      throw new Error("Drive MV requires exactly one Update File source and one Move to target; mixed and multi-target patches are rejected");
+    }
+    if (!/^\*\*\*\s+Update File:/i.test(fileHeaders[0]!.match[1]!)) {
+      throw new Error("Drive MV source must use an Update File header and cannot add or delete a node");
+    }
+    if (lines.some(line => {
+      if (!line.trim() || line.trim() === "*** Begin Patch" || line.trim() === "*** End Patch") return false;
+      return !PATCH_FILE_HEADER.test(line) && !PATCH_MOVE_HEADER.test(line);
+    })) {
+      throw new Error("Drive MV cannot be combined with body edits or other patch operations");
+    }
+    const source = parseDrivePath(fileHeaders[0]!.match[2]!.trim());
+    const destination = parseDrivePath(moveHeaders[0]!.match[2]!.trim());
+    if (source.kind !== "drive" || source.route.kind !== "node") {
+      throw new Error("Drive MV source must be a previously-read octo://drive/files/<decimalId> node");
+    }
+    if (destination.kind !== "drive" || destination.route.kind !== "file") {
+      throw new Error("Drive MV destination must be octo://drive/spaces/<spaceId>/folders/<folderId>/files/<encoded-name>");
+    }
+    const generation = runtime.generationRef(session);
+    const binding = nativeLoopBinding(generation, callId);
+    const state = await runtime.sessionState(session, generation);
+    const found = findDriveSnapshot(state.driveNodes, source.route.fileId, source.route.profile);
+    if (!found) throw new Error(`Drive node '${source.route.canonicalPath}' must be read before it can be moved or renamed`);
+    const snapshot = found.snapshot;
+    await enforcePlanModeWrite(session, source.route.canonicalPath, { op: "update" });
+    const pin = await captureLoopCredentialPin(source.route.profile, binding);
+    runtime.assertGeneration(generation);
+    const targetProfile = destination.route.profile ?? pin.profile;
+    if (
+      snapshot.scope.profile !== pin.profile ||
+      snapshot.scope.gateway !== pin.gateway ||
+      !sameLoopIdentity(snapshot.scope.identity as LoopIdentity, pin.identity)
+    ) {
+      throw new Error("Drive MV source snapshot belongs to another identity, profile, or gateway; read the source again before moving it");
+    }
+    if (targetProfile !== undefined && targetProfile !== pin.profile) {
+      throw new Error("Drive MV destination profile does not match the pinned source identity");
+    }
+    const target: DriveMoveTarget = {
+      spaceId: destination.route.spaceId,
+      parentId: destination.route.parentId,
+      name: destination.route.name,
+      profile: targetProfile,
+    };
+    const steps = planDriveNodeMove(snapshot, target);
+    const identity = safeIdentitySummary(pin.identity, pin.profile, pin.gateway);
+    return {
+      session, toolName: "edit", callId,
+      routePath: source.route.canonicalPath,
+      ...(source.route.profile !== undefined ? { profile: source.route.profile } : {}),
+      pin, binding, requestFingerprint, effectiveArgs: params, callerArgs, callerFingerprint,
+      kind: "drive-move", snapshot, target, steps,
+      review: [
+        `Operation: native Drive MV (no delete, download, re-upload, or blob-body edit)`,
+        `Source node: ID ${snapshot.metadata.id}; space ${snapshot.metadata.spaceId}; parent ${snapshot.metadata.parentId}; name ${snapshot.metadata.name}; kind ${snapshot.metadata.kind}.`,
+        `Destination: space ${target.spaceId}; parent ${target.parentId}; name ${target.name}; profile ${target.profile ?? "(pinned session profile)"}.`,
+        `Ordered non-atomic operations: ${JSON.stringify(steps)}.`,
+        `Only the next confirmed step may proceed. Partial or unknown results stop without rollback or retry.`,
+        `Resolved identity: ${JSON.stringify(identity)}`,
+      ],
+    };
+  }
+
+  const sections = hashlineSections(input);
+  if (!sections) return undefined;
+  if (directPath || sections.sections.length !== 1 || hasNonHashlinePatchTarget(input)) {
+    if (hasRemoteTargetInInput(input)) {
+      throw new Error("Native HTML and Loop task edits require one whole-resource hashline target; mixed or multi-target edits are rejected");
+    }
+    return undefined;
+  }
+  const section = sections.sections[0]!;
+  const html = parseHtmlPath(section.path);
+  const loop = parseLoopPath(section.path);
+  const drive = parseDrivePath(section.path);
+  if (html.kind === "invalid") throw new Error(html.message);
+  if (loop.kind === "invalid") throw new Error(loop.message);
+  if (drive.kind === "invalid") throw new Error(drive.message);
+  if (drive.kind === "drive") {
+    throw new Error("Drive node metadata and content are not hashline-editable; use native Drive MV for node movement or rename");
+  }
+  if (html.kind === "other" && !(loop.kind === "loop" && isLoopTaskMutation(loop.route))) return undefined;
+  if (html.kind === "html" && html.route.kind !== "document") {
+    throw new Error("HTML creation paths are write-only; use native write to create an HTML document");
+  }
+  if (loop.kind === "loop" && loop.route.kind !== "task") {
+    throw new Error(`Loop route '${loop.route.canonicalPath}' is not a task detail editable through native hashline`);
+  }
+
+  const generation = runtime.generationRef(session);
+  const binding = nativeLoopBinding(generation, callId);
+  const state = await runtime.sessionState(session, generation);
+  if (html.kind === "html") {
+    const route = html.route;
+    if (route.kind !== "document") throw new Error("HTML creation paths are write-only; use native write to create an HTML document");
+    await enforcePlanModeWrite(session, route.canonicalPath, { op: "update" });
+    const pin = await captureLoopCredentialPin(route.profile, binding);
+    runtime.assertGeneration(generation);
+    const found = findHtmlSnapshot(state.htmlDocuments, route.docRef, route.profile, {
+      identity: pin.identity,
+      gateway: pin.gateway,
+    });
+    if (!found) throw new Error(`Read HTML source '${route.canonicalPath}' before editing it`);
+    const filePath = state.htmlFiles.get(found.key);
+    if (!filePath) throw new Error(`HTML hashline file for '${route.canonicalPath}' is unavailable; re-read before editing`);
+    if (
+      found.snapshot.scope.profile !== pin.profile ||
+      found.snapshot.scope.gateway !== pin.gateway ||
+      !sameLoopIdentity(found.snapshot.scope.identity as LoopIdentity, pin.identity)
+    ) throw new Error("HTML source snapshot belongs to another identity, profile, or gateway; re-read before editing");
+    const previewLease = runtime.beginOperation(session, undefined, generation);
+    let content: string;
+    try {
+      content = await prepareNativeHashlineReplacement(
+        tool,
+        session,
+        input,
+        route.canonicalPath,
+        filePath,
+        found.snapshot.text,
+        url => {
+          const candidate = parseHtmlPath(url);
+          return candidate.kind === "html" && candidate.route.kind === "document" &&
+            candidate.route.canonicalPath === route.canonicalPath;
+        },
+        previewLease,
+      );
+    } finally {
+      previewLease.release();
+    }
+    const identity = safeIdentitySummary(pin.identity, pin.profile, pin.gateway);
+    return {
+      session, toolName: "edit", callId, routePath: route.canonicalPath,
+      ...(route.profile !== undefined ? { profile: route.profile } : {}),
+      pin, binding, requestFingerprint, effectiveArgs: params, callerArgs, callerFingerprint,
+      kind: "html-update", snapshot: found.snapshot, content,
+      review: [
+        `Operation: publish HTML source edit at ${route.canonicalPath}.`,
+        `Base version: ${found.snapshot.version}; target version: ${Number(found.snapshot.version) + 1}.`,
+        `Complete approved HTML source:\n${content}`,
+        `Resolved identity: ${JSON.stringify(identity)}`,
+      ],
+    };
+  }
+
+  if (loop.kind === "loop" && loop.route.kind === "task") {
+    const route = loop.route;
+    await enforcePlanModeWrite(session, route.canonicalPath, { op: "update" });
+    const found = findLoopTaskSnapshot(state.loopTasks, route.workspaceId, route.taskId, route.profile);
+    if (!found) throw new Error(`Read Loop task '${route.canonicalPath}' before editing it`);
+    const filePath = state.loopTaskFiles.get(found.key);
+    if (!filePath) throw new Error(`Loop task hashline file for '${route.canonicalPath}' is unavailable; re-read before editing`);
+    const pin = await captureLoopCredentialPin(route.profile, binding);
+    runtime.assertGeneration(generation);
+    if (
+      found.snapshot.profile !== pin.profile ||
+      found.snapshot.gateway !== pin.gateway ||
+      !sameLoopIdentity(found.snapshot.identity, pin.identity)
+    ) throw new Error("Loop task snapshot belongs to another identity, profile, or gateway; re-read before editing");
+    const before = JSON.stringify(found.snapshot.data, null, 2);
+    const previewLease = runtime.beginOperation(session, undefined, generation);
+    let edited: string;
+    try {
+      edited = await prepareNativeHashlineReplacement(
+        tool,
+        session,
+        input,
+        route.canonicalPath,
+        filePath,
+        before,
+        url => {
+          const candidate = parseLoopPath(url);
+          return candidate.kind === "loop" && candidate.route.kind === "task" &&
+            candidate.route.canonicalPath === route.canonicalPath;
+        },
+        previewLease,
+      );
+    } finally {
+      previewLease.release();
+    }
+    let next: unknown;
+    try {
+      next = JSON.parse(edited);
+    } catch (error) {
+      throw new Error(`Edited Loop task must remain a JSON object: ${errorText(error)}`);
+    }
+    if (!isRecord(next)) throw new Error("Edited Loop task must remain a JSON object");
+    const delta = Object.create(null) as Record<string, unknown>;
+    for (const key of new Set([...Object.keys(found.snapshot.data), ...Object.keys(next)])) {
+      if (!Object.hasOwn(next, key)) delta[key] = null;
+      else if (!Object.hasOwn(found.snapshot.data, key) ||
+        toolArgsFingerprint(found.snapshot.data[key]) !== toolArgsFingerprint(next[key])) {
+        delta[key] = next[key];
+      }
+    }
+    if (Object.keys(delta).length === 0) throw new Error("Loop task edit contains no field changes; no mutation was prepared");
+    const plan = await prepareLoopTaskUpdate(
+      route.workspaceId,
+      route.taskId,
+      found.snapshot,
+      delta,
+      pin,
+      binding,
+    );
+    runtime.assertGeneration(generation);
+    const identity = safeIdentitySummary(pin.identity, pin.profile, pin.gateway);
+    return {
+      session, toolName: "edit", callId, routePath: route.canonicalPath,
+      ...(route.profile !== undefined ? { profile: route.profile } : {}),
+      pin, binding, requestFingerprint, effectiveArgs: params, callerArgs, callerFingerprint,
+      kind: "loop-task", route, plan,
+      review: [
+        `Operation: partial Loop task update in workspace ${route.workspaceId}, task ${route.taskId}.`,
+        `Only changed fields will be submitted:\n${JSON.stringify(plan.fields, null, 2)}`,
+        plan.review.notice,
+        `Execution may be triggered: ${plan.review.executionMayBeTriggered}; assignment may affect execution: ${plan.review.assignmentMayAffectExecution}; handoff may invoke execution: ${plan.review.handoffMayInvokeExecution}; cancellation may occur: ${plan.review.cancellationMayOccur}; notifications may occur: ${plan.review.notificationsMayOccur}; status may affect execution: ${plan.review.statusMayAffectExecution}.`,
+        `Resolved identity: ${JSON.stringify(identity)}`,
+      ],
+    };
+  }
+  return undefined;
+}
 function readOutputForOcto(result: NativeResult, filePath: string | undefined, displayPath: string, cwd: string): NativeResult {
   const content = result.content.map(block => ({ ...block }));
   const first = content.find(block => block.type === "text" && typeof block.text === "string");
@@ -2973,14 +4168,66 @@ const executeReadWithProfile: typeof ReadTool.prototype.execute = async function
           lease.signal,
           loop.route.profile,
         )
-        : undefined;
-      if (loop.route.kind === "comment" && !filePath && !result.isError) {
-        return toolError(`Loop comment snapshot for '${loop.route.canonicalPath}' is unavailable in this session; re-read before editing`) as Awaited<ReturnType<typeof nativeReadExecute>>;
+        : loop.route.kind === "task"
+          ? await runtime.loopTaskFileFor(
+            session,
+            loop.route.workspaceId,
+            loop.route.taskId,
+            lease,
+            lease.signal,
+            loop.route.profile,
+          )
+          : undefined;
+      if ((loop.route.kind === "comment" || loop.route.kind === "task") && !filePath && !result.isError) {
+        return toolError(`Loop resource snapshot for '${loop.route.canonicalPath}' is unavailable in this session; re-read before editing`) as Awaited<ReturnType<typeof nativeReadExecute>>;
       }
       recordOctoReadSeenLines(session, filePath, result);
       return readOutputForLoop(result, loop.route.canonicalPath, filePath, session.cwd) as Awaited<ReturnType<typeof nativeReadExecute>>;
     } catch (error) {
       return toolError(`Unable to read Loop resource '${loop.route.canonicalPath}': ${errorText(error)}`) as Awaited<ReturnType<typeof nativeReadExecute>>;
+    } finally {
+      lease?.release();
+    }
+  }
+  const html = parseHtmlPath(rawPath);
+  if (html.kind === "invalid") return toolError(html.message) as Awaited<ReturnType<typeof nativeReadExecute>>;
+  if (html.kind === "html") {
+    if (html.route.kind === "create") return toolError(`HTML creation path '${html.route.canonicalPath}' is write-only`) as Awaited<ReturnType<typeof nativeReadExecute>>;
+    if (!runtime.isActive(session)) return toolError("Octo tools are not active for this session") as Awaited<ReturnType<typeof nativeReadExecute>>;
+    const displayPath = runtime.displayPathFor(session, toolCallId, html.route.canonicalPath);
+    let lease: OperationLease | undefined;
+    try {
+      lease = runtime.beginOperation(session, signal, runtime.generationForCall(session, toolCallId));
+      const result = await nativeReadExecute.call(this, toolCallId, params, lease.signal, onUpdate, context) as NativeResult;
+      runtime.assertCurrent(lease);
+      const filePath = typeof result.sourcePath === "string" ? result.sourcePath : undefined;
+      if (!filePath && !result.isError) {
+        return toolError(`HTML source snapshot for '${html.route.canonicalPath}' is unavailable in this session; re-read before editing`) as Awaited<ReturnType<typeof nativeReadExecute>>;
+      }
+      recordOctoReadSeenLines(session, filePath, result);
+      return readOutputForOcto(result, filePath, displayPath, session.cwd) as Awaited<ReturnType<typeof nativeReadExecute>>;
+    } catch (error) {
+      return toolError(`Unable to read HTML source '${displayPath}': ${errorText(error)}`) as Awaited<ReturnType<typeof nativeReadExecute>>;
+    } finally {
+      lease?.release();
+    }
+  }
+  const drive = parseDrivePath(rawPath);
+  if (drive.kind === "invalid") return toolError(drive.message) as Awaited<ReturnType<typeof nativeReadExecute>>;
+  if (drive.kind === "drive") {
+    if (drive.route.kind !== "list" && drive.route.kind !== "node" && drive.route.kind !== "content") {
+      return toolError(`Drive creation path '${drive.route.canonicalPath}' is write-only`) as Awaited<ReturnType<typeof nativeReadExecute>>;
+    }
+    if (!runtime.isActive(session)) return toolError("Octo tools are not active for this session") as Awaited<ReturnType<typeof nativeReadExecute>>;
+    const displayPath = runtime.displayPathFor(session, toolCallId, drive.route.canonicalPath);
+    let lease: OperationLease | undefined;
+    try {
+      lease = runtime.beginOperation(session, signal, runtime.generationForCall(session, toolCallId));
+      const result = await nativeReadExecute.call(this, toolCallId, params, lease.signal, onUpdate, context) as NativeResult;
+      runtime.assertCurrent(lease);
+      return readOutputForOcto(result, undefined, displayPath, session.cwd) as Awaited<ReturnType<typeof nativeReadExecute>>;
+    } catch (error) {
+      return toolError(`Unable to read Drive resource '${displayPath}': ${errorText(error)}`) as Awaited<ReturnType<typeof nativeReadExecute>>;
     } finally {
       lease?.release();
     }
@@ -3455,6 +4702,222 @@ async function submitPreparedLoopMutation(
     return toolError(`${outcome} at '${prepared.route.canonicalPath}': ${errorText(error)}`);
   }
 }
+async function submitNativeMutation(
+  prepared: NativeMutationPreparedCall,
+  currentArgs: unknown,
+  signal?: AbortSignal,
+): Promise<NativeResult> {
+  if (!runtime.consumeNativeMutationApproval(prepared.session, prepared.callId, prepared, prepared.toolName, currentArgs)) {
+    return toolError("Native Octo mutation requires this call's displayed, explicit approval and unchanged caller arguments; no mutation was submitted");
+  }
+  const session = prepared.session;
+  let label = "Octo mutation";
+  let lease = runtime.operationForSignal(session, signal);
+  const ownsLease = !lease;
+  try {
+    lease ??= runtime.beginOperation(session, signal, runtime.generationForCall(session, prepared.callId));
+    runtime.assertCurrent(lease);
+    await enforcePlanModeWrite(session, prepared.routePath, {
+      op: prepared.kind === "html-update" || prepared.kind === "drive-mount" || prepared.kind === "drive-move" ||
+        (prepared.kind === "loop-task" && prepared.plan.operation === "update")
+        ? "update"
+        : "create",
+      signal: lease.signal,
+    });
+    runtime.assertCurrent(lease);
+    await assertLoopCredentialPinCurrent(prepared.pin, prepared.binding, lease.signal);
+    runtime.assertCurrent(lease);
+    const state = await runtime.sessionState(session, lease);
+    const identity = safeIdentitySummary(prepared.pin.identity, prepared.pin.profile, prepared.pin.gateway);
+    const credential: DriveCredentialBinding = { pin: prepared.pin, binding: prepared.binding };
+    let result: unknown;
+    let complete = false;
+    switch (prepared.kind) {
+      case "html-create": {
+        label = `HTML creation at '${prepared.routePath}'`;
+        const options = {
+          ...(prepared.profile !== undefined ? { profile: prepared.profile } : {}),
+          credentialPin: prepared.pin,
+          binding: prepared.binding,
+          idempotencyKey: prepared.idempotencyKey,
+          signal: lease.signal,
+        };
+        const htmlResult: HtmlCreateResult = await createHtmlDocument(prepared.title, prepared.content, options);
+        result = htmlResult;
+        const creation = htmlResult.creation === "succeeded" && htmlResult.creationScope === "matched";
+        const mount = htmlResult.mount === "not-requested" ||
+          (htmlResult.mount === "succeeded" && htmlResult.mountScope === "matched");
+        complete = creation && mount;
+        break;
+      }
+      case "html-update": {
+        label = `HTML update at '${prepared.routePath}'`;
+        const htmlSnapshot = await updateHtmlDocument(prepared.snapshot, prepared.content, {
+          ...(prepared.profile !== undefined ? { profile: prepared.profile } : {}),
+          credentialPin: prepared.pin,
+          binding: prepared.binding,
+          signal: lease.signal,
+        });
+        runtime.assertCurrent(lease);
+        await runtime.recordHtmlDocument(state, htmlSnapshot, lease);
+        complete = true;
+        return {
+          content: [{ type: "text", text: `Updated HTML source '${prepared.routePath}' to version ${htmlSnapshot.version}, document ${htmlSnapshot.id}. Resolved identity: ${JSON.stringify(identity)}. Do not retry this confirmed mutation.` }],
+          details: { outcome: "confirmed", route: prepared.routePath, documentId: htmlSnapshot.id, version: htmlSnapshot.version, identity },
+        };
+      }
+      case "loop-task": {
+        label = `Loop task ${prepared.plan.operation} at '${prepared.routePath}'`;
+        const taskSnapshot = await commitLoopTaskMutation(prepared.plan, prepared.binding, lease.signal);
+        result = taskSnapshot;
+        runtime.assertCurrent(lease);
+        const taskId = isRecord(taskSnapshot.data)
+          ? [taskSnapshot.data.task_id, taskSnapshot.data.id].find((value): value is string => typeof value === "string")
+          : undefined;
+        if (!taskId) throw new Error("Loop task mutation was confirmed without a verifiable task ID; do not retry it");
+        await runtime.recordLoopTask(state, prepared.plan.workspaceId, taskId, taskSnapshot, lease);
+        complete = true;
+        return {
+          content: [{
+            type: "text",
+            text: `${prepared.plan.operation === "create" ? "Created" : "Updated"} Loop task '${taskId}' in workspace '${prepared.plan.workspaceId}'. Submitted fields: ${JSON.stringify(prepared.plan.fields)}. Resolved identity: ${JSON.stringify(identity)}. Do not retry this confirmed mutation.`,
+          }],
+          details: { outcome: "confirmed", workspaceId: prepared.plan.workspaceId, taskId, fields: prepared.plan.fields, identity },
+        };
+      }
+      case "drive-document":
+        label = `Drive document creation at '${prepared.routePath}'`;
+        result = await createMountedDocument(
+          prepared.spaceId,
+          prepared.parentId,
+          prepared.title,
+          prepared.content,
+          credential,
+          lease.signal,
+        );
+        complete = isRecord(result) && result.ok === true && result.outcome === "complete";
+        break;
+      case "drive-mount":
+        label = `Drive document mount at '${prepared.routePath}'`;
+        result = await mountExistingDocument(
+          prepared.spaceId,
+          prepared.parentId,
+          prepared.documentId,
+          credential,
+          lease.signal,
+        );
+        complete = isRecord(result) && result.ok === true && result.outcome === "complete";
+        break;
+      case "drive-file":
+        label = `Drive file upload at '${prepared.routePath}'`;
+        result = await createDriveFile(
+          prepared.spaceId,
+          prepared.parentId,
+          prepared.name,
+          prepared.content,
+          credential,
+          lease.signal,
+        );
+        complete = isRecord(result) && result.ok === true && result.outcome === "complete";
+        break;
+      case "drive-html":
+        label = `Drive HTML creation at '${prepared.routePath}'`;
+        const htmlResult: HtmlCreateResult = await createHtmlDocument(prepared.title, prepared.content, {
+          ...(prepared.profile !== undefined ? { profile: prepared.profile } : {}),
+          credentialPin: prepared.pin,
+          binding: prepared.binding,
+          idempotencyKey: prepared.idempotencyKey,
+          driveTarget: { spaceId: prepared.spaceId, parentId: prepared.parentId },
+          signal: lease.signal,
+        });
+        result = htmlResult;
+        complete = htmlResult.creation === "succeeded" && htmlResult.creationScope === "matched" &&
+          htmlResult.mount === "succeeded" && htmlResult.mountScope === "matched";
+        break;
+      case "drive-move": {
+        label = `Drive move of '${prepared.snapshot.metadata.id}'`;
+        const moved: DriveMutationResult = await moveDriveNode(prepared.snapshot, prepared.target, credential, lease.signal);
+        result = moved;
+        complete = moved.status === "complete";
+        runtime.assertCurrent(lease);
+        for (const [key, snapshot] of state.driveNodes) {
+          if (snapshot.metadata.id === prepared.snapshot.metadata.id) state.driveNodes.delete(key);
+        }
+        break;
+      }
+    }
+    runtime.assertCurrent(lease);
+    const safeSummary = mutationResultSummary(result);
+    const creationDetails = prepared.kind === "drive-document" ? confirmedDocumentCreationDetails(result) : "";
+    return {
+      content: [{
+        type: "text",
+        text: `${label} ${complete ? "confirmed complete" : "did not fully complete"}: ${JSON.stringify(safeSummary)}.${creationDetails} Resolved identity: ${JSON.stringify(identity)}.${complete ? " Do not retry this confirmed mutation." : " Do not retry an unknown or partial result; verify the target before any new request."}`,
+      }],
+      details: {
+        outcome: complete ? "confirmed" : safeMutationOutcome(result),
+        operation: prepared.kind,
+        target: prepared.routePath,
+        result: safeSummary,
+        identity,
+      },
+      ...(complete ? {} : { isError: true }),
+    };
+  } catch (error) {
+    const uncertainty = /unknown|uncertain|may have been submitted|confirmed/i.test(errorText(error))
+      ? " The request may have reached the service; do not retry until the target is independently checked."
+      : " No automatic retry was attempted.";
+    return toolError(`${label} failed: ${errorText(error)}.${uncertainty}`);
+  } finally {
+    if (ownsLease) lease?.release();
+  }
+}
+
+function mutationResultSummary(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) return { result: value };
+  const fields = [
+    "ok", "outcome", "status", "creation", "creationScope", "mount", "mountScope",
+    "docId", "docRef", "uri", "documentId", "fileId", "mountId", "mountOperationId",
+    "idempotencyKey", "idempotencyRecovery", "driveTarget", "warning", "error", "diagnostic",
+  ] as const;
+  const summary: Record<string, unknown> = {};
+  for (const field of fields) if (Object.hasOwn(value, field)) summary[field] = value[field];
+  if (Array.isArray(value.steps)) {
+    summary.steps = value.steps.map(step => isRecord(step) ? {
+      ...(typeof step.operation === "string" ? { operation: step.operation } : {}),
+      ...(typeof step.action === "string" ? { action: step.action } : {}),
+      ...(typeof step.status === "string" ? { status: step.status } : {}),
+      ...(typeof step.from === "string" ? { from: step.from } : {}),
+      ...(typeof step.to === "string" ? { to: step.to } : {}),
+      ...(typeof step.diagnostic === "string" ? { diagnostic: step.diagnostic } : {}),
+    } : { status: "invalid result step" });
+  }
+  return summary;
+}
+
+function confirmedDocumentCreationDetails(value: unknown): string {
+  if (!isRecord(value) || typeof value.documentId !== "string" || value.documentId.length === 0 || !Array.isArray(value.steps)) {
+    return "";
+  }
+  const creationStep = value.steps.find(step => isRecord(step) && step.operation === "create");
+  if (!isRecord(creationStep) || (creationStep.status !== "confirmed" && creationStep.status !== "confirmed-unverified")) {
+    return "";
+  }
+  const details = [`Created document ID: ${value.documentId}.`];
+  if (creationStep.status === "confirmed" && typeof value.onlineUrl === "string" && value.onlineUrl.startsWith("octo://docs/")) {
+    details.push(`Editable document: ${value.onlineUrl}.`);
+  }
+  return ` ${details.join(" ")}`;
+}
+
+function safeMutationOutcome(value: unknown): string {
+  if (isRecord(value)) {
+    for (const field of ["status", "outcome", "creation", "mount"] as const) {
+      if (typeof value[field] === "string") return value[field];
+    }
+  }
+  return "unknown";
+}
 function formatLoopApprovalDetails(prepared: LoopPreparedCall, args: unknown): string[] {
   const input = prepared.preview.input;
   const lines = [
@@ -3501,6 +4964,18 @@ const executeEditWithProfile: typeof EditTool.prototype.execute = async function
   const session = toolSessionOfEdit(this);
   const streamed = editStreams.get(this)?.get(toolCallId);
   const input = inputString(params);
+  const nativeMutation = runtime.nativeMutationFor(session, toolCallId);
+  if (nativeMutation) {
+    if (streamed) discardEditStream(this, toolCallId, streamed);
+    if (nativeMutation.toolName !== "edit" || !nativeMutationRequestUnchanged(nativeMutation, params)) {
+      return toolError("Native Octo edit arguments changed after preview; no mutation was submitted. Invoke the edit again for new approval") as Awaited<ReturnType<typeof nativeEditExecute>>;
+    }
+    return await submitNativeMutation(nativeMutation, params, signal) as Awaited<ReturnType<typeof nativeEditExecute>>;
+  }
+  if (isNativeEditApprovalArgs(params)) {
+    if (streamed) discardEditStream(this, toolCallId, streamed);
+    return toolError("Native Octo edit has no matching identity-bound preview and approval; no mutation was submitted") as Awaited<ReturnType<typeof nativeEditExecute>>;
+  }
   const loopPrepared = runtime.loopCallFor(session, toolCallId);
   if (
     loopPrepared &&
@@ -3736,7 +5211,9 @@ const executeEditWithProfile: typeof EditTool.prototype.execute = async function
 };
 
 const patchedReadExecute: typeof ReadTool.prototype.execute = function (this: ReadTool, ...args) {
-  return withOctoProfile(toolSessionOfRead(this), () => executeReadWithProfile.apply(this, args));
+  return withOctoProfile(toolSessionOfRead(this), () =>
+    nativeToolCallContext.run(args[0], () => executeReadWithProfile.apply(this, args))
+  );
 };
 
 // Glob's native URL walk resolves every returned file to collect file metadata. Octo documents are remote,
@@ -3850,10 +5327,14 @@ const patchedGlobExecute: typeof GlobTool.prototype.execute = function (
   });
 };
 const patchedWriteExecute: typeof WriteTool.prototype.execute = function (this: WriteTool, ...args) {
-  return withOctoProfile(toolSessionOfWrite(this), () => executeWriteWithProfile.apply(this, args));
+  return withOctoProfile(toolSessionOfWrite(this), () =>
+    nativeToolCallContext.run(args[0], () => executeWriteWithProfile.apply(this, args))
+  );
 };
 const patchedEditExecute: typeof EditTool.prototype.execute = function (this: EditTool, ...args) {
-  return withOctoProfile(toolSessionOfEdit(this), () => executeEditWithProfile.apply(this, args));
+  return withOctoProfile(toolSessionOfEdit(this), () =>
+    nativeToolCallContext.run(args[0], () => executeEditWithProfile.apply(this, args))
+  );
 };
 
 function normalizedInputForToolCall(event: { toolName: string; input: unknown }, aliases: Map<string, string>): { input?: Record<string, unknown>; error?: string; writeTag?: string } {
@@ -3994,7 +5475,11 @@ function captureLoopApprovalCandidate(
   if (callId !== undefined) {
     if (hasLoopCallerRequestForCall(manager, session, callId, toolName)) return true;
     if (runtime.loopCallFor(session, callId)) return false;
-  } else if (hasLoopCallerRequestForArgs(manager, session, toolName, args)) {
+    if (runtime.hasNativeMutationForApproval(session, toolName, args, callId)) return true;
+  } else if (
+    hasLoopCallerRequestForArgs(manager, session, toolName, args) ||
+    runtime.hasNativeMutationForApproval(session, toolName, args)
+  ) {
     return true;
   }
   const fingerprint = toolArgsFingerprint(args);
@@ -4256,12 +5741,28 @@ function bindLoopEditApproval(instance: EditTool, manager: object): void {
   const patched: NativeEditApproval = (args, context) => {
     const decision = original(args, context);
     if (typeof decision !== "string" && decision.policy === "deny") return decision;
-    if (!isLoopEditApprovalArgs(args)) return decision;
+    const loopMutation = isLoopEditApprovalArgs(args);
+    const nativeMutation = isNativeEditApprovalArgs(args);
+    if (!loopMutation && !nativeMutation) return decision;
     if (!forceAcpLoopPrompt(args, context)) {
       return {
         tier: typeof decision === "string" ? decision : decision.tier,
         policy: "deny",
         reason: "Could not force this Loop comment mutation through a per-call approval prompt",
+      };
+    }
+    if (nativeMutation && !loopMutation) {
+      if (!captureLoopApprovalCandidate(instance, manager, toolSessionOfEdit(instance), "edit", args, context)) {
+        return {
+          tier: typeof decision === "string" ? decision : decision.tier,
+          policy: "deny",
+          reason: "Could not capture the original caller arguments for this native Octo edit",
+        };
+      }
+      return {
+        tier: typeof decision === "string" ? decision : decision.tier,
+        policy: "prompt",
+        reason: "Native Octo edit requires per-call approval bound to its original arguments, actual identity, gateway, and target",
       };
     }
     if (!captureLoopApprovalCandidate(instance, manager, toolSessionOfEdit(instance), "edit", args, context)) {
@@ -4303,12 +5804,28 @@ function bindLoopWriteApproval(instance: WriteTool, manager: object): void {
   const patched: NativeWriteApproval = (args, context) => {
     const decision = original(args, context);
     if (typeof decision !== "string" && decision.policy === "deny") return decision;
-    if (!isLoopWriteApprovalArgs(args)) return decision;
+    const loopMutation = isLoopWriteApprovalArgs(args);
+    const nativeMutation = isNativeWriteMutationArgs(args);
+    if (!loopMutation && !nativeMutation) return decision;
     if (!forceAcpLoopPrompt(args, context)) {
       return {
         tier: typeof decision === "string" ? decision : decision.tier,
         policy: "deny",
         reason: "Could not force this Loop comment mutation through a per-call approval prompt",
+      };
+    }
+    if (nativeMutation && !loopMutation) {
+      if (!captureLoopApprovalCandidate(instance, manager, toolSessionOfWrite(instance), "write", args, context)) {
+        return {
+          tier: typeof decision === "string" ? decision : decision.tier,
+          policy: "deny",
+          reason: "Could not capture the original caller arguments for this native Octo mutation",
+        };
+      }
+      return {
+        tier: typeof decision === "string" ? decision : decision.tier,
+        policy: "prompt",
+        reason: "Native Octo mutation requires per-call approval bound to its original arguments, actual identity, gateway, and target",
       };
     }
     if (!captureLoopApprovalCandidate(instance, manager, toolSessionOfWrite(instance), "write", args, context)) {
@@ -4352,7 +5869,14 @@ function bindApprovalFormatter(instance: object, manager: object, toolName: "wri
   const patched: ApprovalDetailsFormatter = args => {
     const base = original.call(instance, args);
     const approval = runtime.approvalCallFor(manager as ManagerRef, toolName, args);
-    if (approval === undefined) return base;
+    if (approval === undefined) {
+      const mutation = runtime.nativeApprovalCallFor(manager as ManagerRef, toolName, args);
+      if (mutation === undefined) return base;
+      if (mutation === null) {
+        return [...base, "BLOCKED: no unique native Octo mutation preview matches this approval request; execution will be rejected"];
+      }
+      return [...base, ...mutation.review.map(line => `Octo native mutation: ${line}`)];
+    }
     if (approval === null) {
       return [...base, "BLOCKED: no unique Loop preview matches this approval request; execution will be rejected"];
     }
@@ -4447,6 +5971,11 @@ function captureSessionTools(
     }
     try {
       tools = pi.getAllTools();
+      for (const tool of tools) {
+        if ((tool.name === "read" || tool.name === "write" || tool.name === "edit" || tool.name === "glob") && tool.sourceInfo.source === "builtin") {
+          void tool.description;
+        }
+      }
     } catch (error) {
       listingError = error;
     }
@@ -4582,12 +6111,15 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
       const loopRequested = toolName === "write"
         ? isLoopWriteApprovalArgs(effectiveInput)
         : isLoopEditApprovalArgs(effectiveInput);
+      const nativeRequested = toolName === "write"
+        ? isNativeWriteMutationArgs(effectiveInput)
+        : isNativeEditApprovalArgs(effectiveInput);
       let session: ToolSession | undefined;
       if (toolName === "write" && capturedTools.write) session = toolSessionOfWrite(capturedTools.write);
       else if (toolName === "edit" && capturedTools.edit) session = toolSessionOfEdit(capturedTools.edit);
       const generation = runtime.captureManagerGeneration(context.sessionManager);
       if (session && generation !== undefined && generation.manager === context.sessionManager) {
-        if (loopRequested) {
+        if (loopRequested || nativeRequested) {
           const claim = claimLoopApprovalCandidate(
             context.sessionManager as object,
             generation.generation,
@@ -4615,43 +6147,72 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
           return { block: true, reason: "Loop approval call ID no longer matches this tool call; no mutation was submitted" };
         }
       }
-      if (loopRequested && !callerCandidate) {
+      if ((loopRequested || nativeRequested) && !callerCandidate) {
         runtime.finishCall(context.sessionManager, event.toolCallId);
-        return { block: true, reason: "Loop mutation lacks a uniquely bound original caller argument snapshot; no mutation was submitted" };
+        return { block: true, reason: "Native mutation lacks a unique original-caller snapshot bound to this tool call; no mutation was submitted" };
       }
     }
     const requestFingerprint = toolArgsFingerprint(effectiveInput);
+    let nativeMutation: NativeMutationPreparedCall | undefined;
     let loopCall: LoopPreparedCall | undefined;
     try {
       if (event.toolName === "write") {
-        const tool = capturedWriteTool(context.sessionManager);
-        if (tool) {
+        const writeTool = capturedWriteTool(context.sessionManager);
+        if (writeTool) {
           loopCall = await prepareLoopWriteCall(
-            toolSessionOfWrite(tool),
+            toolSessionOfWrite(writeTool),
             effectiveInput,
             requestFingerprint,
             rewritten.writeTag,
           );
-        } else if (parseLoopPath(unwrapWritePath(pathString(effectiveInput)).path).kind !== "other") {
-          return { block: true, reason: "Native write tool is unavailable for a Loop preview; no mutation was submitted" };
+          if (!loopCall) {
+            if (isRecord(effectiveInput) && callerCandidate) {
+              nativeMutation = await prepareNativeWriteMutation(
+                toolSessionOfWrite(writeTool),
+                effectiveInput,
+                callerCandidate.args,
+                callerCandidate.fingerprint,
+                event.toolCallId,
+                requestFingerprint,
+              );
+            } else if (isNativeWriteMutationArgs(effectiveInput)) {
+              return { block: true, reason: "Native Octo mutation lacks an original caller-argument snapshot; no mutation was submitted" };
+            }
+          }
+        } else if (isNativeWriteMutationArgs(effectiveInput)) {
+          return { block: true, reason: "Native write tool is unavailable for an identity-bound preview; no mutation was submitted" };
         }
       } else if (event.toolName === "edit") {
-        const input = inputString(effectiveInput);
-        const route = loopEditRoute(input, pathString(effectiveInput));
-        if (route) {
-          const tool = captureSessionTools(pi, context.sessionManager).edit;
-          if (!tool) return { block: true, reason: "Native edit tool is unavailable for a Loop preview; no mutation was submitted" };
-          loopCall = await prepareLoopEditCall(tool, effectiveInput, requestFingerprint);
+        const editTool = capturedTools.edit;
+        if (isLoopEditApprovalArgs(effectiveInput)) {
+          if (!editTool) return { block: true, reason: "Native edit tool is unavailable for a Loop preview; no mutation was submitted" };
+          loopCall = await prepareLoopEditCall(editTool, effectiveInput, requestFingerprint);
+        } else if (isNativeEditApprovalArgs(effectiveInput)) {
+          if (!editTool) return { block: true, reason: "Native edit tool is unavailable for an identity-bound preview; no mutation was submitted" };
+          if (!isRecord(effectiveInput) || !callerCandidate) {
+            return { block: true, reason: "Native Octo edit lacks an original caller-argument snapshot; no mutation was submitted" };
+          }
+          nativeMutation = await prepareNativeEditMutation(
+            editTool,
+            effectiveInput,
+            callerCandidate.args,
+            callerCandidate.fingerprint,
+            event.toolCallId,
+            requestFingerprint,
+          );
+          if (!nativeMutation) {
+            return { block: true, reason: "Native Octo edit could not be bound to a supported identity-pinned operation; no mutation was submitted" };
+          }
         }
       }
     } catch (error) {
       return { block: true, reason: errorText(error) };
     }
-    if (callerCandidate && !loopCall) {
+    if (callerCandidate && !loopCall && !nativeMutation) {
       runtime.finishCall(context.sessionManager, event.toolCallId);
-      return { block: true, reason: "Loop approval arguments no longer match this tool call; no mutation was submitted" };
+      return { block: true, reason: "Approval arguments no longer match a prepared mutation; no request was submitted" };
     }
-    runtime.recordCall(context.sessionManager, event.toolCallId, aliases, rewritten.writeTag, remoteCall, loopCall);
+    runtime.recordCall(context.sessionManager, event.toolCallId, aliases, rewritten.writeTag, remoteCall, loopCall, nativeMutation);
     if (loopCall) {
       if (!isRecord(effectiveInput) || !callerCandidate) {
         runtime.finishCall(context.sessionManager, event.toolCallId);
@@ -4677,17 +6238,29 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
       loopApprovalInputs.add(isolatedInput);
       return { input: isolatedInput };
     }
+    if (nativeMutation) {
+      if (!isRecord(effectiveInput) || !callerCandidate) {
+        runtime.finishCall(context.sessionManager, event.toolCallId);
+        return { block: true, reason: "Native Octo mutation arguments could not be safely isolated" };
+      }
+      const isolatedInput = { ...effectiveInput };
+      nativeMutation.effectiveArgs = isolatedInput;
+      loopApprovalInputs.add(isolatedInput);
+      return { input: isolatedInput };
+    }
     return rewritten.input ? { input: rewritten.input } : undefined;
     });
   });
   pi.on("tool_approval_requested", (event, context) => {
     if (event.toolName === "write" || event.toolName === "edit") {
       runtime.setApprovalCall(context.sessionManager, event.toolName, event.toolCallId);
+      runtime.setNativeMutationApprovalCall(context.sessionManager, event.toolName, event.toolCallId);
     }
   });
   pi.on("tool_approval_resolved", (event, context) => {
     if (event.toolName !== "write" && event.toolName !== "edit") return;
     runtime.resolveApprovalCall(context.sessionManager, event.toolName, event.toolCallId, event.approved);
+    runtime.resolveNativeMutationApprovalCall(context.sessionManager, event.toolName, event.toolCallId, event.approved);
     if (!event.approved) runtime.finishCall(context.sessionManager, event.toolCallId);
   });
   pi.on("tool_result", (event, context) => {

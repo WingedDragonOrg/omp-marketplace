@@ -1,6 +1,6 @@
 # octo
 
-使用 Oh My Pi 的 `read`、`write` 和 `edit` 操作 Octo 文档及 Loop 评论。安装后启动新会话：
+使用 Oh My Pi 的 `read`、`write` 和 `edit` 操作 Octo 文档、HTML/Drive 资源及 Loop 任务和评论。安装后启动新会话：
 
 ```sh
 omp plugin marketplace add WingedDragonOrg/omp-marketplace
@@ -24,6 +24,9 @@ omp plugin install octo@winged-dragon-org
 | `octo://drive/` 或 `octo://drive/spaces/` | 可访问的 Drive 空间 |
 | `octo://drive/spaces/<spaceId>/` | Drive 空间根目录 |
 | `octo://drive/spaces/<spaceId>/folders/<folderId>/` | Drive 文件夹内容 |
+| `octo://html/<docRef>` | HTML 源码 |
+| `octo://drive/files/<fileId>` / `.../content` | Drive 节点元数据 / 可呈现的文本正文 |
+| `octo://loop/workspaces/<workspaceId>/tasks/<taskId>` | Loop 任务详情 |
 
 列表路径末尾的 `/` 可省略。`spaceId` 中的特殊字符应按 URI 路径段编码，例如 `shared:abc` 写成 `shared%3Aabc`；Drive 文件夹 ID 按原始十进制字符串传入，`0` 表示空间根目录。
 
@@ -33,7 +36,7 @@ omp plugin install octo@winged-dragon-org
 
 原生 Octo URI 可附加唯一、非空的 `?profile=<name>`，选择已配置的 CLI profile，优先于 **Octo profile** 设置。它适用于 Docs、Drive 列表和创建 URI、Loop 读取与变更；HTTPS Docs 别名在规范化为原生 Docs 路径后也支持此参数。未知、重复或格式错误的查询参数、空 profile 值，以及 task credential mode 下显式指定 profile 都会失败，不会忽略参数或切换身份。
 
-路径使用 `octo://docs/<docId>` 或 `https://im.deepminer.com.cn/d/<docId>`。普通文档以 Markdown 呈现，HTML 文档以 HTML 源码呈现；表格、白板及其他类型不支持。文档中不能直接表示的富文本节点以标记显示；无法证明无损的修改会被拒绝。已有文档的 `write` 表示整体替换；`write` 和 `edit` 都使用服务端版本检查。
+路径使用 `octo://docs/<docId>` 或 `https://im.deepminer.com.cn/d/<docId>`。普通文档以 Markdown 呈现，HTML 文档以 HTML 源码呈现；HTML 也可通过 `octo://html/<docRef>` 直接读取和修改。表格、白板及其他类型不支持。文档中不能直接表示的富文本节点以标记显示；无法证明无损的修改会被拒绝。已有文档的 `write` 表示整体替换；普通 Docs 与 HTML 更新均要求先读并进行服务端版本检查。
 
 `grep` 可搜索单篇文档或 Loop 评论，并使用当前 Octo profile。`glob octo://docs/*` 列出可读取的普通文档和 HTML 文档；也可用 `octo://docs/*?profile=<name>` 指定身份。表格和白板不包含在 glob 结果中。
 
@@ -41,14 +44,28 @@ omp plugin install octo@winged-dragon-org
 
 - `octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>?profile=<name>`：内容作为文本创建 Drive 文件/blob。返回的是 Drive 文件资源，不是 Octo 在线文档，不能用 `octo://docs/<docId>` 的 Docs 编辑流程修改。
 - `octo://drive/spaces/<spaceId>/folders/<folderId>/documents/<percent-encoded-title>?profile=<name>`：内容作为 Markdown 创建可在线编辑的 Octo 文档。使用 `folders/0` 创建到空间根目录；成功结果报告挂载信息和文档 ID，并提供可继续编辑的 `octo://docs/<docId>` 路径（如果指定了 profile，则保留 `?profile=<name>`）。
+- `octo://html/documents/<percent-encoded-title>` 创建 HTML 文档；服务端返回的 `docRef` 用于 `octo://html/<docRef>` 后续读取、修改。若需直接放入 Drive 文件夹，写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/html/<percent-encoded-title>`，创建后挂载；未确认完整创建与挂载时不会报告成功。
 
 若在线文档已创建但挂载到文件夹失败，失败结果会保留创建的 `docId`。使用 `write` 写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/mounts/<docId>?profile=<name>` 重试挂载已有文档；使用创建时的 profile（若未指定则使用 CLI 默认 profile），写入内容未使用。这是对已有文档的挂载恢复，不会重新创建文档。
 
 例如，`Project Notes` 的标题路径段编码为 `Project%20Notes`；写入 `octo://drive/spaces/shared%3Aabc/folders/0/documents/Project%20Notes?profile=work` 并传入 Markdown 正文会创建在线文档，而写入 `octo://drive/spaces/shared%3Aabc/folders/0/files/Project%20Notes.txt?profile=work` 并传入纯文本会创建 Drive blob.
 
-Loop 使用 `octo://loop/workspaces/<workspaceId>/tasks/<taskId>`；其下的 `/comments` 可读取评论及附件信息，`/comments/<commentId>` 可读取和修改评论正文，`/comments/new` 用于发表新评论，`/comments/<commentId>/replies/new` 用于回复。新评论和回复的 `write` 内容是 JSON，例如 `{"content":"回复内容","attachment_ids":[],"suppress_expert_ids":[]}`。评论创建、回复和修改会显示预览并要求本次调用的明确审批；已有评论须先读取，`edit` 只支持整个评论正文的 hashline 修改。提交前会重读比较，但检查与提交之间仍可能发生并发覆盖。
+Drive 节点可通过 `octo://drive/files/<fileId>` 读取元数据，或通过 `.../<fileId>/content` 读取可呈现文本。原生工具不删除节点、不编辑或替换 blob 正文；二进制上传和下载仍使用 `octo-cli`。重命名或移动需先读取节点，再以单个 hashline `edit` 提交 Drive MV：
+
+```text
+*** Begin Patch
+*** Update File: octo://drive/files/<fileId>
+*** Move to: octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>
+*** End Patch
+```
+
+审批绑定源快照、目标、原始调用参数、实际身份和网关。移动与重命名可能是两个非原子步骤；结果会逐步报告，失败或未知时不自动回滚、重试。不得将未知结果当作成功。
+
+Loop 任务使用 `octo://loop/workspaces/<workspaceId>/tasks/<taskId>`；以 `write .../tasks/new` 创建，以 `write .../tasks/<taskId>` 部分更新 CLI 支持的 JSON 字段。已有任务须先读取；审批展示 workspace、目标字段及可能的状态、指派或通知影响，不添加用户未要求的副作用。任务和评论变更均须本次调用的明确审批；提交前按发起时固定的身份及快照重新核验。评论的 `/comments` 可读取评论及附件信息，`/comments/<commentId>` 可读取和修改评论正文，`/comments/new` 用于发表新评论，`/comments/<commentId>/replies/new` 用于回复。评论 JSON 示例：`{"content":"回复内容","attachment_ids":[],"suppress_expert_ids":[]}`。已有评论须先读取，`edit` 只支持整个评论正文的 hashline 修改；评论预览缺少权威触发信息时不提交。
 
 二进制附件通过 `octo-cli loop attachment upload --workspace-id <workspaceId> --task-id <taskId> --file <本地文件>` 上传；通过 `octo-cli loop attachment download <attachmentId> --workspace-id <workspaceId> --output <本地文件>` 下载。上传结果的 `attachment_id` 可用于评论的 `attachment_ids`。
+
+HTML、Drive 和 Loop 新增的原生变更遵循 OMP plan mode，并要求本次调用的明确审批；实际身份、网关、目标和审批前的参数快照绑定到该调用，提交前再次核验。未知结果不会自动重试；先读取核实，不能只凭相同内容认定先前请求成功。
 
 普通文件和其他 URI 仍交由 OMP 原生工具处理。
 

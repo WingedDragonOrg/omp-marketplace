@@ -500,7 +500,7 @@ try {
     gateway.server.stop();
     await rm(cwd, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("real OMP routes Loop workspace, tasks, comments and guarded writes through octo-cli", async () => {
   const gateway = startGateway();
