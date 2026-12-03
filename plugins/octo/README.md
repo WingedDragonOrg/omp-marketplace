@@ -38,7 +38,9 @@ omp plugin install octo@winged-dragon-org
 
 路径使用 `octo://docs/<docId>` 或 `https://im.deepminer.com.cn/d/<docId>`。普通文档以 Markdown 呈现，HTML 文档以 HTML 源码呈现；HTML 也可通过 `octo://html/<docRef>` 直接读取和修改。表格、白板及其他类型不支持。文档中不能直接表示的富文本节点以标记显示；无法证明无损的修改会被拒绝。已有文档的 `write` 表示整体替换；普通 Docs 与 HTML 更新均要求先读并进行服务端版本检查。
 
-`grep` 可搜索单篇文档或 Loop 评论，并使用当前 Octo profile。`glob octo://docs/*` 列出可读取的普通文档和 HTML 文档；也可用 `octo://docs/*?profile=<name>` 指定身份。表格和白板不包含在 glob 结果中。
+`grep` 和 `find` 可搜索 `octo://docs/`、`octo://loop/workspaces/<workspaceId>`、`octo://drive/` 和 `octo://drive/spaces/<spaceId>`。它们先通过对应业务服务的索引搜索召回候选；`grep` 匹配候选正文，`find` 使用当前会话的 judge 判断相关性。索引可能遗漏结果，零命中不代表资源不存在；权限错误、截断和未完成的判断会在结果中报告。`grep` 要求正则含可用于召回的必要文字，不支持的正则会报错。Drive 文件夹范围搜索尚不支持。
+
+单篇文档和 Loop 评论仍可直接使用 `grep`。`glob octo://docs/*` 列出可读取的普通文档和 HTML 文档；也可用 `octo://docs/*?profile=<name>` 指定身份。表格和白板不包含在 glob 结果中。
 
 新建资源用 `write` 并选择以下 URI，两者创建的资源不同：
 

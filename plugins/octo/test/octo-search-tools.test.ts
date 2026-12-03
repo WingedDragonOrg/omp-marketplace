@@ -1,0 +1,529 @@
+import { expect, test } from "bun:test";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+
+import {
+  bodyFromReadResult,
+  classifyOctoSearchPath,
+  createJudgeRequest,
+  createOctoSearchExecutor,
+  extractRequiredSearchTerms,
+  normalizeOctoResourceIdentity,
+  octoSearchFallbackError,
+  type SearchDependencies,
+} from "../src/octo-search-tools.ts";
+
+const cwd = process.cwd();
+
+function searchDependencies(): SearchDependencies {
+  const session = { cwd, settings: {} } as unknown as ToolSession;
+  const manager = {};
+  const signal = new AbortController().signal;
+  return {
+    session,
+    manager,
+    selectProfile: () => ({ explicitProfile: false }),
+    beginOperation: () => ({
+      binding: { manager, session, generation: 1, callId: "unit-search" } as never,
+      signal,
+      assertCurrent: async () => {},
+      release: () => {},
+    }),
+    withProfile: async (_profile, execute) => execute(),
+  };
+}
+
+test("classifies only the supported Octo collection roots", async () => {
+  expect(await classifyOctoSearchPath("octo://docs/", cwd)).toEqual({
+    kind: "supported",
+    scope: { kind: "docs", explicitProfile: false },
+  });
+  expect(await classifyOctoSearchPath("octo://loop/workspaces/11111111-1111-4111-8111-111111111111", cwd)).toEqual({
+    kind: "supported",
+    scope: { kind: "loop", workspaceId: "11111111-1111-4111-8111-111111111111", explicitProfile: false },
+  });
+  expect(await classifyOctoSearchPath("octo://drive/spaces/space-42?profile=work", cwd)).toEqual({
+    kind: "supported",
+    scope: { kind: "drive", spaceId: "space-42", profile: "work", explicitProfile: true },
+  });
+});
+
+test("rejects unsupported collections while preserving native mixed single-resource paths", async () => {
+  for (const path of [
+    "octo://drive/spaces/space-42/folders/folder-7",
+    "octo://loop/workspaces/current",
+    "octo://docs/nested/collection",
+    "octo://unrecognized/resource",
+    "octo://docs;local://notes",
+    "local://notes;octo://docs",
+  ]) {
+    expect((await classifyOctoSearchPath(path, cwd)).kind).toBe("unsupported");
+  }
+  expect((await classifyOctoSearchPath("octo://docs/document-7", cwd)).kind).toBe("other");
+  expect((await classifyOctoSearchPath("octo://docs/document-7;local://notes", cwd)).kind).toBe("other");
+  expect((await classifyOctoSearchPath(JSON.stringify(["local://notes", "octo://docs/document-7"]), cwd)).kind).toBe("other");
+  expect((await classifyOctoSearchPath(JSON.stringify(["octo://docs/document-7", "local-file"]), cwd)).kind).toBe("other");
+  expect((await classifyOctoSearchPath(JSON.stringify(["octo://docs", "local-file"]), cwd)).kind).toBe("unsupported");
+  expect(await octoSearchFallbackError({}, "grep", { path: "octo://unrecognized/resource" }, cwd)).toContain("blocked");
+  expect((await classifyOctoSearchPath("local://notes", cwd)).kind).toBe("other");
+});
+
+test("normalizes read aliases to one stable resource identity", () => {
+  expect(normalizeOctoResourceIdentity("octo://docs/doc-7:12-15?profile=work")).toBe("docs:doc-7");
+  expect(normalizeOctoResourceIdentity("octo://drive/files/18446744073709551615?profile=work")).toBe("drive:18446744073709551615");
+  expect(normalizeOctoResourceIdentity("octo://drive/files/18446744073709551615/content:12-15?profile=work")).toBe("drive:18446744073709551615");
+  expect(normalizeOctoResourceIdentity("octo://loop/workspaces/11111111-1111-4111-8111-111111111111/tasks/22222222-2222-4222-8222-222222222222?profile=work"))
+    .toBe("loop:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222");
+});
+test("excludes truncated source lines from grep and find bodies", () => {
+  const candidate = { uri: "octo://docs/doc-7" } as never;
+  const columnLimited = bodyFromReadResult({
+    content: [{ type: "text", text: "verified\ncut line\nverified again" }],
+    details: {
+      totalLines: 3,
+      displayContent: { text: "verified\ncut line\nverified again", startLine: 1, lineNumbers: [1, 2, 3] },
+      meta: { limits: { columnTruncated: { maxColumn: 10, lines: { first: 2, last: 2 } } } },
+    },
+  }, candidate, { kind: "docs", explicitProfile: false });
+  expect(columnLimited?.text).toBe("verified\n\nverified again");
+  expect(columnLimited?.segments.map(segment => segment.lineNumbers)).toEqual([[1], [3]]);
+  expect(columnLimited?.complete).toBe(false);
+
+  const partialLine = bodyFromReadResult({
+    content: [{ type: "text", text: "a partial prefix…" }],
+    details: {
+      totalLines: 1,
+      displayContent: { text: "a partial prefix…", startLine: 1, lineNumbers: [1] },
+      truncation: { truncated: true, firstLineExceedsLimit: true },
+    },
+  }, candidate, { kind: "docs", explicitProfile: false });
+  expect(partialLine?.text).toBe("");
+  expect(partialLine?.segments).toEqual([]);
+  expect(partialLine?.complete).toBe(false);
+});
+
+test("extracts conservative necessary literals across regex structure", () => {
+  expect(extractRequiredSearchTerms("alpha\\s+beta|gamma")).toEqual(["alpha", "beta", "gamma"]);
+  expect(extractRequiredSearchTerms("a+b")).toEqual(["a", "b"]);
+  expect(extractRequiredSearchTerms("alpha{2}beta")).toEqual(["alpha", "beta"]);
+  expect(extractRequiredSearchTerms("(?:\\d+|\\w+)error")).toEqual(["error"]);
+  expect(() => extractRequiredSearchTerms("(?:foo|\\d+)")).toThrow();
+  expect(extractRequiredSearchTerms("(?:foo|\\d+)error")).toEqual(["error"]);
+  expect(extractRequiredSearchTerms("prefix(?:foo|\\d+)")).toEqual(["prefix"]);
+  expect(() => extractRequiredSearchTerms("foo|\\d+")).toThrow();
+  expect(extractRequiredSearchTerms("foo|bar")).toEqual(["foo", "bar"]);
+  expect(extractRequiredSearchTerms("(?:foo|bar)")).toEqual(["foo", "bar"]);
+});
+
+test("refuses regex forms whose necessary search terms cannot be proven", () => {
+  for (const pattern of ["\\d+", "\\1error", "\\Qerror\\E", "\\x65rror", "(?=error)issue", "(?x)error"]) {
+    expect(() => extractRequiredSearchTerms(pattern)).toThrow();
+  }
+});
+test("each find judge question names exactly one candidate key", () => {
+  const request = createJudgeRequest("the requested topic", [
+    { key: "c000", text: "positive candidate body" },
+    { key: "c001", text: "negative candidate body" },
+  ]);
+  expect(request.questions.c000?.instructions).toContain('state.candidates["c000"]');
+  expect(request.questions.c000?.instructions).not.toContain('state.candidates["c001"]');
+  expect(request.questions.c001?.instructions).toContain('state.candidates["c001"]');
+  expect(request.questions.c001?.instructions).not.toContain('state.candidates["c000"]');
+  expect(request.questions.c000?.instructions).toContain("state.query");
+});
+
+test("native executor preserves non-Octo and single-resource fallback but rejects mixed scopes", async () => {
+  const deps = searchDependencies();
+  const tool = {};
+  const calls: unknown[][] = [];
+  const original = function (this: object, ...args: unknown[]) {
+    expect(this).toBe(tool);
+    calls.push(args);
+    return { native: true };
+  };
+  const execute = createOctoSearchExecutor("grep", tool, original, deps);
+
+  const localArgs = ["call-local", { path: "local://notes", pattern: "note" }];
+  expect(await execute.call(tool, ...localArgs)).toEqual({ native: true });
+  const resourceArgs = ["call-resource", { path: "octo://docs/doc-7", pattern: "note" }];
+  expect(await execute.call(tool, ...resourceArgs)).toEqual({ native: true });
+  expect(calls).toEqual([localArgs, resourceArgs]);
+
+  const mixed = await execute.call(tool, "call-mixed", { path: "local://notes;octo://docs", pattern: "note" }) as { isError?: boolean };
+  expect(mixed.isError).toBe(true);
+  expect(calls).toHaveLength(2);
+});
+
+test("empty semantic queries and unindexable regexes fail before backend work", async () => {
+  const deps = searchDependencies();
+  const findTool = {};
+  const grepTool = {};
+  let nativeCalls = 0;
+  const original = () => { nativeCalls++; return { native: true }; };
+  const find = createOctoSearchExecutor("find", findTool, original, deps);
+  const grep = createOctoSearchExecutor("grep", grepTool, original, deps);
+
+  const emptyFind = await find.call(findTool, "find-empty", {
+    path: "octo://docs", query: "  ", grep_keywords: [],
+  }) as { isError?: boolean };
+  const unindexableGrep = await grep.call(grepTool, "grep-unindexable", {
+    path: "octo://docs", pattern: "\\d+",
+  }) as { isError?: boolean };
+  expect(emptyFind.isError).toBe(true);
+  expect(unindexableGrep.isError).toBe(true);
+  expect(nativeCalls).toBe(0);
+});
+test("invalid native regex syntax is rejected before Octo search", async () => {
+  let backendCalls = 0;
+  const deps: SearchDependencies = {
+    ...searchDependencies(),
+    searchCandidates: async () => {
+      backendCalls++;
+      return { candidates: [], warnings: [], assertCurrent: async () => {} };
+    },
+  };
+  const tool = {};
+  const execute = createOctoSearchExecutor("grep", tool, () => ({ native: true }), deps);
+
+  expect(extractRequiredSearchTerms("foo{2,1}")).toEqual(["foo"]);
+  for (const pattern of ["foo(", "foo{2,1}", "(?i)foo"]) {
+    const output = await execute.call(tool, `invalid-${pattern}`, {
+      path: "octo://docs",
+      pattern,
+    }) as { isError?: boolean };
+    expect(output.isError).toBe(true);
+  }
+  expect(backendCalls).toBe(0);
+});
+test("Octo grep preserves the true EOF newline and refuses uncertain regex boundaries", async () => {
+  const run = async (pattern: string, text: string, totalLines: number) => {
+    const lineCount = text.split("\n").length - Number(text.endsWith("\n"));
+    const base = searchDependencies();
+    const deps: SearchDependencies = {
+      ...base,
+      searchCandidates: async () => ({
+        candidates: [{ uri: "octo://docs/doc-7" }] as never,
+        warnings: [],
+        assertCurrent: async () => {},
+      }),
+      readCandidate: async () => ({
+        content: [{ type: "text", text }],
+        details: {
+          totalLines,
+          displayContent: {
+            text,
+            startLine: 1,
+            lineNumbers: Array.from({ length: lineCount }, (_, index) => index + 1),
+          },
+        },
+      }),
+    };
+    const tool = {};
+    const execute = createOctoSearchExecutor("grep", tool, () => ({ native: true }), deps);
+    return await execute.call(tool, `boundary-${pattern}`, {
+      path: "octo://docs",
+      pattern,
+    }) as { details?: { files?: unknown[]; warnings?: string[] } };
+  };
+
+  const fullText = await run("foo\\nbar\\z", "foo\nbar\n", 2);
+  expect(fullText.details?.files).toEqual([]);
+
+  const truncatedText = await run("bar\\n\\z", "foo\nbar\n", 3);
+  expect(truncatedText.details?.files).toEqual([]);
+  expect(truncatedText.details?.warnings?.some(warning => warning.includes("边界"))).toBe(true);
+});
+
+test("Octo candidate reads fail closed instead of falling back to a raw read tool", async () => {
+  const base = searchDependencies();
+  let rawReadCalls = 0;
+  const session = {
+    ...base.session,
+    getToolByName: () => ({
+      execute: async () => {
+        rawReadCalls++;
+        return {
+          content: [{ type: "text", text: "unauthorized candidate body" }],
+          details: { displayContent: { text: "unauthorized candidate body", startLine: 1, lineNumbers: [1] } },
+        };
+      },
+    }),
+  } as unknown as ToolSession;
+  const deps: SearchDependencies = {
+    ...base,
+    session,
+    searchCandidates: async () => ({
+      candidates: [{ uri: "octo://docs/doc-7" }] as never,
+      warnings: [],
+      assertCurrent: async () => {},
+    }),
+  };
+  const tool = {};
+  const execute = createOctoSearchExecutor("grep", tool, () => ({ native: true }), deps);
+  const output = await execute.call(tool, "refuse-raw-read", {
+    path: "octo://docs",
+    pattern: "unauthorized",
+  }) as { details?: { files?: unknown[]; read?: number } };
+
+  expect(rawReadCalls).toBe(0);
+  expect(output.details?.files).toEqual([]);
+  expect(output.details?.read).toBe(0);
+});
+test("denied candidate reads never initialize or send content to the find judge", async () => {
+  const base = searchDependencies();
+  let judgeRegistryReads = 0;
+  const session = Object.defineProperty({ ...base.session }, "modelRegistry", {
+    get() {
+      judgeRegistryReads++;
+      return undefined;
+    },
+  }) as unknown as ToolSession;
+  const deps: SearchDependencies = {
+    ...base,
+    session,
+    searchCandidates: async () => ({
+      candidates: [{ uri: "octo://docs/doc-7" }] as never,
+      warnings: [],
+      assertCurrent: async () => {},
+    }),
+    readCandidate: async () => ({
+      isError: true,
+      content: [{ type: "text", text: "read denied" }],
+      details: { displayContent: { text: "private candidate body", startLine: 1, lineNumbers: [1] } },
+    }),
+  };
+  const tool = {};
+  const execute = createOctoSearchExecutor("find", tool, () => ({ native: true }), deps);
+  const output = await execute.call(tool, "find-denied-read", {
+    path: "octo://docs",
+    query: "the requested topic",
+    grep_keywords: [],
+  }) as { details?: { read?: number; judged?: number; hits?: unknown[] } };
+
+  expect(judgeRegistryReads).toBe(0);
+  expect(output.details?.read).toBe(0);
+  expect(output.details?.judged).toBe(0);
+  expect(output.details?.hits).toEqual([]);
+});
+test("judges Drive folders from live node metadata without presenting body or line evidence", async () => {
+  const base = searchDependencies();
+  const readPaths: string[] = [];
+  const judgeCandidates: Record<string, string>[] = [];
+  const deps: SearchDependencies = {
+    ...base,
+    searchCandidates: async () => ({
+      candidates: [
+        {
+          uri: "octo://drive/files/101",
+          title: "Index title only",
+          excerpt: "INDEX_ONLY_MUST_NOT_REACH_JUDGE",
+          excerptSource: "index",
+          type: "folder",
+          contentAvailability: "metadata-only",
+        },
+        {
+          uri: "octo://drive/files/102",
+          title: "Index title only",
+          excerpt: "INDEX_ONLY_MUST_NOT_REACH_JUDGE",
+          excerptSource: "index",
+          type: "folder",
+          contentAvailability: "metadata-only",
+        },
+      ] as never,
+      warnings: [],
+      assertCurrent: async () => {},
+    }),
+    readCandidate: async readPath => {
+      readPaths.push(readPath);
+      const id = /files\/(\d+)/.exec(readPath)?.[1] ?? "";
+      const metadata = JSON.stringify({
+        file_id: id,
+        name: id === "101" ? "FOLDER_MATCH" : "UNRELATED_FOLDER",
+        space_id: "space-a",
+        parent_id: "0",
+        type: "folder",
+      });
+      return {
+        content: [{ type: "text", text: metadata }],
+        details: { displayContent: { text: metadata, startLine: 1, lineNumbers: [1] } },
+      };
+    },
+    createFindJudge: () => ({
+      judge: async (request: ReturnType<typeof createJudgeRequest>) => {
+        judgeCandidates.push({ ...request.state.candidates });
+        const answers = Object.fromEntries(Object.entries(request.state.candidates).map(([key, text]) => [
+          key,
+          { type: "noul", noul: text.includes("FOLDER_MATCH") ? 0.9 : 0.1 },
+        ]));
+        return { answers };
+      },
+    }) as never,
+  };
+  const tool = {};
+  const execute = createOctoSearchExecutor("find", tool, () => ({ native: true }), deps);
+  const output = await execute.call(tool, "find-drive-folder-metadata", {
+    path: "octo://drive/spaces/space-a",
+    query: "Find the folder about matching records",
+    grep_keywords: [],
+  }) as {
+    content?: Array<{ text?: string }>;
+    details?: {
+      read?: number;
+      metadataRead?: number;
+      judged?: number;
+      unjudged?: number;
+      hits?: Array<Record<string, unknown>>;
+    };
+  };
+  const evidence = Object.values(judgeCandidates[0] ?? {}).join("\n");
+
+  expect(readPaths).toEqual(["octo://drive/files/101", "octo://drive/files/102"]);
+  expect(evidence).toContain("Drive 节点元数据");
+  expect(evidence).toContain("FOLDER_MATCH");
+  expect(evidence).not.toContain("INDEX_ONLY_MUST_NOT_REACH_JUDGE");
+  expect(output.details?.read).toBe(0);
+  expect(output.details?.metadataRead).toBe(2);
+  expect(output.details?.judged).toBe(2);
+  expect(output.details?.unjudged).toBe(0);
+  expect(output.details?.hits).toHaveLength(1);
+  expect(output.details?.hits?.[0]).toMatchObject({
+    uri: "octo://drive/files/101",
+    evidenceSource: "drive-node-metadata",
+    fullTextRead: false,
+  });
+  expect(output.details?.hits?.[0]).not.toHaveProperty("lineNumber");
+  expect(output.content?.[0]?.text).toContain("Drive 节点元数据，非正文");
+});
+
+test("falls back from non-text Drive content to node metadata but never around permission denial", async () => {
+  const base = searchDependencies();
+  const readPaths: string[] = [];
+  const deps: SearchDependencies = {
+    ...base,
+    searchCandidates: async () => ({
+      candidates: [
+        {
+          uri: "octo://drive/files/201",
+          contentUri: "octo://drive/files/201/content",
+          type: "blob",
+          contentAvailability: "content-addressable",
+        },
+        {
+          uri: "octo://drive/files/202",
+          contentUri: "octo://drive/files/202/content",
+          type: "blob",
+          contentAvailability: "content-addressable",
+        },
+      ] as never,
+      warnings: [],
+      assertCurrent: async () => {},
+    }),
+    readCandidate: async readPath => {
+      readPaths.push(readPath);
+      if (readPath === "octo://drive/files/201/content") {
+        return { isError: true, content: [{ type: "text", text: "Drive blob is not a supported text resource" }] };
+      }
+      if (readPath === "octo://drive/files/202/content") {
+        return { isError: true, content: [{ type: "text", text: "permission denied" }] };
+      }
+      if (readPath === "octo://drive/files/201") {
+        const metadata = JSON.stringify({
+          file_id: "201",
+          name: "BINARY_MATCH",
+          space_id: "space-a",
+          parent_id: "0",
+          type: "blob",
+        });
+        return {
+          content: [{ type: "text", text: metadata }],
+          details: { displayContent: { text: metadata, startLine: 1, lineNumbers: [1] } },
+        };
+      }
+      throw new Error(`Unexpected candidate read: ${readPath}`);
+    },
+    createFindJudge: () => ({
+      judge: async (request: ReturnType<typeof createJudgeRequest>) => ({
+        answers: Object.fromEntries(Object.entries(request.state.candidates).map(([key, text]) => [
+          key,
+          { type: "noul", noul: text.includes("BINARY_MATCH") ? 0.9 : 0.1 },
+        ])),
+      }),
+    }) as never,
+  };
+  const tool = {};
+  const execute = createOctoSearchExecutor("find", tool, () => ({ native: true }), deps);
+  const output = await execute.call(tool, "find-drive-binary-metadata", {
+    path: "octo://drive/spaces/space-a",
+    query: "Find the binary record",
+    grep_keywords: [],
+  }) as {
+    details?: {
+      read?: number;
+      metadataRead?: number;
+      judged?: number;
+      unjudged?: number;
+      hits?: Array<Record<string, unknown>>;
+      warnings?: string[];
+    };
+  };
+
+  expect(readPaths).toEqual([
+    "octo://drive/files/201/content",
+    "octo://drive/files/201",
+    "octo://drive/files/202/content",
+  ]);
+  expect(output.details?.read).toBe(0);
+  expect(output.details?.metadataRead).toBe(1);
+  expect(output.details?.judged).toBe(1);
+  expect(output.details?.unjudged).toBe(1);
+  expect(output.details?.hits?.[0]).toMatchObject({
+    uri: "octo://drive/files/201",
+    evidenceSource: "drive-node-metadata",
+    fullTextRead: false,
+  });
+  expect(output.details?.warnings?.join("\n").toLowerCase()).toContain("permission denied");
+});
+
+test("delegates mixed single-resource paths to native grep but rejects mixed collections", async () => {
+  const base = searchDependencies();
+  const nativeCalls: unknown[][] = [];
+  let searchCalls = 0;
+  let operationStarts = 0;
+  const nativeResult = { content: [{ type: "text", text: "native grep result" }] };
+  const singleResourceParams = {
+    path: JSON.stringify(["octo://docs/document-7", "local-file"]),
+    pattern: "needle",
+  };
+  const tool = {};
+  const original = async (...args: unknown[]) => {
+    nativeCalls.push(args);
+    return nativeResult;
+  };
+  const execute = createOctoSearchExecutor("grep", tool, original, {
+    ...base,
+    beginOperation: (toolCallId, signal) => {
+      operationStarts++;
+      return base.beginOperation(toolCallId, signal);
+    },
+    searchCandidates: async () => {
+      searchCalls++;
+      return { candidates: [], warnings: [], assertCurrent: async () => {} };
+    },
+  });
+
+  const nativeOutput = await execute.call(tool, "native-mixed", singleResourceParams);
+  expect(nativeOutput).toBe(nativeResult);
+  expect(nativeCalls).toHaveLength(1);
+  expect(nativeCalls[0]?.[0]).toBe("native-mixed");
+  expect(nativeCalls[0]?.[1]).toBe(singleResourceParams);
+  expect(operationStarts).toBe(0);
+  expect(searchCalls).toBe(0);
+
+  const rejected = await execute.call(tool, "collection-mixed", {
+    path: JSON.stringify(["octo://docs", "local-file"]),
+    pattern: "needle",
+  }) as { isError?: boolean };
+  expect(rejected.isError).toBe(true);
+  expect(nativeCalls).toHaveLength(1);
+  expect(operationStarts).toBe(0);
+  expect(searchCalls).toBe(0);
+});
