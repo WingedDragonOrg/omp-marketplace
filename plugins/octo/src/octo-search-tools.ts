@@ -5,15 +5,13 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { NoulQuestion } from "@oh-my-pi/pi-ai";
 import { GrepOutputMode, grep as nativeGrep } from "@oh-my-pi/pi-natives";
-import { DEFAULT_MAX_COLUMN } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { toPathList } from "@oh-my-pi/pi-tui/render/render-utils";
 import { expandDelimitedPathEntries } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import {
   journalJudgmentUsage,
   resolveJudge,
   sharedJudgmentCache,
 } from "@oh-my-pi/pi-coding-agent/judgment";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { DEFAULT_MAX_COLUMN, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 import { isRecord } from "./backend.ts";
 import {
@@ -224,6 +222,19 @@ function classifySinglePath(raw: string): OctoSearchPathClassification {
     return unsupported("Unsupported Loop collection path; use an explicit workspace UUID");
   }
   return unsupported("Unsupported Loop collection path; use an explicit workspace UUID");
+}
+
+function toPathList(input: string): string[] {
+  const trimmed = input.trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed) && parsed.every(entry => typeof entry === "string")) return parsed;
+    } catch {
+      // Invalid JSON remains a literal path, matching native search.
+    }
+  }
+  return [input];
 }
 
 /** Classify exact Octo collection scopes without allowing mixed or widened path lists. */
