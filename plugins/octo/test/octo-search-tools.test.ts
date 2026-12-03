@@ -194,6 +194,76 @@ test("invalid native regex syntax is rejected before Octo search", async () => {
   }
   expect(backendCalls).toBe(0);
 });
+test("Octo grep accepts gitignore and preserves native file details for matches", async () => {
+  let searchCalls = 0;
+  const body = "before\nneedle in body\nafter\n";
+  const deps: SearchDependencies = {
+    ...searchDependencies(),
+    searchCandidates: async () => {
+      searchCalls++;
+      return {
+        candidates: [{ uri: "octo://docs/doc-7" }] as never,
+        warnings: [],
+        assertCurrent: async () => {},
+      };
+    },
+    readCandidate: async () => ({
+      content: [{ type: "text", text: body }],
+      details: {
+        totalLines: 3,
+        displayContent: { text: body, startLine: 1, lineNumbers: [1, 2, 3] },
+      },
+    }),
+  };
+  const tool = {};
+  const execute = createOctoSearchExecutor("grep", tool, () => ({ native: true }), deps);
+  const outputs = [];
+  for (const gitignore of [true, false, undefined]) {
+    const params = {
+      path: "octo://docs",
+      pattern: "needle",
+      ...(gitignore === undefined ? {} : { gitignore }),
+    };
+    outputs.push(await execute.call(tool, `gitignore-${String(gitignore)}`, params) as {
+      isError?: boolean;
+      content?: Array<{ type: string; text?: string }>;
+      details?: {
+        candidates?: number;
+        read?: number;
+        matchingResources?: number;
+        matches?: number;
+        skip?: number;
+        truncated?: boolean;
+        files?: unknown[];
+        fileMatches?: unknown[];
+        matchesByFile?: unknown[];
+      };
+    });
+  }
+
+  expect(searchCalls).toBe(3);
+  for (const output of outputs) {
+    expect(output.isError).not.toBe(true);
+    expect(output.details).toMatchObject({
+      candidates: 1,
+      read: 1,
+      matchingResources: 1,
+      matches: 1,
+      skip: 0,
+      truncated: false,
+      files: ["octo://docs/doc-7"],
+      fileMatches: [{ path: "octo://docs/doc-7", count: 1 }],
+      matchesByFile: [{
+        uri: "octo://docs/doc-7",
+        contentUri: "octo://docs/doc-7",
+        matches: [{ lineNumber: 2, line: "needle in body" }],
+      }],
+    });
+    expect(output.content?.map(block => block.text ?? "").join("\n")).toContain("needle in body");
+    expect(output.content?.map(block => block.text ?? "").join("\n")).toContain("octo://docs/doc-7");
+  }
+});
+
 test("Octo grep preserves the true EOF newline and refuses uncertain regex boundaries", async () => {
   const run = async (pattern: string, text: string, totalLines: number) => {
     const lineCount = text.split("\n").length - Number(text.endsWith("\n"));

@@ -1464,9 +1464,6 @@ async function runGrep(
   } catch (error) {
     return result(errorMessage(error), { coverage: "none", pattern }, true);
   }
-  if (params.gitignore !== undefined) {
-    return result("Octo index search cannot apply a local gitignore policy; omit `gitignore` for indexed collections", { coverage: "none", pattern }, true);
-  }
   if (params.case !== undefined && typeof params.case !== "boolean") {
     return result("`case` must be a boolean", { coverage: "none", pattern }, true);
   }
@@ -1638,7 +1635,13 @@ async function runGrep(
     matches: page.reduce((total, entry) => total + entry.rows.length, 0),
     skip,
     truncated: timedOut || processedCandidates < eligible.length || regexLimited || readFailures > 0 || backend.warnings.length > 0 || backend.candidates.length > MAX_CANDIDATES || hitFiles.length > page.length + skipped,
-    files: page.map(entry => ({ uri: entry.candidate.uri, contentUri: entry.readPath, matches: entry.rows.map(row => ({ lineNumber: scope.kind === "loop" ? undefined : row.lineNumber, line: row.line })) })),
+    files: page.map(entry => entry.candidate.uri),
+    fileMatches: page.map(entry => ({ path: entry.candidate.uri, count: entry.rows.length })),
+    matchesByFile: page.map(entry => ({
+      uri: entry.candidate.uri,
+      contentUri: entry.readPath,
+      matches: entry.rows.map(row => ({ lineNumber: scope.kind === "loop" ? undefined : row.lineNumber, line: row.line })),
+    })),
     warnings: [...new Set(warnings)],
   });
 }
