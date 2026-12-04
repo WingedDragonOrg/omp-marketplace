@@ -19,7 +19,11 @@ import {
   type OctoSearchCandidate,
   type SearchOctoCandidatesOptions,
 } from "./octo-search-backend.ts";
-import type { LoopCredentialPinBinding } from "./loop-backend.ts";
+import {
+  assertLoopCredentialPinCurrent,
+  captureLoopCredentialPin,
+  type LoopCredentialPinBinding,
+} from "./loop-backend.ts";
 
 type OctoSearchKind = SearchOctoCandidatesOptions["kind"];
 type SearchToolKind = "grep" | "find";
@@ -74,6 +78,7 @@ export type SearchDependencies = {
   ) => Promise<unknown>;
   searchCandidates?: typeof searchOctoCandidates;
   createFindJudge?: (session: ToolSession) => Pick<ReturnType<typeof resolveJudge>, "judge">;
+  pinDocumentSearch?: (profile: string | undefined, operation: OctoSearchOperation, signal: AbortSignal) => Promise<(signal?: AbortSignal) => Promise<void>>;
 };
 
 type SearchReadBinding = {
@@ -1197,6 +1202,89 @@ export function createJudgeRequest(query: string, batch: readonly { key: string;
   return { state: { query, candidates }, questions };
 }
 
+async function runDocumentFind(
+  toolCallId: string,
+  params: Record<string, unknown>,
+  scope: SearchScope,
+  deps: SearchDependencies,
+  operation: OctoSearchOperation,
+  signal: AbortSignal,
+): Promise<AgentToolResult> {
+  const query = typeof params.query === "string" ? params.query.trim() : "";
+  if (!query) return result("`query` must be a non-empty description", { query, coverage: "none" }, true);
+  const uri = String(params.path);
+  const candidate = { uri, type: "doc", contentAvailability: "content-addressable" } as OctoSearchCandidate;
+  const pin = deps.pinDocumentSearch
+    ? await deps.pinDocumentSearch(scope.profile, operation, signal)
+    : await captureLoopCredentialPin(scope.profile, operation.binding, signal).then(pin =>
+      (currentSignal?: AbortSignal) => assertLoopCredentialPinCurrent(pin, operation.binding, currentSignal));
+  await bindCandidateUris(deps.manager, deps.session, operation.binding.generation, scope.profile, candidate, pin, signal);
+  const chunks: string[] = [];
+  let complete = false;
+  let nextLine = 1;
+  let totalLines: number | undefined;
+  let readIndex = 0;
+  let lastLineRead = 0;
+  while (!signal.aborted) {
+    await pin(signal);
+    const readPath = nextLine === 1 ? uri : lineSelectorUri(uri, nextLine).replace(`:${nextLine}-${nextLine}`, `:${nextLine}-`);
+    const value = await readCandidate(deps, readPath, toolCallId, readIndex++, signal, operation);
+    await pin(signal);
+    const body = bodyFromReadResult(value, candidate, scope);
+    if (!body) throw new Error(driveReadFailureText(value) || "Document body could not be read");
+    const details = isRecord(value) && isRecord(value.details) ? value.details : {};
+    if (typeof details.totalLines === "number") totalLines = details.totalLines;
+    for (const segment of body.segments) {
+      for (let offset = 0; offset < segment.text.length; offset += FIND_BODY_LIMIT) {
+        chunks.push(segment.text.slice(offset, offset + FIND_BODY_LIMIT));
+      }
+    }
+    const numbers = body.lineNumbers?.filter((line): line is number => line !== null) ?? [];
+    const last = numbers.at(-1);
+    if (last !== undefined) lastLineRead = last;
+    if (body.complete || totalLines !== undefined && last === totalLines && numbers.length === totalLines - nextLine + 1) {
+      complete = true;
+      break;
+    }
+    if (last === undefined || last < nextLine || numbers.length !== last - nextLine + 1 || totalLines === undefined) break;
+    nextLine = last + 1;
+  }
+  const judge = chunks.length > 0 ? deps.createFindJudge?.(deps.session) ?? makeFindJudge(deps.session) : undefined;
+  let judged = 0;
+  let score = 0;
+  let excerpt = "";
+  let judgeError: string | undefined;
+  for (let start = 0; start < chunks.length; start += FIND_BATCH_SIZE) {
+    const batch = chunks.slice(start, start + FIND_BATCH_SIZE).map((text, index) => ({ key: `c${start + index}`, text }));
+    await pin(signal);
+    let answers: Record<string, { type: string; noul?: number }>;
+    try {
+      answers = (await judge!.judge(createJudgeRequest(query, batch), { signal })).answers;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      judgeError = errorMessage(error);
+      break;
+    }
+    await pin(signal);
+    for (const item of batch) {
+      const answer = answers[item.key];
+      if (answer?.type !== "noul" || typeof answer.noul !== "number" || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) continue;
+      judged++;
+      if (answer.noul > score) {
+        score = answer.noul;
+        excerpt = item.text.slice(0, 600);
+      }
+    }
+  }
+  const fullyJudged = complete && judged === chunks.length;
+  const hits = score >= FIND_THRESHOLD ? [{ uri, score, excerpt, fullTextRead: complete, evidenceSource: "body" }] : [];
+  const coverage = fullyJudged ? "complete" : "partial";
+  const status = fullyJudged ? "全文已判断" : "判断不完整，未判断内容仍可能相关";
+  return result(`Octo find: ${query}\n${status} · 已判断 ${judged}/${chunks.length} 段 · 已读取至第 ${lastLineRead} 行${totalLines !== undefined ? `（共 ${totalLines} 行）` : ""}${judgeError ? `\nJudge 请求失败：${judgeError}` : ""}${hits.length ? `\n${uri}  ${score.toFixed(2)}\n${excerpt}` : ""}`, {
+    query, coverage, judged, chunks: chunks.length, lastLineRead, totalLines, hits, ...(judgeError ? { judgeError } : {}),
+  });
+}
+
 async function runFind(
   toolCallId: string,
   params: Record<string, unknown>,
@@ -1662,6 +1750,9 @@ async function executeOctoSearch(
   } catch (error) {
     return result(`Octo ${kind} collection search rejected: ${errorMessage(error)}`, { coverage: "none" }, true);
   }
+  const document = kind === "find" && typeof paramsValue.path === "string" &&
+    /^octo:\/\/docs\/[^/?#:;]+(?:\?profile=[^&#;]+)?$/i.test(paramsValue.path);
+  if (!scope && document) scope = { kind: "docs", explicitProfile: false };
   if (!scope) return original.call(tool, ...args);
   if (!toolCallId) return result("Octo collection search requires a native tool call ID", { coverage: "none" }, true);
   const selected = deps.selectProfile(String(paramsValue.path));
@@ -1677,9 +1768,11 @@ async function executeOctoSearch(
       operation = deps.beginOperation(toolCallId, callSignal);
       signal = readOperationSignal(operation, timeoutMs);
       await operation.assertCurrent(signal);
-      return kind === "find"
-        ? await runFind(toolCallId, paramsValue, scope, deps, operation, signal)
-        : await runGrep(toolCallId, paramsValue, scope, deps, operation, signal);
+      return document
+        ? await runDocumentFind(toolCallId, paramsValue, scope, deps, operation, signal)
+        : kind === "find"
+          ? await runFind(toolCallId, paramsValue, scope, deps, operation, signal)
+          : await runGrep(toolCallId, paramsValue, scope, deps, operation, signal);
     } catch (error) {
       if (callSignal?.aborted || signal?.aborted) {
         const cancelledByCaller = operation?.signal.aborted ?? callSignal?.aborted ?? false;

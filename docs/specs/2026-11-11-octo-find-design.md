@@ -20,7 +20,7 @@
 
 此设计依赖 `2026-11-10-octo-native-tools-design.md` 的 Docs 路径和 `2026-11-11-octo-loop-comments-design.md` 的 Loop 路径。Drive 的写入、目录管理、分享和上传不在范围；为使搜索结果可访问，本规格仅补足 Drive 文件节点和可读取文本的只读访问。
 
-OMP 的 URI `enumerate`/`readDirectory` 接口拿不到搜索条件，不能单靠增加目录节点实现 CLI 召回。插件在会话内取得实际 builtin `grep` 和 `find` 实例：受支持的 Octo 集合路径执行索引搜索，不支持的 Octo 集合路径直接拒绝，单资源及非 Octo 路径委托原有执行实现。工具保持 builtin 身份、原参数、审批与展示契约；不得重新注册同名 extension 冒充 builtin，不修改 OMP 源码或发行文件。会话切换、重载、停用和关闭时只恢复本插件绑定的实例；多会话不得共享身份、取消或结果状态。若宿主不暴露实例或无法安全绑定，须通过独立的工具调用拦截阻止 Octo 集合搜索落回原生遍历并明确报错；若不能保证拦截则不得启用该搜索能力。工具未启用时报告对应搜索不可用，不破坏其余工具。
+OMP 的 URI `enumerate`/`readDirectory` 接口拿不到搜索条件，不能单靠增加目录节点实现 CLI 召回。插件在会话内取得实际 builtin `grep` 和 `find` 实例：受支持的 Octo 集合路径执行索引搜索，不支持的 Octo 集合路径直接拒绝；单篇 Docs 文档的 `find` 读取正文并进行语义判断，其他单资源及非 Octo 路径委托原有执行实现。工具保持 builtin 身份、原参数、审批与展示契约；不得重新注册同名 extension 冒充 builtin，不修改 OMP 源码或发行文件。会话切换、重载、停用和关闭时只恢复本插件绑定的实例；多会话不得共享身份、取消或结果状态。若宿主不暴露实例或无法安全绑定，须通过独立的工具调用拦截阻止 Octo 集合搜索落回原生遍历并明确报错；若不能保证拦截则不得启用该搜索能力。工具未启用时报告对应搜索不可用，不破坏其余工具。
 
 可从已绑定的 native read 实例取得其 ToolSession，再通过该会话的 agent registry 获取宿主 session 的工具；该路径和实际执行入口必须在目标 OMP 发行版验证。`find` 使用宿主 session 当前配置的 judge、调用预算及取消信号；若不能直接复用原生 cascade 的候选之后阶段，插件实现候选段落判断，但不得把关键词命中、索引分数或缺失的判断冒充 judge 结果。
 
@@ -34,7 +34,7 @@ OMP 的 URI `enumerate`/`readDirectory` 接口拿不到搜索条件，不能单�
 | `octo://drive` | 当前身份可访问的 Drive 空间 | `octo-cli drive search --scope all` |
 | `octo://drive/spaces/<spaceId>` | 指定 Drive 空间 | `octo-cli drive search --scope space --space-id <spaceId>` |
 
-Loop 的 workspace 必须显式提供完整 UUID；不可从当前目录或其他 workspace 推断。业务搜索不支持指定 Drive 文件夹时，文件夹路径返回明确错误，不扩展为整个空间；其他不支持的 Octo 集合路径也明确报错，不向外部 HTTP 回退。单篇文档、Loop 评论和其他现有单资源搜索继续使用原生行为。本地路径及其他 URI 仍使用原生工具，保持 builtin 身份和权限机制。
+Loop 的 workspace 必须显式提供完整 UUID；不可从当前目录或其他 workspace 推断。业务搜索不支持指定 Drive 文件夹时，文件夹路径返回明确错误，不扩展为整个空间；其他不支持的 Octo 集合路径也明确报错，不向外部 HTTP 回退。单篇 Docs 文档的 `find` 对可读取正文分段进行语义判断，并报告判断覆盖范围；关键词不决定相关性。单篇资源的 `grep`、Loop 评论和其他现有单资源搜索继续使用原生行为。本地路径及其他 URI 仍使用原生工具，保持 builtin 身份和权限机制。
 
 `find` 拒绝空白查询，不发送服务端或 judge 请求。使用用户 `query` 和 `grep_keywords` 构造各 CLI 支持的关键词查询；服务端提供候选，judge 依据原始自然语言查询作筛选。不同域的关键词匹配、索引覆盖和分页语义不同，不能将服务端排序分数当作 judge 评分。去重以域及资源稳定 ID 为键；跨域不同资源不能因标题相同被合并。
 

@@ -597,3 +597,68 @@ test("delegates mixed single-resource paths to native grep but rejects mixed col
   expect(operationStarts).toBe(0);
   expect(searchCalls).toBe(0);
 });
+
+test("single document find judges all text rather than pruning by keywords", async () => {
+  const pages = ["a".repeat(4100), "semantic evidence near the end"];
+  const seen: string[] = [];
+  const paths: string[] = [];
+  const deps: SearchDependencies = {
+    ...searchDependencies(),
+    pinDocumentSearch: async () => async () => {},
+    readCandidate: async path => {
+      paths.push(path);
+      const second = path.includes(":2-");
+      const text = pages[second ? 1 : 0]!;
+      return {
+        content: [{ type: "text", text }],
+        details: {
+          totalLines: 2,
+          displayContent: { text, startLine: second ? 2 : 1, lineNumbers: [second ? 2 : 1] },
+          ...(!second ? { truncation: { truncated: true } } : {}),
+        },
+      };
+    },
+    createFindJudge: () => ({
+      judge: async (request: { state: { candidates: Record<string, string> } }) => {
+        seen.push(...Object.values(request.state.candidates));
+        return { answers: Object.fromEntries(Object.entries(request.state.candidates).map(([key, text]) =>
+          [key, { type: "noul", noul: text.includes("semantic evidence") ? 0.9 : 0.1 }])) };
+      },
+    }) as never,
+  };
+  const tool = {};
+  const execute = createOctoSearchExecutor("find", tool, () => { throw new Error("unexpected native search"); }, deps);
+  const found = await execute.call(tool, "document-find", {
+    path: "octo://docs/doc-7", query: "related concept", grep_keywords: ["absent"],
+  }) as { details: { coverage: string; hits: unknown[]; judged: number } };
+  expect(paths).toEqual(["octo://docs/doc-7", "octo://docs/doc-7:2-"]);
+  expect(seen.join("")).toBe(pages.join(""));
+  expect(found.details.coverage).toBe("complete");
+  expect(found.details.hits).toHaveLength(1);
+  expect(found.details.judged).toBe(3);
+});
+
+test("single document find reports unjudged content and rejects unrelated text", async () => {
+  let answer = true;
+  const deps: SearchDependencies = {
+    ...searchDependencies(),
+    pinDocumentSearch: async () => async () => {},
+    readCandidate: async () => ({
+      content: [{ type: "text", text: "unrelated text" }],
+      details: { totalLines: 1, displayContent: { text: "unrelated text", startLine: 1, lineNumbers: [1] } },
+    }),
+    createFindJudge: () => ({
+      judge: async () => ({ answers: answer ? { c0: { type: "noul", noul: 0.1 } } : {} }),
+    }) as never,
+  };
+  const tool = {};
+  const execute = createOctoSearchExecutor("find", tool, () => ({}), deps);
+  const params = { path: "octo://docs/doc-8", query: "a different subject", grep_keywords: [] };
+  const negative = await execute.call(tool, "document-negative", params) as { details: { coverage: string; hits: unknown[] } };
+  expect(negative.details.coverage).toBe("complete");
+  expect(negative.details.hits).toEqual([]);
+  answer = false;
+  const incomplete = await execute.call(tool, "document-unanswered", params) as { details: { coverage: string; hits: unknown[] } };
+  expect(incomplete.details.coverage).toBe("partial");
+  expect(incomplete.details.hits).toEqual([]);
+});

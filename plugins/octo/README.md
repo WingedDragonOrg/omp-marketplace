@@ -40,7 +40,7 @@ omp plugin install octo@winged-dragon-org
 
 `grep` 和 `find` 可搜索 `octo://docs/`、`octo://loop/workspaces/<workspaceId>`、`octo://drive/` 和 `octo://drive/spaces/<spaceId>`。它们先通过对应业务服务的索引搜索召回候选；`grep` 匹配候选正文，`find` 使用当前会话的 judge 判断相关性。索引可能遗漏结果，零命中不代表资源不存在；权限错误、截断和未完成的判断会在结果中报告。`grep` 要求正则含可用于召回的必要文字，不支持的正则会报错。Drive 文件夹范围搜索尚不支持。
 
-单篇文档和 Loop 评论仍可直接使用 `grep`。`glob octo://docs/*` 列出可读取的普通文档和 HTML 文档；也可用 `octo://docs/*?profile=<name>` 指定身份。表格和白板不包含在 glob 结果中。
+单篇文档可用 `find` 对正文进行语义判断，也可直接使用 `grep`；长文档分段判断，读取或判断不完整时会报告覆盖情况。Loop 评论可直接使用 `grep`。`glob octo://docs/*` 列出可读取的普通文档和 HTML 文档；也可用 `octo://docs/*?profile=<name>` 指定身份。表格和白板不包含在 glob 结果中。
 
 新建资源用 `write` 并选择以下 URI，两者创建的资源不同：
 
