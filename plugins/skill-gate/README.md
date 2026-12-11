@@ -82,11 +82,12 @@ richer logic, express it as an env var that your shell profile computes.
 
 Gates are evaluated against the live session `cwd` and re-evaluated when the
 session moves (`/move`, `/wt`). Parsed frontmatter is cached per file mtime.
+Environment diagnostics name the variable and whether it is unset or mismatched; they do not include its value.
 
 ```
 $ omp -p "/skill-gate"
 skill-gate (cwd /srv/infra, 82 skills scanned)
-off  prod-deploy — env AWS_PROFILE=<unset> does not match /^prod-/
+off  prod-deploy — env AWS_PROFILE is unset
 on   tf-runbook — conditions met
 ```
 

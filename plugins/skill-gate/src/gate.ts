@@ -266,15 +266,9 @@ function checkEnv(
 		return present ? `env ${name} is set` : undefined;
 	}
 	const regex = asRegex(requirement);
-	if (regex) {
-		if (!present || !regex.test(actual)) {
-			return `env ${name}=${actual ?? "<unset>"} does not match ${requirement}`;
-		}
-		return undefined;
-	}
-	return actual === requirement
-		? undefined
-		: `env ${name}=${actual ?? "<unset>"} != ${requirement}`;
+	const matches = regex ? present && regex.test(actual) : actual === requirement;
+	if (matches) return undefined;
+	return present ? `env ${name} does not match its configured condition` : `env ${name} is unset`;
 }
 
 /** `/pattern/flags` is the conventional inline-regex spelling in YAML configs. */

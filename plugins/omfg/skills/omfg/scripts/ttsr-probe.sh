@@ -15,10 +15,16 @@
 # }
 # Defaults: source = "text", tool = "edit" (only used when source = "tool").
 
-set -uo pipefail
+set -euo pipefail
 
 rule=${1:?usage: ttsr-probe.sh <rule.md> <corpus.json>}
 corpus=${2:?usage: ttsr-probe.sh <rule.md> <corpus.json>}
+
+# Parse before running any case: process substitution hides jq's exit status.
+cases=$(jq -ces '
+  if length == 1 and (.[0].cases | type == "array" and length > 0)
+  then .[0].cases[] else error("expected a nonempty cases array") end
+' "$corpus") || { printf 'Invalid or unreadable corpus: %s\n' "$corpus" >&2; exit 2; }
 
 pass=0
 fail=0
@@ -35,7 +41,7 @@ while IFS= read -r case_json; do
   [ -n "$path" ] && args+=(--path "$path")
 
   result=$(jq -r '.text' <<<"$case_json" | omp "${args[@]}")
-  hits=$(jq -r '.triggered | length' <<<"$result")
+  hits=$(jq -er '.triggered | arrays | length' <<<"$result")
 
   if { [ "$expect" = "trigger" ] && [ "$hits" -gt 0 ]; } ||
      { [ "$expect" = "quiet" ] && [ "$hits" -eq 0 ]; }; then
@@ -50,7 +56,7 @@ while IFS= read -r case_json; do
       jq -r '.text | "       sample:  " + .' <<<"$case_json"
     fi
   fi
-done < <(jq -c '.cases[]' "$corpus")
+done <<<"$cases"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

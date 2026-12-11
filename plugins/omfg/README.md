@@ -55,7 +55,7 @@ skills/omfg/SKILL.md                      the skill
 skills/omfg/references/patterns.md        condition shapes for five failure families
 skills/omfg/examples/reply-language.*     prose rule + 14-case corpus
 skills/omfg/examples/python-no-*.*        code rule (regex + AST) + 11-case corpus
-skills/omfg/scripts/ttsr-probe.sh         corpus runner, exit 1 on any miss
+skills/omfg/scripts/ttsr-probe.sh         corpus runner: exit 1 for a mismatch, 2 for an unreadable, invalid or empty corpus
 skills/omfg/assets/rule-template.md       rule skeleton
 ```
 
