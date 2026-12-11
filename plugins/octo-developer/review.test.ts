@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { ReviewWatcher } from "./src/review";
 
 // Keep the import dynamic while the implementation is being developed. A missing
 // module is reported by the capability assertion below, rather than as a loader
@@ -59,14 +60,6 @@ type ReviewState = ReviewSnapshot & {
   approvals: readonly ReviewRecord[];
   changesRequested: readonly ReviewRecord[];
   error?: string | null;
-};
-type ReviewWatcher = {
-  start(notify?: boolean): Promise<void>;
-  refresh(notify?: boolean): Promise<void>;
-  cancel(): void;
-  pause(): void;
-  resume(): Promise<void>;
-  getState(): ReviewState;
 };
 type ReviewModule = Record<string, unknown>;
 type ReviewFunction = (...args: readonly unknown[]) => unknown;
@@ -954,6 +947,52 @@ describe("review watcher", () => {
     firstFetch.resolve(snapshot({ headSha: HEAD_A }));
     await start;
     expect(watcher.getState()).toMatchObject({ headSha: HEAD_B, ready: true });
+  });
+
+  test("reports stale generation refreshes as unverified across pause and resume", async () => {
+    const oldFetch = createDeferred<ReviewSnapshot>();
+    const resumedFetch = createDeferred<ReviewSnapshot>();
+    const oldStarted = createDeferred<void>();
+    const resumedStarted = createDeferred<void>();
+    const scheduler = new ManualScheduler();
+    let calls = 0;
+    const createReviewWatcher = (await requiredReviewFunction("createReviewWatcher")) as (
+      options: Record<string, unknown>,
+    ) => ReviewWatcher;
+    const watcher = createReviewWatcher({
+      sessionId: "session-refresh-generation",
+      ref: REF,
+      source: {
+        fetchSnapshot: async () => {
+          calls += 1;
+          if (calls === 1) return readySnapshot(HEAD_A);
+          if (calls === 2) {
+            oldStarted.resolve(undefined);
+            return oldFetch.promise;
+          }
+          resumedStarted.resolve(undefined);
+          return resumedFetch.promise;
+        },
+      },
+      schedule: scheduler,
+      pollIntervalMs: 60_000,
+      notify: () => undefined,
+    });
+    await watcher.start();
+
+    const staleRefresh = watcher.refresh(false);
+    await oldStarted.promise;
+    watcher.pause();
+    const resumed = watcher.resume();
+    await resumedStarted.promise;
+
+    oldFetch.resolve(readySnapshot(HEAD_B));
+    expect(await staleRefresh).toEqual({ current: false, success: false });
+    expect(watcher.getState()).toMatchObject({ headSha: HEAD_A, ready: true });
+
+    resumedFetch.resolve(readySnapshot(HEAD_A));
+    expect(await resumed).toEqual({ current: true, success: true });
+    expect(watcher.getState()).toMatchObject({ headSha: HEAD_A, ready: true });
   });
 
   test("restores a persisted fingerprint without replaying an unchanged notification", async () => {

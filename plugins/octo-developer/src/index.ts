@@ -27,6 +27,7 @@ type SessionRuntime = {
   watcher: ReviewWatcher;
   cancelled: boolean;
   paused: boolean;
+  confirmed: boolean;
 };
 type PersistedWatch = {
   ref: string;
@@ -225,6 +226,16 @@ function runtimeDetails(runtime: SessionRuntime): Record<string, unknown> {
   );
 }
 
+function unverifiedDetails(runtime: SessionRuntime, message: string): Record<string, unknown> {
+  return {
+    ...runtimeDetails(runtime),
+    status: "error",
+    ready: false,
+    freshness: "unverified",
+    error: message,
+  };
+}
+
 export default function octoDeveloperExtension(pi: ExtensionAPI): void {
   pi.setLabel("Octo Developer");
   const sessions = new Map<string, SessionRuntime>();
@@ -250,10 +261,12 @@ export default function octoDeveloperExtension(pi: ExtensionAPI): void {
     pr: string,
     initialFingerprint?: string,
     initialHeadSha?: string,
+    initiallyConfirmed = false,
   ): SessionRuntime => {
     const canonicalPr = canonicalPullRequestUrl(pr);
     const ref = parsePullRequestRef(canonicalPr).number;
     const source = createGitHubReviewSource(runGh, ctx.cwd);
+    let runtime: SessionRuntime | undefined;
     const watcher = createReviewWatcher({
       sessionId,
       ref,
@@ -264,7 +277,13 @@ export default function octoDeveloperExtension(pi: ExtensionAPI): void {
       initialFingerprint,
       initialHeadSha,
       notify: state => notifySession(pi, ctx, sessionId, canonicalPr, state),
-      persist: (state, fingerprint) => persistWatch(pi, "watch", canonicalPr, state, fingerprint),
+      persist: (state, fingerprint) => {
+        if (currentSessionId(ctx) !== sessionId) {
+          throw new Error("session changed while persisting PR watcher state");
+        }
+        persistWatch(pi, "watch", canonicalPr, state, fingerprint);
+        if (runtime) runtime.confirmed = true;
+      },
       onError: error => {
         try {
           ctx.ui.notify(`octo_pr watcher error: ${errorMessage(error)}`, "error");
@@ -273,33 +292,53 @@ export default function octoDeveloperExtension(pi: ExtensionAPI): void {
         }
       },
     });
-    return { sessionId, ref, pr: canonicalPr, watcher, cancelled: false, paused: false };
+    runtime = {
+      sessionId,
+      ref,
+      pr: canonicalPr,
+      watcher,
+      cancelled: false,
+      paused: false,
+      confirmed: initiallyConfirmed,
+    };
+    return runtime;
   };
-
   const restoreSession = async (ctx: ExtensionContext, forceRebuild = false): Promise<void> => {
     const sessionId = currentSessionId(ctx);
     const runtime = sessions.get(sessionId);
     if (forceRebuild) {
       runtime?.watcher.cancel();
+      if (runtime) runtime.cancelled = true;
       sessions.delete(sessionId);
-    } else if (runtime && !runtime.cancelled) {
+    } else if (runtime && !runtime.cancelled && runtime.confirmed) {
       runtime.paused = false;
       await runtime.watcher.resume();
       return;
     } else if (runtime?.cancelled) {
       return;
+    } else if (runtime) {
+      runtime.watcher.cancel();
+      runtime.cancelled = true;
+      if (sessions.get(sessionId) === runtime) sessions.delete(sessionId);
     }
 
     const saved = persistedWatch(ctx);
     if (!saved) return;
-    const restored = createRuntime(ctx, sessionId, saved.ref, saved.lastFingerprint, saved.headSha);
+    const restored = createRuntime(ctx, sessionId, saved.ref, saved.lastFingerprint, saved.headSha, true);
     sessions.set(sessionId, restored);
     await restored.watcher.start();
   };
 
   const pauseSession = (ctx: ExtensionContext): void => {
-    const runtime = sessions.get(currentSessionId(ctx));
+    const sessionId = currentSessionId(ctx);
+    const runtime = sessions.get(sessionId);
     if (!runtime || runtime.cancelled) return;
+    if (!runtime.confirmed) {
+      runtime.watcher.cancel();
+      runtime.cancelled = true;
+      if (sessions.get(sessionId) === runtime) sessions.delete(sessionId);
+      return;
+    }
     runtime.paused = true;
     runtime.watcher.pause();
   };
@@ -354,13 +393,20 @@ export default function octoDeveloperExtension(pi: ExtensionAPI): void {
           if (currentSessionId(ctx) !== sessionId) {
             return failure("session changed while resolving the PR", sessionId);
           }
-          persistWatch(pi, "watch", pr);
+          const currentRuntime = sessions.get(sessionId);
+          if (currentRuntime && !currentRuntime.cancelled) {
+            return failure("this session already has an active PR watcher; use status or cancel first", sessionId);
+          }
           nextRuntime = createRuntime(ctx, sessionId, pr);
           sessions.set(sessionId, nextRuntime);
-          await nextRuntime.watcher.start(false);
-          if (currentSessionId(ctx) !== sessionId) {
-            nextRuntime.watcher.cancel();
-            sessions.delete(sessionId);
+          const started = await nextRuntime.watcher.start(false);
+          if (
+            !started.current ||
+            currentSessionId(ctx) !== sessionId ||
+            sessions.get(sessionId) !== nextRuntime ||
+            nextRuntime.cancelled ||
+            nextRuntime.paused
+          ) {
             return failure("session changed while starting the PR watcher", sessionId);
           }
           return result(runtimeDetails(nextRuntime));
@@ -371,6 +417,9 @@ export default function octoDeveloperExtension(pi: ExtensionAPI): void {
         }
       }
       if (!runtime) {
+        if (params.action === "cancel") {
+          return failure("this session has no active PR watcher to cancel", sessionId);
+        }
         let pr: string | undefined;
         if (params.pr?.trim()) {
           try {
@@ -387,6 +436,12 @@ export default function octoDeveloperExtension(pi: ExtensionAPI): void {
           sessionId,
           pr,
           error: undefined,
+          ...(params.fresh === true
+            ? {
+                freshness: "unverified",
+                error: "fresh status not verified: no active PR watcher in this session",
+              }
+            : {}),
         });
       }
 
@@ -401,7 +456,37 @@ export default function octoDeveloperExtension(pi: ExtensionAPI): void {
       }
 
       if (params.action === "status") {
-        if (params.fresh === true && !runtime.cancelled && !runtime.paused) await runtime.watcher.refresh(false);
+        if (params.fresh === true) {
+          if (runtime.cancelled) {
+            return result({ ...runtimeDetails(runtime), freshness: "unverified" });
+          }
+          if (runtime.paused) {
+            return result(
+              unverifiedDetails(runtime, "fresh status not verified: this session's watcher is paused"),
+            );
+          }
+          const refresh = await runtime.watcher.refresh(false);
+          if (
+            currentSessionId(ctx) !== sessionId ||
+            sessions.get(sessionId) !== runtime ||
+            runtime.paused ||
+            runtime.cancelled
+          ) {
+            return result(
+              unverifiedDetails(runtime, "fresh status not verified: the session or watcher changed"),
+            );
+          }
+          if (!refresh.current || !refresh.success) {
+            const error = runtime.watcher.getState().error;
+            return result(
+              unverifiedDetails(
+                runtime,
+                error ?? "fresh status not verified: this query did not produce an effective snapshot",
+              ),
+            );
+          }
+          return result({ ...runtimeDetails(runtime), freshness: "verified" });
+        }
         return result(runtimeDetails(runtime));
       }
 

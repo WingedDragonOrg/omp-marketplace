@@ -88,12 +88,17 @@ export type ReviewWatcherOptions = {
   now?: () => number;
 };
 
+export type ReviewRefreshResult = {
+  current: boolean;
+  success: boolean;
+};
+
 export type ReviewWatcher = {
-  start(notify?: boolean): Promise<void>;
-  refresh(notify?: boolean): Promise<void>;
+  start(notify?: boolean): Promise<ReviewRefreshResult>;
+  refresh(notify?: boolean): Promise<ReviewRefreshResult>;
   cancel(): void;
   pause(): void;
-  resume(): Promise<void>;
+  resume(): Promise<ReviewRefreshResult>;
   getState(): ReviewState;
 };
 
@@ -321,53 +326,66 @@ export function createReviewWatcher(options: ReviewWatcherOptions): ReviewWatche
   let generation = 0;
   let failureCount = 0;
   let lastFingerprint: string | undefined = options.initialFingerprint;
-  let refreshInFlight: { request: { generation: number; notify: boolean }; promise: Promise<void> } | undefined;
+  let refreshInFlight:
+    | { request: { generation: number; notify: boolean }; promise: Promise<ReviewRefreshResult> }
+    | undefined;
 
   const isAlive = (expectedGeneration: number): boolean =>
     active && !paused && !cancelled && expectedGeneration === generation;
 
-  const notifyIfChanged = async (next: ReviewState, expectedGeneration: number, notify: boolean): Promise<void> => {
-    if (!isAlive(expectedGeneration)) return;
+  const notifyIfChanged = async (
+    next: ReviewState,
+    expectedGeneration: number,
+    notify: boolean,
+  ): Promise<boolean> => {
+    if (!isAlive(expectedGeneration)) return false;
     const fingerprint = reviewStateFingerprint(next);
     state = next;
-    if (fingerprint === lastFingerprint) return;
+    if (fingerprint === lastFingerprint) return true;
     try {
       if (notify) await options.notify(next);
-      if (!isAlive(expectedGeneration)) return;
+      if (!isAlive(expectedGeneration)) return false;
       if (options.persist) {
         await options.persist(next, fingerprint);
-        if (!isAlive(expectedGeneration)) return;
+        if (!isAlive(expectedGeneration)) return false;
       }
       lastFingerprint = fingerprint;
+      return true;
     } catch (error) {
-      if (!isAlive(expectedGeneration)) return;
+      if (!isAlive(expectedGeneration)) return false;
       state = {
         ...state,
         ready: false,
         error: error instanceof Error ? error.message : String(error),
         lastCheckedAt: now(),
       };
-      if (!options.onError) return;
+      if (!options.onError) return false;
       try {
         await options.onError(error);
       } catch {
         // Error reporting must not terminate the background watcher.
       }
+      return false;
     }
   };
 
-  const refreshInternal = async (request: { generation: number; notify: boolean }): Promise<void> => {
+  const refreshInternal = async (request: {
+    generation: number;
+    notify: boolean;
+  }): Promise<ReviewRefreshResult> => {
     const expectedGeneration = request.generation;
-    if (!isAlive(expectedGeneration)) return;
+    if (!isAlive(expectedGeneration)) return { current: false, success: false };
     try {
       const snapshot = await options.source.fetchSnapshot(options.ref);
-      if (!isAlive(expectedGeneration)) return;
+      if (!isAlive(expectedGeneration)) return { current: false, success: false };
       failureCount = 0;
       const next = applyReviewSnapshot(state, snapshot);
       next.lastCheckedAt = now();
-      await notifyIfChanged(next, expectedGeneration, request.notify);
+      const success = await notifyIfChanged(next, expectedGeneration, request.notify);
+      const current = isAlive(expectedGeneration);
+      return { current, success: current && success };
     } catch (error) {
-      if (!isAlive(expectedGeneration)) return;
+      if (!isAlive(expectedGeneration)) return { current: false, success: false };
       failureCount = Math.min(failureCount + 1, 8);
       const next: ReviewState = {
         ...state,
@@ -376,6 +394,7 @@ export function createReviewWatcher(options: ReviewWatcherOptions): ReviewWatche
         lastCheckedAt: now(),
       };
       await notifyIfChanged(next, expectedGeneration, request.notify);
+      return { current: isAlive(expectedGeneration), success: false };
     }
   };
 
@@ -394,8 +413,8 @@ export function createReviewWatcher(options: ReviewWatcherOptions): ReviewWatche
     timer = handle;
   };
 
-  const refresh = async (notify = true): Promise<void> => {
-    if (!active || paused || cancelled) return;
+  const refresh = async (notify = true): Promise<ReviewRefreshResult> => {
+    if (!active || paused || cancelled) return { current: false, success: false };
     if (refreshInFlight?.request.generation === generation) {
       if (!notify) refreshInFlight.request.notify = false;
       return refreshInFlight.promise;
@@ -405,17 +424,20 @@ export function createReviewWatcher(options: ReviewWatcherOptions): ReviewWatche
       if (refreshInFlight?.request === request) refreshInFlight = undefined;
     });
     refreshInFlight = { request, promise };
-    await promise;
+    return await promise;
   };
 
   return {
-    async start(notify = true): Promise<void> {
-      if (cancelled || active) return;
+    async start(notify = true): Promise<ReviewRefreshResult> {
+      if (cancelled || active) return { current: false, success: false };
       active = true;
       paused = false;
       generation += 1;
-      await refresh(notify);
-      scheduleNext(generation);
+      const expectedGeneration = generation;
+      const outcome = await refresh(notify);
+      const current = isAlive(expectedGeneration);
+      scheduleNext(expectedGeneration);
+      return { current, success: current && outcome.success };
     },
 
     refresh,
@@ -444,13 +466,16 @@ export function createReviewWatcher(options: ReviewWatcherOptions): ReviewWatche
       }
     },
 
-    async resume(): Promise<void> {
-      if (cancelled || active) return;
+    async resume(): Promise<ReviewRefreshResult> {
+      if (cancelled || active) return { current: false, success: false };
       paused = false;
       active = true;
       generation += 1;
-      await refresh();
-      scheduleNext(generation);
+      const expectedGeneration = generation;
+      const outcome = await refresh();
+      const current = isAlive(expectedGeneration);
+      scheduleNext(expectedGeneration);
+      return { current, success: current && outcome.success };
     },
 
     getState(): ReviewState {

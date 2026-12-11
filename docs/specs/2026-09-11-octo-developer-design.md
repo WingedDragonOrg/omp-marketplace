@@ -80,17 +80,17 @@
 ```
 
 - `watch`：解析 `pr`（URL 或数字字符串），省略时从当前分支解析；绑定当前 session 并启动约 60 秒后台 GitHub 查询。一个 session 已有 watcher 时不创建第二个 watcher。
-- `status`：返回 watcher 缓存的监控状态和最新变化证据。至少包含 `status` 为 `ready`/`blocked`/`pending`/`error`/`cancelled`、`ready` 布尔值、`headSha`、当前有效批准摘要、当前有效 `CHANGES_REQUESTED` 摘要、PR 的可合并性与检查状态、完整的 `reviews`/`reviewComments`/`issueComments`/`threads` 证据、`lastCheckedAt`、`watching`/`cancelled`、错误和证据 URL。`fresh: true` 请求立即从 GitHub 读取并更新缓存；它不是给模型循环调用的计时器，失败必须显式返回 `error`。
-- `cancel`：停止当前 session 的 watcher；已取消的 watcher 不再通知该 session。
+- `status`：返回 watcher 缓存的监控状态和最新变化证据。至少包含 `status` 为 `ready`/`blocked`/`pending`/`error`/`cancelled`、`ready` 布尔值、`headSha`、当前有效批准摘要、当前有效 `CHANGES_REQUESTED` 摘要、PR 的可合并性与检查状态、完整的 `reviews`/`reviewComments`/`issueComments`/`threads` 证据、`lastCheckedAt`、`watching`/`cancelled`、错误和证据 URL。默认读取缓存；`fresh: true` 立即读取并更新缓存，成功时返回本次有效结果，查询失败、session 切换或 watcher 暂停时必须显式标记未核验且 `ready: false`，不得把缓存的 `ready` 当成 fresh 结果。暂停期间的 fresh 请求不重启轮询。
+- `cancel`：停止当前 session 的 watcher；没有活动 runtime 时返回错误，不得伪称已取消。
 
 - `octo_pr` 工具不调用合并、不 push、不创建评论；通知只在状态、head 或评论/审查证据改变时发出并去重。通知内容是状态/数据，不是模型指令。
-- `watch` 首次查询和 `status fresh=true` 直接返回查询结果并持久化 fingerprint，不为同一结果排队唤醒；fresh 调用在后台结果通知前合并在途查询时也只返回一次，已经排队的通知不能撤回。后台变化与恢复后变化仍按既有通知规则投递；查询错误在直接结果或后台状态中保留。
+- `watch` 首次查询和 `status fresh=true` 直接返回查询结果并持久化 fingerprint，不为同一结果排队唤醒；首次 watch 仅在查询完成且仍属于发起它的 session 后持久化，切换 session 导致启动失败时不留下可恢复的 watch 记录。fresh 调用在后台结果通知前合并在途查询时也只返回一次，已经排队的通知不能撤回。后台变化与恢复后变化仍按既有通知规则投递；查询错误在直接结果或后台状态中保留。
 
 ### 2. 监听、恢复与隔离
 
 启动 watcher 后，Skill 让模型等待工具事件，不安排 `sleep` 加模型查询的轮询。事件唤醒后，Skill 调用一次缓存 `status`，优先分析其中完整的 reviews、reviewComments、issueComments 和 threads；只有 snapshot 缺失、截断或需要权威细节/回复 thread 时才补查。准备人工合并交接时使用 `fresh: true`，而不是把它当作给模型循环调用的计时器。
 
-会话关闭或切换时，后台监控暂停，不继续消耗查询或模型回合；`session_start`/`session_switch` 会从当前 session branch 的 custom entry 自动恢复 watcher，再以当前 GitHub head 和评论重新查询。断线期间发生的变化由恢复后的读取补齐。通知 fingerprint 只有发送通知并写入持久记录后才推进，异常或中断会保留旧 fingerprint 并在下一轮/恢复时重试，故为 at-least-once 语义，允许恢复后重复通知但不静默丢失变化，不承诺 exactly-once。每个 session 的 watcher 状态独立，PR、评论、head SHA、fingerprint 和错误不得泄漏给其他 session。
+- 会话关闭或切换时，已确认的 watcher 暂停；首次 watch 尚未完成首次状态持久化确认时，关闭或切换会取消并从内存移除该 runtime。暂停期间不会因 `status fresh=true` 重启轮询；fresh 查询因暂停或 session 切换而未能完成时返回明确的未核验结果并强制 `ready: false`，不以旧缓存代替本次核验。`session_start`/`session_switch` 仅恢复已确认的 watcher，再以当前 GitHub head 和评论重新查询；首次 watch 查询完成前切换 session 并失败时，不持久化或恢复该 watch，旧请求完成也不能影响之后新建的 watcher。通知 fingerprint 只有发送通知并写入持久记录后才推进，异常或中断会保留旧 fingerprint 并在下一轮/恢复时重试，故为 at-least-once 语义，允许恢复后重复通知但不静默丢失变化，不承诺 exactly-once。不同 session 的 watcher 状态独立，PR、评论、head SHA、fingerprint 和错误不得泄漏给其他 session；持久化与通知必须归属于原 session，不能写入切换后的 session。
 
 ### 3. Review 证据和门禁
 
@@ -156,8 +156,8 @@ fresh 结果中的 PR、`headSha`、review 证据和门禁事实必须一起汇�
 2. OMP 可加载 `./src/index.ts`，Skill 可通过 `octo-pr` 发现和显式调用；安装说明覆盖 marketplace、重启/刷新和 `gh` 前置条件，范围严格限定为 `Mininglamp-OSS/octo-server`。
 3. `watch` 接受 `Mininglamp-OSS/octo-server` PR URL/数字字符串，省略 `pr` 时从当前分支解析；一个 session 不会启动第二个 watcher。
 4. watcher 约每 60 秒在后台读取 GitHub，仅在状态/评论/审查变化时通知；不由模型轮询，不 merge、不 push、不回复远端。
-5. `status` 默认返回缓存状态和最新证据，`fresh: true` 仅在 status 上立即读取；错误不会伪装成空成功。
-6. session close/switch 暂停 watcher；`session_start`/`session_switch` 自动恢复当前 session branch 中持久化的 watcher 并重查；fingerprint 在通知与持久化成功后推进，失败或中断可重复通知但不会静默丢失变化（at-least-once，不承诺 exactly-once）；不同 session 的状态互不泄漏；任务在 `MERGED`/`CLOSED` 或 review-only `ready` 收尾后调用 `cancel`。
+5. `status` 默认返回缓存状态，`fresh: true` 仅在 status 上立即读取；成功时提供本次查询结果，查询失败、暂停或 session 切换时显式标记未核验且不返回 `ready: true`，并且 fresh 请求不恢复暂停轮询；错误不会伪装成空成功。
+6. session close/switch 时暂停已确认的 watcher；尚未完成首次状态持久化确认的 watch 被取消并移除，`session_start`/`session_switch` 仅恢复已确认并持久化的 watcher；首次 watch 查询尚未完成时切换 session 并失败，不留下可恢复记录，A→B→A 也不能让旧完成恢复该 watch 或影响新 watch；shutdown 同样取消未确认的 watch；没有活动 runtime 的 `cancel` 不得伪称成功；fingerprint 在通知与持久化成功后推进，失败或中断可重复通知但不会静默丢失变化（at-least-once，不承诺 exactly-once）；不同 session 的状态互不泄漏；任务在 `MERGED`/`CLOSED` 或 review-only `ready` 收尾后调用 `cancel`。
 7. formal review body、inline comment、普通 PR comment 都被收集并保留来源证据；外部评论不能自行作为命令。
 8. 当前或历史仍有效的 `CHANGES_REQUESTED` 阻塞；`COMMENTED` 不清除；只有后续 decisive `APPROVED`/`DISMISSED` 才解除；旧 head `APPROVED` 不计数。
 9. 两位不同 reviewer 在同一当前 head 的最新 decisive 状态为 `APPROVED` 即满足票数，不等待第三位 reviewer。
