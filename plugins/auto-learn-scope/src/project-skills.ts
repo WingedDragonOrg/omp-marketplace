@@ -13,6 +13,7 @@ const SKILL_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const PROJECT_SKILLS_DIRECTORY = path.join(".omp", "skills");
 const SKILL_FILE_NAME = "SKILL.md";
 const TEMP_FILE_PREFIX = ".SKILL.md.tmp-";
+const TEMP_FILE_PATTERN = /^\.SKILL\.md\.tmp-(\d+)-\d+-[a-f0-9]{24}$/;
 
 export interface ProjectSkillInput {
   cwd: string;
@@ -330,50 +331,112 @@ function sameFileIdentity(left: Stats, right: Stats): boolean {
 
 async function writeProjectSkillCreate(target: ProjectSkillTarget, content: string): Promise<{ path: string }> {
   await assertProjectLayout(target, "create", true);
+  await assertCanonicalWithin(target.root, target.skillDirectory, target.name, "create", "skill directory");
+
   const existing = await lstatOrNull(target.file, target.name, "create");
   if (existing?.isSymbolicLink()) {
     throw projectError(target.name, "create", "SKILL.md is a symlink; refusing a path escape.");
   }
   if (existing !== null) {
+    if (existing.isFile() && existing.nlink === 2) {
+      await removeInterruptedCreateLinks(target, existing);
+    }
     throw projectError(target.name, "create", "the skill already exists; use action \"update\" instead.");
   }
-  await assertCanonicalWithin(target.root, target.skillDirectory, target.name, "create", "skill directory");
 
+  let temporaryFile: string | undefined;
+  let handle: FileHandle | undefined;
   try {
-    // O_EXCL is the important part here: a concurrent creator cannot turn a
-    // check-then-write into an overwrite, and a final symlink is rejected.
-    await fs.writeFile(target.file, content, { encoding: "utf8", flag: "wx" });
-  } catch (error) {
-    if (codeOf(error) === "EEXIST") {
-      const raced = await lstatOrNull(target.file, target.name, "create");
-      if (raced?.isSymbolicLink()) {
+    const opened = await openExclusiveTemporaryFile(target.skillDirectory, 0o666).catch(() => {
+      throw projectError(target.name, "create", "the temporary file could not be opened safely.");
+    });
+    temporaryFile = opened.file;
+    handle = opened.handle;
+
+    try {
+      await opened.handle.writeFile(content, "utf8");
+    } catch {
+      throw projectError(target.name, "create", "the temporary file could not be written safely.");
+    }
+    try {
+      await opened.handle.close();
+    } catch {
+      throw projectError(target.name, "create", "the temporary file could not be closed safely.");
+    }
+    handle = undefined;
+
+    await assertProjectLayout(target, "create", false);
+    await assertCanonicalWithin(target.root, target.skillDirectory, target.name, "create", "skill directory");
+    const temporaryStat = await lstatOrNull(opened.file, target.name, "create");
+    if (temporaryStat === null || !temporaryStat.isFile() || temporaryStat.nlink !== 1) {
+      throw projectError(target.name, "create", "the temporary file is not a safe unique regular file.");
+    }
+
+    try {
+      // link(2) publishes the complete inode atomically and fails with EEXIST
+      // instead of replacing a competing creator or a symlink.
+      await fs.link(opened.file, target.file);
+    } catch (error) {
+      if (codeOf(error) === "EEXIST") {
+        const racedTarget = await lstatOrNull(target.file, target.name, "create");
+        if (racedTarget?.isSymbolicLink()) {
+          throw projectError(target.name, "create", "SKILL.md is a symlink; refusing a path escape.");
+        }
+        if (racedTarget?.isFile() && racedTarget.nlink === 2) {
+          await removeInterruptedCreateLinks(target, racedTarget);
+        }
+        throw projectError(target.name, "create", "the skill already exists; use action \"update\" instead.");
+      }
+      if (codeOf(error) === "ELOOP") {
         throw projectError(target.name, "create", "SKILL.md is a symlink; refusing a path escape.");
       }
-      throw projectError(target.name, "create", "the skill already exists; use action \"update\" instead.");
+      throw projectError(target.name, "create", "SKILL.md could not be published atomically.");
     }
-    if (codeOf(error) === "ELOOP") {
-      throw projectError(target.name, "create", "SKILL.md is a symlink; refusing a path escape.");
-    }
-    throw projectError(target.name, "create", "SKILL.md could not be created safely.");
-  }
 
-  const created = await lstatOrNull(target.file, target.name, "create");
-  if (created === null || !created.isFile() || created.nlink !== 1) {
-    throw projectError(target.name, "create", "SKILL.md was not created as a private regular file.");
+    const published = await lstatOrNull(target.file, target.name, "create");
+    if (published === null || !published.isFile() || !sameFileIdentity(temporaryStat, published)) {
+      throw projectError(target.name, "create", "SKILL.md was not published as the prepared regular file.");
+    }
+
+    // Another creator may reclaim this staging link after publish.
+    try {
+      await fs.unlink(opened.file);
+    } catch (error) {
+      if (codeOf(error) !== "ENOENT") {
+        throw projectError(target.name, "create", "the temporary publication link could not be removed safely.");
+      }
+    }
+    temporaryFile = undefined;
+
+    await assertProjectLayout(target, "create", false);
+    const created = await lstatOrNull(target.file, target.name, "create");
+    if (
+      created === null ||
+      !created.isFile() ||
+      created.nlink !== 1 ||
+      !sameFileIdentity(temporaryStat, created)
+    ) {
+      throw projectError(target.name, "create", "SKILL.md was not created as a unique regular file.");
+    }
+    await assertCanonicalWithin(target.root, target.file, target.name, "create", "SKILL.md");
+    return { path: target.file };
+  } finally {
+    if (handle) await handle.close().catch(() => undefined);
+    await removeTemporaryFile(temporaryFile);
   }
-  await assertProjectLayout(target, "create", false);
-  await assertCanonicalWithin(target.root, target.file, target.name, "create", "SKILL.md");
-  return { path: target.file };
 }
 
 let temporaryFileCounter = 0;
 
-async function openExclusiveTemporaryFile(directory: string): Promise<{ file: string; handle: FileHandle }> {
+async function openExclusiveTemporaryFile(
+  directory: string,
+  mode = 0o600,
+): Promise<{ file: string; handle: FileHandle }> {
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const suffix = `${process.pid}-${temporaryFileCounter++}-${randomBytes(12).toString("hex")}`;
     const file = path.join(directory, `${TEMP_FILE_PREFIX}${suffix}`);
     try {
-      const handle = await fs.open(file, "wx", 0o600);
+      const handle = await fs.open(file, "wx", mode);
       return { file, handle };
     } catch (error) {
       if (codeOf(error) === "EEXIST") continue;
@@ -391,6 +454,52 @@ async function removeTemporaryFile(file: string | undefined): Promise<void> {
     if (codeOf(error) !== "ENOENT") return;
   }
 }
+
+async function removeInterruptedCreateLinks(target: ProjectSkillTarget, published: Stats): Promise<void> {
+  // With nlink 2, there is only one other name. Remove it only if it is the reserved
+  // staging path for this exact inode.
+  if (!published.isFile() || published.nlink !== 2) return;
+
+  let entries: string[];
+  try {
+    entries = await fs.readdir(target.skillDirectory);
+  } catch {
+    return;
+  }
+
+  const aliases: string[] = [];
+  for (const entry of entries) {
+    if (!TEMP_FILE_PATTERN.test(entry)) continue;
+    const file = path.join(target.skillDirectory, entry);
+    const stat = await lstatOrNull(file, target.name, "create");
+    if (stat?.isFile() && stat.nlink === 2 && sameFileIdentity(published, stat)) {
+      aliases.push(file);
+    }
+  }
+  if (aliases.length !== 1) return;
+
+  const current = await lstatOrNull(target.file, target.name, "create");
+  const temporary = await lstatOrNull(aliases[0]!, target.name, "create");
+  if (
+    current === null ||
+    temporary === null ||
+    !current.isFile() ||
+    !temporary.isFile() ||
+    current.nlink !== 2 ||
+    temporary.nlink !== 2 ||
+    !sameFileIdentity(published, current) ||
+    !sameFileIdentity(published, temporary)
+  ) {
+    return;
+  }
+
+  try {
+    await fs.unlink(aliases[0]!);
+  } catch (error) {
+    if (codeOf(error) !== "ENOENT") return;
+  }
+}
+
 
 async function writeProjectSkillUpdate(target: ProjectSkillTarget, content: string): Promise<{ path: string }> {
   await assertProjectLayout(target, "update", false);

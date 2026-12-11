@@ -75,7 +75,8 @@ memory 已保存而 Skill 或组索引写入失败时，结果分别报告各部
 ```
 
 名称、路径、符号链接、硬链接、空内容和文件大小等 project writer 安全边界会在写入时
-校验；project skill 不会自动 commit 或 push。
+校验；project create 会先完整写入同目录临时文件再排他发布，不能覆盖已有 Skill。
+project skill 不会自动 commit 或 push。
 
 ## 分组与发现
 

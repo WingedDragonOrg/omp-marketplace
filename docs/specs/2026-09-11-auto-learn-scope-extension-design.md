@@ -172,13 +172,19 @@ project writer 的行为与 native managed writer 对齐：
 - description 和 body 必须非空；
 - description 中的控制/格式字符、尖括号、反引号和 fence 必须经过 prompt-safe 清理；
 - 最终 UTF-8 文件不得超过 64 KB；
-- create 使用排他创建，避免 check-then-write 竞态；
+- create 先将完整内容写入 skill 目录内以 `wx` 排他创建的临时普通文件，再用同目录硬链接原子发布；
+  目标已存在时硬链接操作必须失败，不能替换竞争者文件。成功返回前移除临时链接，并确认目标
+  `nlink === 1`；
 - update 只允许覆盖普通文件，拒绝可能共享 inode 的硬链接，并通过同目录临时文件与原子替换写回；替换前后都必须重新确认目标仍属于安全路径；
 - delete 不跟随符号链接递归删除；
 - 同一进程内同名 mutation 按提交顺序串行化；
 - 不自动修改其他 skill、不自动 commit、不自动 push。
 
-跨进程并发不扩展 native writer 的一致性承诺；原子 create 和文件类型检查仍必须成立。
+跨进程并发不扩展 native writer 的一致性承诺；原子 create 和文件类型检查仍必须成立。发布后、
+移除临时硬链接前若进程中断，只有目标仍为普通文件且 `nlink === 2`、同目录恰有一个符合
+staging 命名且与目标 inode 相同的链接时，重试才可移除此链接。并发 publisher 也可能先移除该
+链接，因此 publisher 必须容忍该次 `unlink` 返回 `ENOENT`；任何无法证明为 staging 链接的路径
+都不得删除。发布前中断留下的独立 staging 文件可保留，但不得阻塞后续创建。
 
 ### 5. Prompt guidance
 
@@ -242,7 +248,7 @@ Extension 作为 marketplace 插件发布，包含：
 - 名称非法、description/body 为空或最终文件超限：拒绝，不创建目标文件。
 - project create 已存在：失败并提示使用 update。
 - project update/delete 不存在：失败并提示对应 action。
-- project 目标路径任一中间目录为符号链接，或目标为符号链接/不安全硬链接：拒绝。
+- create 在发布前中断时，未完成的目标路径不可见；遗留的独立 staging 文件可以保留但不得阻塞重试。发布后、移除临时链接前中断时，后续 create 仅在最终文件 `nlink === 2` 且同目录恰有一个同 inode 的 staging 链接时回收；不删除其他硬链接或无法证明归属的路径。
 - `learn(scope=project)` memory 失败：不写 skill。
 - `learn(scope=project)` memory 成功但 skill 写入失败：memory 保留，返回 partial outcome，不能报告完整成功。
 - 项目文件在写入后未立即进入当前 prompt：保持文件和结果，等待后续刷新；不重复写入或伪造当前 inventory。
@@ -256,7 +262,7 @@ Extension 作为 marketplace 插件发布，包含：
 1. 在 `autolearn.enabled=false` 时，OMP 不向模型暴露可执行的 wrapper 写入能力；显式调用也 fail closed。
 2. 在 native `learn` 和 `manage_skill` 均可用时，未传 `scope` 的调用结果、路径、memory、approval 和错误与 native 调用一致。
 3. `scope: "global"` 去除 wrapper 字段后只调用同名 native 工具，不发生递归或重复 memory 写入。
-4. `manage_skill(scope="project", action="create")` 在 repository root 下创建标准 `.omp/skills/<name>/SKILL.md`，不创建 global managed skill。
+4. `manage_skill(scope="project", action="create")` 在 repository root 下创建标准 `.omp/skills/<name>/SKILL.md`，不创建 global managed skill；内容经同目录临时文件完整写入后排他原子发布，竞争者目标不会被覆盖，成功文件的 `nlink` 为 1。
 5. `manage_skill(scope="project", action="update")` 只更新已存在的目标文件；缺失目标返回错误。
 6. `manage_skill(scope="project", action="delete")` 只删除目标 project skill 目录；缺失目标返回错误。
 7. `learn(scope="project")` 保存 memory 一次，并把可选 skill 写入 project `.omp/skills`。
@@ -268,6 +274,7 @@ Extension 作为 marketplace 插件发布，包含：
 13. 当前回合中刚创建的 project skill 不会被错误宣称为已经存在于该回合的 `<skills>` inventory。
 14. project skill 与 native authored skill 的同名冲突遵循既有 discovery 优先级，wrapper 不越权覆盖。
 15. marketplace 插件能被 OMP 加载，且其 wrapper 不依赖 OMP 私有模块或运行时 npm 依赖。
+16. project create 的写入失败、发布前中断重试、发布后临时链接恢复、已有路径保护和两个独立进程竞争都得到确定结果；成功文件完整且 `nlink === 1`，任何竞争者或既有目标内容均不会被覆盖。
 
 ## 未决事项
 
