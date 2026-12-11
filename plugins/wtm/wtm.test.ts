@@ -223,6 +223,9 @@ function installFakeWorktrunk(root: string, options: {
   switchExit?: number;
   switchStderr?: string;
   realSwitch?: boolean;
+  switchRaw?: string;
+  switchMutateBeforeExit?: boolean;
+  switchRemovePathBeforeExit?: boolean;
   removeResult?: unknown;
   removeExit?: number;
   realRemove?: boolean;
@@ -262,7 +265,9 @@ if (args.includes("--version")) {
 } else if (args.includes("switch")) {
   if (process.env.WT_FAKE_SWITCH_STDERR) console.error(process.env.WT_FAKE_SWITCH_STDERR);
   const requestedExit = Number(process.env.WT_FAKE_SWITCH_EXIT);
-  if (requestedExit !== 0) process.exit(requestedExit);
+  const mutateBeforeExit = process.env.WT_FAKE_SWITCH_MUTATE_BEFORE_EXIT === "1";
+  const removePathBeforeExit = process.env.WT_FAKE_SWITCH_REMOVE_PATH_BEFORE_EXIT === "1";
+  if (requestedExit !== 0 && !mutateBeforeExit && !removePathBeforeExit) process.exit(requestedExit);
   if (process.env.WT_FAKE_REAL_SWITCH === "1") {
     const switched = JSON.parse(process.env.WT_FAKE_SWITCH);
     const registered = Bun.spawnSync(["git", "-C", switched.path, "rev-parse", "--git-dir"], {
@@ -293,7 +298,12 @@ if (args.includes("--version")) {
       }
     }
   }
-  console.log(process.env.WT_FAKE_SWITCH);
+  if (removePathBeforeExit) {
+    const switched = JSON.parse(process.env.WT_FAKE_SWITCH);
+    rmSync(switched.path, { recursive: true, force: true });
+  }
+  if (requestedExit !== 0) process.exit(requestedExit);
+  console.log(process.env.WT_FAKE_SWITCH_RAW || process.env.WT_FAKE_SWITCH);
 } else if (args.includes("merge")) {
   const requiredMove = process.env.WT_FAKE_REQUIRED_MOVE;
   if (requiredMove && process.env.WT_TEST_MOVED_TO !== requiredMove) {
@@ -384,7 +394,7 @@ if (args.includes("--version")) {
       stderr: "pipe",
     });
     const branch = new TextDecoder().decode(branchResult.stdout).trim();
-    const removeArgs = ["git", "worktree", "remove"];
+    const removeArgs = ["git", "worktree", "remove", "--force"];
     if (args.includes("--force")) removeArgs.push("--force");
     removeArgs.push(target);
     const removal = Bun.spawnSync(removeArgs, {
@@ -433,7 +443,6 @@ if (args.includes("--version")) {
 `;
   writeFileSync(executable, script);
   chmodSync(executable, 0o755);
-
   process.env.PATH = `${bin}:${originalPath ?? ""}`;
   process.env.WT_FAKE_LOG = log;
   process.env.WT_FAKE_VERSION = options.version ?? "0.76.0";
@@ -449,8 +458,11 @@ if (args.includes("--version")) {
     stale: [],
   });
   process.env.WT_FAKE_SWITCH = JSON.stringify(options.switchResult ?? {});
+  process.env.WT_FAKE_SWITCH_RAW = options.switchRaw ?? "";
   process.env.WT_FAKE_SWITCH_EXIT = String(options.switchExit ?? 0);
   process.env.WT_FAKE_SWITCH_STDERR = options.switchStderr ?? "";
+  process.env.WT_FAKE_SWITCH_MUTATE_BEFORE_EXIT = options.switchMutateBeforeExit ? "1" : "0";
+  process.env.WT_FAKE_SWITCH_REMOVE_PATH_BEFORE_EXIT = options.switchRemovePathBeforeExit ? "1" : "0";
   process.env.WT_FAKE_REAL_SWITCH = options.realSwitch === false ? "0" : "1";
   process.env.WT_FAKE_REMOVE = JSON.stringify(options.removeResult ?? {});
   process.env.WT_FAKE_REMOVE_EXIT = String(options.removeExit ?? 0);
@@ -493,8 +505,11 @@ afterEach(() => {
   delete process.env.WT_FAKE_LIST;
   delete process.env.WT_FAKE_APPROVALS;
   delete process.env.WT_FAKE_SWITCH;
+  delete process.env.WT_FAKE_SWITCH_RAW;
   delete process.env.WT_FAKE_SWITCH_EXIT;
   delete process.env.WT_FAKE_SWITCH_STDERR;
+  delete process.env.WT_FAKE_SWITCH_MUTATE_BEFORE_EXIT;
+  delete process.env.WT_FAKE_SWITCH_REMOVE_PATH_BEFORE_EXIT;
   delete process.env.WT_FAKE_REAL_SWITCH;
   delete process.env.WT_FAKE_REMOVE;
   delete process.env.WT_FAKE_REMOVE_EXIT;
@@ -672,6 +687,83 @@ describe("/wtm backend selection", () => {
     expect(generated).toBeDefined();
     expect(harness.editorTexts).toHaveLength(1);
     expect(harness.editorTexts[0]).toContain(`repo-${generated}`);
+  });
+  test("preserves explicit refs and uses a slug only for the native worktree directory", async () => {
+    // Catches lowercasing or flattening a valid branch ref before Git sees it.
+    for (const [branch, directory] of [["feature/login", "feature-login"], ["Upper/Case", "upper-case"]]) {
+      const root = tempRoot();
+      const repo = initRepo(root);
+      const worktreeDir = path.join(root, "native-worktrees");
+      process.env.PATH = "/usr/bin:/bin";
+      process.env.OMP_WORKTREE_DIR = worktreeDir;
+      const harness = makeHarness(repo);
+
+      await harness.handler(JSON.stringify(branch), harness.ctx);
+
+      const target = path.join(worktreeDir, `repo-${directory}`);
+      expect(runGitBranchExists(repo, branch)).toBe(true);
+      expect(harness.editorTexts).toEqual([`/move "${target}"`]);
+    }
+  });
+
+  test("passes the original slash-containing branch ref to Worktrunk", async () => {
+    // Catches using the path slug as the branch argument to `wt switch`.
+    const root = tempRoot();
+    const repo = initRepo(root);
+    const worktreeDir = path.join(root, "managed");
+    const target = path.join(worktreeDir, "repo-feature-login");
+    process.env.OMP_WORKTREE_DIR = worktreeDir;
+    const log = installFakeWorktrunk(root, {
+      switchResult: { action: "created_branch", branch: "feature/login", path: target },
+    });
+    const harness = makeHarness(repo);
+
+    await harness.handler(JSON.stringify("feature/login"), harness.ctx);
+
+    const switchCall = fakeCalls(log).find((args) => args.includes("switch"));
+    expect(switchCall).toContain("feature/login");
+    expect(runGitBranchExists(repo, "feature/login")).toBe(true);
+    expect(harness.editorTexts).toEqual([`/move "${target}"`]);
+  });
+
+  test("refuses a second branch whose directory slug collides", async () => {
+    // Catches silently reusing the first ref's directory when two refs flatten identically.
+    const root = tempRoot();
+    const repo = initRepo(root);
+    const worktreeDir = path.join(root, "worktrees");
+    process.env.PATH = "/usr/bin:/bin";
+    process.env.OMP_WORKTREE_DIR = worktreeDir;
+    const harness = makeHarness(repo);
+
+    await harness.handler("feature/login", harness.ctx);
+    await harness.handler("feature-login", harness.ctx);
+
+    expect(runGitBranchExists(repo, "feature/login")).toBe(true);
+    expect(runGitBranchExists(repo, "feature-login")).toBe(false);
+    expect(harness.editorTexts).toEqual([`/move "${path.join(worktreeDir, "repo-feature-login")}"`]);
+    expect(harness.notices.at(-1)?.level).toBe("error");
+    expect(harness.notices.at(-1)?.text).toContain("feature/login");
+  });
+
+  test("rejects invalid refs and option-like create input without changing Git state", async () => {
+    // Catches converting malformed refs or unknown flags into a different, valid branch.
+    const root = tempRoot();
+    const repo = initRepo(root);
+    const worktreeDir = path.join(root, "worktrees");
+    process.env.PATH = "/usr/bin:/bin";
+    process.env.OMP_WORKTREE_DIR = worktreeDir;
+    const beforeRefs = git(repo, ["show-ref"]);
+    const beforeWorktrees = git(repo, ["worktree", "list", "--porcelain"]);
+    const harness = makeHarness(repo);
+
+    for (const input of ["bad..ref", "-", "--unknown", "topic extra", "--base --help", "--base=--oops", "topic --base one --base two", JSON.stringify("bad ref")]) {
+      await harness.handler(input, harness.ctx);
+    }
+
+    expect(git(repo, ["show-ref"])).toBe(beforeRefs);
+    expect(git(repo, ["worktree", "list", "--porcelain"])).toBe(beforeWorktrees);
+    expect(existsSync(worktreeDir)).toBe(false);
+    expect(harness.editorTexts).toEqual([]);
   });
 
   test("uses an explicit base with a timestamped default branch", async () => {
@@ -969,6 +1061,58 @@ describe("/wtm Worktrunk removal", () => {
     expect(git(foreign, ["rev-parse", "HEAD"])).toBe(foreignHead);
   });
 
+  test("removes a slash-containing branch with both native and Worktrunk selectors", async () => {
+    // Catches branch matching depending on which lifecycle backend is active.
+    for (const useWorktrunk of [false, true]) {
+      const root = tempRoot();
+      const repo = initRepo(root);
+      const target = path.join(root, "repo-feature-login");
+      git(repo, ["worktree", "add", "-b", "feature/login", target]);
+      let log: string | null = null;
+      if (useWorktrunk) {
+        log = installFakeWorktrunk(root, {
+          list: worktrunkListFixture("main", [
+            { branch: "main", path: repo, main: true, current: true },
+            { branch: "feature/login", path: target, main: false, current: false },
+          ]),
+          realRemove: true,
+        });
+      } else {
+        process.env.PATH = "/usr/bin:/bin";
+      }
+      const harness = makeHarness(repo);
+
+      await harness.handler("rm feature/login -y", harness.ctx);
+
+      expect(existsSync(target)).toBe(false);
+      expect(runGitBranchExists(repo, "feature/login")).toBe(true);
+      if (log) {
+        expect(fakeCalls(log).find((args) => args.includes("remove"))).toContain(target);
+      }
+    }
+  });
+
+  test("prefers an exact branch selector over a colliding slug-path alias", async () => {
+    // Catches removing `feature/login` when the user selected the distinct `feature-login` ref.
+    const root = tempRoot();
+    const repo = initRepo(root);
+    const worktreeDir = path.join(root, "worktrees");
+    const slashPath = path.join(worktreeDir, "repo-feature-login");
+    const exactPath = path.join(root, "separate-feature-login");
+    git(repo, ["worktree", "add", "-b", "feature/login", slashPath]);
+    git(repo, ["worktree", "add", "-b", "feature-login", exactPath]);
+    process.env.PATH = "/usr/bin:/bin";
+    process.env.OMP_WORKTREE_DIR = worktreeDir;
+    const harness = makeHarness(repo);
+
+    await harness.handler("rm feature-login -y", harness.ctx);
+
+    expect(existsSync(slashPath)).toBe(true);
+    expect(existsSync(exactPath)).toBe(false);
+    expect(runGitBranchExists(repo, "feature/login")).toBe(true);
+    expect(runGitBranchExists(repo, "feature-login")).toBe(true);
+  });
+
   test("decodes a JSON string selector for a special-character path", async () => {
     // Catches splitting a JSON string token on whitespace or escape characters.
     const root = tempRoot();
@@ -1152,17 +1296,15 @@ describe("/wtm Worktrunk approvals and hooks", () => {
     expect(harness.confirmations).toEqual([]);
   });
 
-  test("keeps a failed blocking hook as a Worktrunk failure", async () => {
-    // Catches retrying native Git after Worktrunk has started its hook pipeline.
+  test("keeps a failed blocking hook as a Worktrunk failure and hands off the created worktree", async () => {
+    // Catches retrying native Git after Worktrunk has created the worktree and its hook fails.
     const root = tempRoot();
     const repo = initRepo(root);
     const target = path.join(root, "hook-topic");
     const log = installFakeWorktrunk(root, {
-      list: worktrunkListFixture("main", [
-        { branch: "main", path: repo, main: true, current: true },
-        { branch: "hook-topic", path: target, main: false, current: false },
-      ]),
+      switchResult: { action: "created_branch", branch: "hook-topic", path: target },
       switchExit: 7,
+      switchMutateBeforeExit: true,
       switchStderr: "pre-start project:test failed",
     });
     const harness = makeHarness(repo);
@@ -1170,11 +1312,109 @@ describe("/wtm Worktrunk approvals and hooks", () => {
     await harness.handler("hook-topic", harness.ctx);
 
     expect(fakeCalls(log).filter((args) => args.includes("switch"))).toHaveLength(1);
-    expect(runGitBranchExists(repo, "hook-topic")).toBe(false);
+    expect(runGitBranchExists(repo, "hook-topic")).toBe(true);
+    expect(existsSync(target)).toBe(true);
+    expect(harness.editorTexts).toEqual([`/move "${target}"`]);
     expect(harness.moves).toEqual([]);
-    expect(harness.notices.at(-1)?.text).toContain("pre-start project:test failed");
-    expect(harness.notices.at(-1)?.text).toContain(target);
-    expect(harness.notices.at(-1)?.text).toContain("Retry /wtm hook-topic");
+    expect(harness.notices.some(({ text, level }) =>
+      level === "error" && text.includes("pre-start project:test failed") && text.includes(target)
+    )).toBe(true);
+  });
+
+  test("reports a failed Worktrunk switch with no Git side effects as not created", async () => {
+    // Catches describing a failed switch as created or silently retrying it with native Git.
+    const root = tempRoot();
+    const repo = initRepo(root);
+    const worktreeDir = path.join(root, "managed");
+    const target = path.join(worktreeDir, "repo-no-start-topic");
+    process.env.OMP_WORKTREE_DIR = worktreeDir;
+    const log = installFakeWorktrunk(root, {
+      switchResult: { action: "created_branch", branch: "no-start-topic", path: target },
+      switchExit: 7,
+      switchStderr: "pre-start project:install failed",
+    });
+    const harness = makeHarness(repo);
+
+    await harness.handler("no-start-topic", harness.ctx);
+
+    expect(fakeCalls(log).filter((args) => args.includes("switch"))).toHaveLength(1);
+    expect(runGitBranchExists(repo, "no-start-topic")).toBe(false);
+    expect(existsSync(target)).toBe(false);
+    expect(harness.editorTexts).toEqual([]);
+    expect(harness.notices.some(({ text, level }) =>
+      level === "error" && text.includes("not created") && text.includes("pre-start project:install failed")
+    )).toBe(true);
+  });
+
+  test("reconciles incompatible switch JSON to a verified Git worktree", async () => {
+    // Catches discarding a completed switch merely because Worktrunk's response schema drifted.
+    const root = tempRoot();
+    const repo = initRepo(root);
+    const target = path.join(root, "json-topic");
+    const log = installFakeWorktrunk(root, {
+      switchResult: { action: "created_branch", branch: "json-topic", path: target },
+      switchRaw: "not compatible JSON",
+      switchStderr: "pre-start project:test failed",
+    });
+    const harness = makeHarness(repo);
+
+    await harness.handler("json-topic", harness.ctx);
+
+    expect(fakeCalls(log).filter((args) => args.includes("switch"))).toHaveLength(1);
+    expect(runGitBranchExists(repo, "json-topic")).toBe(true);
+    expect(existsSync(target)).toBe(true);
+    expect(harness.editorTexts).toEqual([`/move "${target}"`]);
+    expect(harness.notices.some(({ text, level }) =>
+      level === "error" && text.includes("incompatible JSON") && text.includes("pre-start project:test failed")
+    )).toBe(true);
+  });
+
+  test("does not hand off a worktree whose registration loses its directory after switch failure", async () => {
+    // Catches treating a stale registration or surviving branch alone as a safe worktree.
+    const root = tempRoot();
+    const repo = initRepo(root);
+    const target = path.join(root, "uncertain-topic");
+    git(repo, ["worktree", "add", "-b", "uncertain-topic", target]);
+    const log = installFakeWorktrunk(root, {
+      switchResult: { action: "switched", branch: "uncertain-topic", path: target },
+      switchExit: 7,
+      switchRemovePathBeforeExit: true,
+      switchStderr: "pre-switch failed",
+    });
+    const harness = makeHarness(repo);
+
+    await harness.handler("uncertain-topic", harness.ctx);
+
+    expect(fakeCalls(log).filter((args) => args.includes("switch"))).toHaveLength(1);
+    expect(runGitBranchExists(repo, "uncertain-topic")).toBe(true);
+    expect(existsSync(target)).toBe(false);
+    expect(harness.editorTexts).toEqual([]);
+    expect(harness.notices.some(({ text, level }) =>
+      level === "error" && text.includes("cannot confirm") && text.includes("pre-switch failed")
+    )).toBe(true);
+  });
+
+  test("reconciles a native worktree-add failure without retrying or claiming success", async () => {
+    // Catches losing Git's error or claiming a worktree exists when its base ref is invalid.
+    const root = tempRoot();
+    const repo = initRepo(root);
+    const worktreeDir = path.join(root, "native-worktrees");
+    const target = path.join(worktreeDir, "repo-native-failed");
+    process.env.PATH = "/usr/bin:/bin";
+    process.env.OMP_WORKTREE_DIR = worktreeDir;
+    const beforeRefs = git(repo, ["show-ref"]);
+    const beforeWorktrees = git(repo, ["worktree", "list", "--porcelain"]);
+    const harness = makeHarness(repo);
+
+    await harness.handler("native-failed --base missing-base", harness.ctx);
+
+    expect(git(repo, ["show-ref"])).toBe(beforeRefs);
+    expect(git(repo, ["worktree", "list", "--porcelain"])).toBe(beforeWorktrees);
+    expect(existsSync(target)).toBe(false);
+    expect(harness.editorTexts).toEqual([]);
+    expect(harness.notices.some(({ text, level }) =>
+      level === "error" && text.includes("git worktree add failed") && text.includes("not created")
+    )).toBe(true);
   });
 
   test("points to Worktrunk logs after a background hook warning", async () => {
@@ -2295,8 +2535,10 @@ describe("/wtm reviewed reconciliation boundaries", () => {
 
     expect(harness.moves).toEqual([]);
     expect(harness.reloads).toBe(0);
-    expect(harness.notices.at(-1)?.text).toContain("not a live registered worktree");
-    expect(harness.notices.at(-1)?.text).toContain("native Git was not retried");
+    expect(harness.editorTexts).toEqual([]);
+    expect(runGitBranchExists(repo, "topic")).toBe(false);
+    expect(harness.notices.at(-1)).toMatchObject({ level: "error" });
+    expect(harness.notices.at(-1)?.text).toContain("Git cannot confirm");
   });
 
   test("skips a recreated stale target path as merge landing", async () => {

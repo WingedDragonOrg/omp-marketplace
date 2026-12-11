@@ -133,7 +133,7 @@ omp plugin install wtm@winged-dragon-org
 /wtm prune                                   prune stale Git worktree metadata
 /wtm merge [target] [flags] [--source <path>] run Worktrunk's local merge pipeline
 
-`/wtm` 与 `/wtm --base <ref>` 都是 create：没有 positional branch 时生成 `wt-<YYYYMMDDHHMM>`。显式 branch 继续经过既有 slug 规范化。新分支默认从当前 `HEAD` 创建；指定 `--base` 时使用该 ref。
+/wtm 无 positional branch 时仍生成 `wt-<YYYYMMDDHHMM>`；显式 branch 原样使用，先用 Git ref 规则验证，不做小写化或 slug 替换。Slug 只用于本插件生成目录名；WTM 能确定的目标目录发生 ref 冲突时，必须在写入前拒绝；Worktrunk 自行决定路径时，结果必须按原 branch 与 Git registration 对账，错误匹配不得 handoff 或重试。
 
 `/wtm init` 只在 Git checkout 中 dispatch。它向当前 agent 发送固定 prompt；agent 先读取 `skill://wtm`，检查仓库实际命令和现有 `.config/wt.toml`，再创建或最小化更新项目配置，并使用只读或 dry-run 命令验证。prompt 不要求安装软件、启动长期服务、提交变更或执行破坏性 Git 操作。
 
@@ -168,16 +168,18 @@ Worktrunk 变更命令一旦启动，不再切换到原生 Git。退出码非零
 
 Worktrunk 后端：
 
-- 分支不存在时调用 `wt switch --create <branch> --base=<ref> --no-cd --format=json`；
+- 分支不存在时调用 `wt switch --create <原始 branch> --base=<ref> --no-cd --format=json`；
 - 未传 `--base` 时显式传 `--base=@`，保持从当前 HEAD 创建；
-- 分支或 worktree 已存在时调用 `wt switch <branch> --no-cd --format=json`；
+- 分支或 worktree 已存在时调用 `wt switch <原始 branch> --no-cd --format=json`；
 - hooks 默认启用；
-- 成功后用 JSON path、Git metadata、branch 和 repository identity 对账；
+- 成功后用 JSON path、Git registration、目录、branch 和 repository identity 对账；
 - 对账通过后执行 move handoff，不调用 `sessionManager.moveTo()` 或 `ctx.reload()`。
 
-原生 Git 后端保持现有 add/reuse 语义，成功后进入同一 move handoff。
+原生 Git 后端同样使用原始 branch ref；仅为新目录生成路径 slug。`feature/login`、大小写敏感 branch 名分别按原 ref 创建/复用，`-` 和其他 Git 非法 ref 或未知选项在任何 Worktrunk/Git 写入前拒绝。删除 selector 先匹配完全相同的 branch，再按路径解析；原生与 Worktrunk remove 共用同一解析结果。
 
-Worktree 已创建但用户取消、未提交或执行 `/move` 失败时，worktree 保留。再次运行 `/wtm <branch>` 复用它并重新提供 move handoff。
+如果原始 branch 有已登记的 live worktree，则复用该登记路径，不按 slug 推导替代路径。若 WTM 能确定的新 branch 目标目录与不同 ref 的已有路径/registration 冲突，在创建前停止；Worktrunk 自行决定路径时，必须对账精确 branch 与 registration，不能静默复用错误目录。
+
+Worktrunk switch 非零、返回不兼容/不一致 JSON，或原生 `git worktree add` 非零后，只读检查 Git worktree registration、目录、repository identity 与 branch ref；不重试写入。Git 确认目标 branch 的 live registered worktree 时，提供该路径并准备安全 `/move` handoff；确认没有创建时明确报告未创建；registration、目录、identity 或 branch 状态不一致/不可读时报告无法确认，不提供 handoff。Worktrunk stderr 中的 hook 错误必须保留。后续重试前先重新对账，已确认的 live branch worktree 只进入 reuse 路径，不再次 create/start。
 
 ### List
 
@@ -306,7 +308,7 @@ Rebase 冲突时保留冲突现场。Pre-remove hook 在 target 更新后失败�
 - target 已包含当前 source OID、但 source worktree 或 branch 仍存在时，照常运行 pipeline 完成清理；实测 Worktrunk 在该状态只做清理，不重放 integration；
 - 其他情况按一次新的 merge 请求重新执行完整 preflight、approvals 和确认。
 
-Create 在 Worktrunk error/JSON incompatibility 后再次调用时，必须先以 list/Git metadata 对账；匹配的 live branch worktree 已存在则只进入 reuse 路径，不再次执行 create。Reuse 可以按 Worktrunk 契约重新运行 switch hooks，但不得重放 create/start hooks。
+Create 在 Worktrunk switch 非零/JSON 不兼容或原生 `git worktree add` 失败后，只读对账 Git registration、目录、repository identity 与 branch ref；不重试写入。仅匹配的 live branch worktree 可进入 reuse 并准备 `/move`；确认未创建则报告未创建；状态不一致或无法读取时报告不能确认且不提供 handoff。stderr 中的 hook 错误保留。用户再次调用时重新检查；匹配的 live worktree 只进入 reuse，不重放 create/start hooks。Reuse 可以按 Worktrunk 契约重新运行 switch hooks。
 
 ### 输出与诊断
 
@@ -322,9 +324,11 @@ Create 在 Worktrunk error/JSON incompatibility 后再次调用时，必须先�
 | --- | --- |
 | 用户执行 `/wt` | 由 OMP 内置命令处理，插件不拦截 |
 | `/wtm` 无 branch | 生成 `wt-<YYYYMMDDHHMM>` 并进入 create 流程 |
+| 显式 branch 非法、unknown option 或多余 branch positional | 在任何 Worktrunk/Git 写入前拒绝；不把输入规范化成其他 branch |
 | `wt` 不在 PATH | lifecycle 使用原生 Git；merge 给出安装要求 |
 | Worktrunk 版本或只读 JSON 不兼容 | 变更前按命令类型回退或拒绝 |
-| create 已建 worktree，hook/JSON 失败 | session 不动；重试先对账，已存在则进入 reuse 而非再次 create |
+| switch 非零、switch JSON 不兼容，或原生 `git worktree add` 非零 | 只读对账 registration、directory、repository identity 与 branch；live worktree 已确认时给路径并准备 `/move`，无创建则明确报告，无法确认时不 handoff；不重试写入，保留 hook 错误 |
+| slug 路径已被不同 branch 占用 | 在 create 前拒绝，不复用错误 branch 的目录 |
 | create/reuse 成功后用户不执行 `/move` | worktree 保留，session 和 UI 保持原目录 |
 | handoff path 含 CR、LF 或 NUL | 不预填；create 结果保留，cleanup merge 和 `rm self` 在变更前停止 |
 | handoff 后目标被删除 | 采用内置 `/move` 的失败/回滚结果，要求重新生成 handoff |
@@ -349,7 +353,7 @@ Create 在 Worktrunk error/JSON incompatibility 后再次调用时，必须先�
 1. 安装插件后 `/wt` 与 `/worktree` 仍执行 OMP 18.1.5 内置行为；插件不注册这两个名字。
 2. `/wtm help`、autocomplete 和 command inventory 只展示 WTM 命令面，且实际 dispatch 到插件。
 3. `plugins/wtm/`、package、plugin manifest、入口文件、测试文件和两份 marketplace catalog 的 name/source/version 一致，两份 catalog 字节一致。
-4. `/wtm` 无参数时创建或复用 `wt-<YYYYMMDDHHMM>` branch；`/wtm <branch>` 使用规范化后的显式 branch。
+4. `/wtm` 无参数时创建或复用 `wt-<YYYYMMDDHHMM>` branch；显式 `/wtm <branch>` 使用原始、Git-valid branch ref，不做 slug 规范化。
 5. `/wtm --base <ref>` 在没有 positional branch 时仍生成默认 branch，并从该 ref 创建。
 6. 兼容 Worktrunk 可用时，新 worktree 使用 Worktrunk 路径配置；设置 `OMP_WORKTREE_DIR` 后使用既有路径规则。
 7. Create/reuse 只有在 JSON path、branch、live registration 和 repository identity 对账成功后才提供 move handoff。
@@ -377,7 +381,7 @@ Create 在 Worktrunk error/JSON incompatibility 后再次调用时，必须先�
 29. Merge 后 target/source/worktree/path 报告与执行前后的 Git 对账一致；只有有效成功 JSON 才声明 cleanup 已调度。
 30. Source 存在 rebase/merge/cherry-pick/revert sequencer 时，再次调用 merge 不启动新 pipeline。
 31. Target 已包含当前 source OID、但 cleanup 未完成时，再次调用 merge 照常完成清理，不额外重放 integration。
-32. Create hook/JSON 部分失败后再次调用时，匹配的 live worktree 只走 reuse，不再次执行 create/start hooks。
+32. Create hook/JSON 部分失败后再次调用时，只有 Git 确认的 live worktree 才进入 reuse，不再次执行 create/start hooks；未创建与不能确认状态分别准确报告。
 33. Rebase 冲突、验证失败、message 生成失败或 pre-remove hook 失败时，不自动回滚或清理可恢复的 source 状态。
 34. 首轮只有稳定版 Worktrunk v0.76.x 进入增强后端，一次命令始终调用同一绝对可执行文件。
 35. 源码中不再通过扩展 context 调用 `sessionManager.moveTo()` 完成 cwd 切换，也不以 `ctx.reload()` 代替 `/move`。
@@ -390,6 +394,10 @@ Create 在 Worktrunk error/JSON incompatibility 后再次调用时，必须先�
 41. 冲突预检的 sandbox 不写入真实 object database 或 index：判定后的 refs、index（逐字节）、worktree 与 objects 文件数与预检前一致，且 staged-only 内容参与判定。
 42. Worktrunk 报告 `removed=true` 时，即使 source 目录或 registration 在命令返回瞬间仍可见，也准备 landing worktree 的 `/move`。
 43. cleanup merge 找不到可用 landing worktree，或 landing path 不能表示为单行 `/move` 时，在启动 Worktrunk 前停止且仓库不变。
+44. 显式 `feature/login`、大小写 branch ref 按原始 ref 创建/复用；`-`、非法 ref、未知 option、重复/多余 positional 在任何 write 前拒绝。
+45. Slug 只用于新 worktree 目录；不同 ref 的目录 slug 冲突时不创建、不误复用，删除时 exact branch selector 优先于目录 slug，且 native 与 Worktrunk 行为一致。
+46. Worktrunk switch 非零、JSON 不兼容及 native `git worktree add` 失败后，只执行 Git 只读对账并区分 live worktree 已确认、未创建、不能确认；确认目标后提供安全 handoff，不能确认时不 handoff。
+47. Worktrunk hook 错误在失败通知中保留；任何已启动的 switch/add 失败后都不触发另一条写入路径或自动重试。
 
 ## 未决事项
 

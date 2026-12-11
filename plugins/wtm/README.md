@@ -37,7 +37,7 @@ Manual installation remains available by placing `wtm.ts` in `~/.omp/agent/exten
 /wtm merge [target] [flags] [--source <path>] run Worktrunk's local merge pipeline
 ```
 
-A missing branch defaults to `wt-<YYYYMMDDHHMM>`. New branches start from the current `HEAD` unless `--base <ref>` is supplied.
+A missing branch defaults to `wt-<YYYYMMDDHHMM>`. An explicit branch is used verbatim and must be a valid Git branch ref. Slugs are used only for generated directory names; if two refs map to an occupied directory, WTM refuses rather than reusing a different branch's worktree. New branches start from the current `HEAD` unless `--base <ref>` is supplied.
 
 ## Agent-assisted Worktrunk configuration
 
@@ -57,7 +57,9 @@ In the TUI the command is placed in the editor. Press Enter to let OMP core relo
 
 For create/reuse handoffs, the target is verified when WTM creates the handoff. If it is deleted or replaced before `/move` is submitted, rerun the original `/wtm` command to generate a current handoff. `rm self` verifies the primary before deleting its source, then prepares `/move` to that primary; a cleanup-enabled merge verifies a landing worktree before the pipeline starts and prepares `/move` once Worktrunk removed the source. Paths containing a line break or NUL are retained after creation but cannot be placed into a one-line slash command.
 
-Generated `/move` commands wrap the raw absolute path in outer double quotes and escape nothing, matching how OMP passes the `/move` argument through. `/wtm` itself accepts JSON string tokens, so `--source`, branch, and target values keep spaces, double quotes, and backslashes.
+Generated `/move` commands wrap the raw absolute path in outer double quotes and escape nothing, matching how OMP passes the `/move` argument through. `/wtm` itself accepts JSON string tokens, preserving spaces, quotes, and backslashes; branch names must still satisfy Git's ref rules.
+
+If Worktrunk switch or native `git worktree add` reports failure, WTM checks Git registration, directory, repository identity, and branch state without retrying a write. A verified live worktree gets its path and a safe `/move` handoff; otherwise WTM distinguishes not-created from cannot-confirm and preserves Worktrunk hook errors.
 
 ### Remove
 
@@ -145,7 +147,7 @@ Blocking hook failures stop the Worktrunk pipeline. Completed Git operations are
 
 ## Paths and compatibility
 
-Without `OMP_WORKTREE_DIR`, new worktrees use Worktrunk's configured `worktree-path`. With `OMP_WORKTREE_DIR`, they use the `<repo>-<name>` naming convention under that directory. Existing registered worktrees are reused at their current paths.
+Without `OMP_WORKTREE_DIR`, new worktrees use Worktrunk's configured `worktree-path`. With `OMP_WORKTREE_DIR`, they use the `<repo>-<branch-slug>` naming convention under that directory. Existing registered worktrees are reused at their current paths.
 
 Path comparisons are realpath-based. Git porcelain is read with NUL delimiters, preserving spaces, quotes, backslashes, and trailing whitespace in worktree paths.
 

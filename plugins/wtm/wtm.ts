@@ -12,7 +12,7 @@
 // conflicting source stops before Worktrunk touches the repository.
 //
 // `OMP_WORKTREE_DIR` overrides Worktrunk's configured path for new worktrees
-// while preserving the historical <repo>-<name> layout.
+// while preserving the historical <repo>-<branch-slug> layout.
 
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import * as path from "node:path";
@@ -48,9 +48,12 @@ Conflict pre-check:
 Backend:
   Worktrunk provides paths, lifecycle hooks, approvals, and merge.
   Lifecycle commands fall back to native Git only before mutation. Merge never falls back.
+  Explicit branch names are used verbatim and must pass Git ref validation.
+  A slug names only the generated directory; collisions with another ref stop create.
+  Failed switch/add is reconciled from Git; started writes are never retried.
   Unapproved project commands must first be approved with 'wt config approvals add'.
   -y skips only the current OMP confirmation. OMP_WORKTREE_DIR preserves the
-  <repo>-<name> layout for newly created worktrees.`;
+  <repo>-<branch-slug> layout for newly created worktrees.`;
 
 const INIT_PROMPT = `请为当前仓库初始化 Worktrunk。
 
@@ -973,6 +976,82 @@ function slugify(raw: string): string {
   return s || "wt";
 }
 
+type CreateArgumentParse =
+  | { kind: "ok"; branch: string | null; baseRef: string | null }
+  | { kind: "error"; detail: string };
+
+function parseCreateArguments(args: string[]): CreateArgumentParse {
+  let branch: string | null = null;
+  let baseRef: string | null = null;
+  let baseSeen = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--base" || arg.startsWith("--base=")) {
+      if (baseSeen) return { kind: "error", detail: "--base may be specified only once" };
+      baseSeen = true;
+      const value = arg === "--base" ? args[++index] : arg.slice("--base=".length);
+      if (!value || value.startsWith("-")) return { kind: "error", detail: "--base requires a Git ref" };
+      baseRef = value;
+    } else if (arg.startsWith("-")) {
+      return { kind: "error", detail: `Unknown create option: ${arg}` };
+    } else if (branch !== null) {
+      return { kind: "error", detail: "Create accepts at most one branch name" };
+    } else {
+      branch = arg;
+    }
+  }
+  return { kind: "ok", branch, baseRef };
+}
+
+function validateBranchName(cwd: string, branch: string): string | null {
+  if (!branch || branch.startsWith("-")) return "Git branch names cannot be empty or begin with '-'";
+  const fullRef = runGit(cwd, ["check-ref-format", `refs/heads/${branch}`]);
+  if (fullRef.code !== 0) {
+    return fullRef.err.trim() || `Invalid Git branch name: ${branch}`;
+  }
+  const branchName = runGit(cwd, ["check-ref-format", "--branch", branch]);
+  return branchName.code === 0
+    ? null
+    : branchName.err.trim() || `Invalid Git branch name: ${branch}`;
+}
+
+interface RemoveArguments {
+  selector: string | null;
+  force: boolean;
+  yes: boolean;
+  all: boolean;
+}
+
+type RemoveArgumentParse =
+  | { kind: "ok"; options: RemoveArguments }
+  | { kind: "error"; detail: string };
+
+function parseRemoveArguments(args: string[]): RemoveArgumentParse {
+  const options: RemoveArguments = { selector: null, force: false, yes: false, all: false };
+  for (const arg of args) {
+    if (arg === "-f" || arg === "--force") options.force = true;
+    else if (arg === "-y" || arg === "--yes") options.yes = true;
+    else if (arg === "-a" || arg === "--all") options.all = true;
+    else if (arg.startsWith("-")) return { kind: "error", detail: `Unknown remove option: ${arg}` };
+    else if (options.selector !== null) return { kind: "error", detail: "Remove accepts one selector" };
+    else if (!arg) return { kind: "error", detail: "Remove selector cannot be empty" };
+    else options.selector = arg;
+  }
+  if (options.all && options.selector !== null) {
+    return { kind: "error", detail: "--all takes no selector" };
+  }
+  return { kind: "ok", options };
+}
+
+type GitWorktreeRead =
+  | { kind: "ok"; entries: PorcelainWorktree[] }
+  | { kind: "error"; detail: string };
+
+type CreateReconciliation =
+  | { kind: "confirmed"; entry: PorcelainWorktree; created: boolean }
+  | { kind: "not_created"; detail: string }
+  | { kind: "unknown"; detail: string };
+
 interface PorcelainWorktree {
   path: string;
   branch: string | null;
@@ -982,8 +1061,7 @@ interface PorcelainWorktree {
   prunable: boolean;
 }
 
-function listPorcelain(cwd: string): PorcelainWorktree[] {
-  const out = runGit(cwd, ["worktree", "list", "--porcelain", "-z"]).out;
+function parsePorcelainWorktrees(out: string): PorcelainWorktree[] {
   const entries: PorcelainWorktree[] = [];
   let current: PorcelainWorktree | null = null;
   for (const field of out.split("\0")) {
@@ -1012,6 +1090,18 @@ function listPorcelain(cwd: string): PorcelainWorktree[] {
   return entries;
 }
 
+function readGitWorktrees(cwd: string): GitWorktreeRead {
+  const result = runGit(cwd, ["worktree", "list", "--porcelain", "-z"]);
+  return result.code === 0
+    ? { kind: "ok", entries: parsePorcelainWorktrees(result.out) }
+    : { kind: "error", detail: result.err.trim() || `exit ${result.code}` };
+}
+
+function listPorcelain(cwd: string): PorcelainWorktree[] {
+  const result = readGitWorktrees(cwd);
+  return result.kind === "ok" ? result.entries : [];
+}
+
 function worktreeRepositoryIdentity(worktreePath: string): string | null {
   if (!existsSync(worktreePath)) return null;
   const root = runGit(worktreePath, ["rev-parse", "--show-toplevel"]);
@@ -1029,6 +1119,99 @@ function isLiveWorktree(entry: PorcelainWorktree, repositoryIdentity?: string): 
   return !entry.bare && !entry.prunable && isLiveWorktreePath(entry.path, repositoryIdentity);
 }
 
+function reconcileCreateOutcome(
+  cwd: string,
+  branch: string,
+  repositoryIdentity: string,
+  expectedPath: string | null,
+  branchExistedBefore: boolean,
+  beforeEntries: PorcelainWorktree[],
+): CreateReconciliation {
+  const inventory = readGitWorktrees(cwd);
+  const currentIdentity = worktreeRepositoryIdentity(cwd);
+  const branchRef = runGit(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);
+  const expectedPathExists = expectedPath !== null && existsSync(expectedPath);
+  const expectedPathIdentity = expectedPathExists && expectedPath
+    ? worktreeRepositoryIdentity(expectedPath)
+    : null;
+  if (inventory.kind === "error") {
+    return {
+      kind: "unknown",
+      detail: [
+        `Git worktree registration could not be read: ${inventory.detail}`,
+        `repository identity ${currentIdentity === repositoryIdentity ? "matches" : "could not be confirmed"}`,
+        `branch ref ${branchRef.code === 0 ? "exists" : branchRef.code === 1 ? "is absent" : "could not be read"}`,
+        expectedPath
+          ? `expected directory ${shortPath(expectedPath)} ${expectedPathExists ? "exists" : "is absent"}`
+          : "Worktrunk's configured directory is not exposed to WTM",
+      ].join("; "),
+    };
+  }
+  if (currentIdentity !== repositoryIdentity) {
+    return {
+      kind: "unknown",
+      detail: `the current repository identity changed during the operation; branch ref ${branchRef.code === 0 ? "exists" : "is absent"}`,
+    };
+  }
+  if (branchRef.code !== 0 && branchRef.code !== 1) {
+    return { kind: "unknown", detail: `branch ${branch} could not be read: ${branchRef.err.trim() || `exit ${branchRef.code}`}` };
+  }
+  const beforeBranchEntries = beforeEntries.filter((entry) => entry.branch === branch);
+  const branchEntries = inventory.entries.filter((entry) => entry.branch === branch);
+  const liveBranchEntries = branchEntries.filter((entry) => isLiveWorktree(entry, repositoryIdentity));
+  if (branchEntries.length > 1) {
+    return { kind: "unknown", detail: `multiple Git registrations point at branch ${branch}, including stale or non-live entries` };
+  }
+  if (liveBranchEntries.length === 1) {
+    if (branchRef.code !== 0) {
+      return { kind: "unknown", detail: `Git registered ${liveBranchEntries[0].path} for ${branch}, but the branch ref is absent` };
+    }
+    const entry = liveBranchEntries[0];
+    const existedAtThisPath = beforeBranchEntries.some((before) =>
+      canonicalPath(before.path) === canonicalPath(entry.path) && isLiveWorktree(before, repositoryIdentity)
+    );
+    return { kind: "confirmed", entry, created: !existedAtThisPath };
+  }
+  if (branchEntries.length > 0) {
+    return {
+      kind: "unknown",
+      detail: `Git has a registration for ${branch}, but its directory or repository identity is not live`,
+    };
+  }
+  if (beforeBranchEntries.length > 0) {
+    return {
+      kind: "unknown",
+      detail: `the prior ${branch} registration disappeared during the operation`,
+    };
+  }
+
+  if (expectedPath) {
+    const pathEntry = inventory.entries.find((entry) => canonicalPath(entry.path) === canonicalPath(expectedPath));
+    if (pathEntry) {
+      return {
+        kind: "unknown",
+        detail: `expected directory ${shortPath(expectedPath)} is registered for ${pathEntry.branch ?? "a detached worktree"}`,
+      };
+    }
+    if (expectedPathExists) {
+      return {
+        kind: "unknown",
+        detail: expectedPathIdentity === repositoryIdentity
+          ? `expected directory ${shortPath(expectedPath)} belongs to this repository but is not registered`
+          : `expected directory ${shortPath(expectedPath)} exists but is not a live worktree of this repository`,
+      };
+    }
+  }
+
+  if (branchRef.code === 0 && !branchExistedBefore) {
+    return { kind: "unknown", detail: `branch ${branch} now exists without a matching live worktree registration` };
+  }
+  return {
+    kind: "not_created",
+    detail: `Git found no live registration or newly created branch ref for ${branch}`,
+  };
+}
+
 /** Resolve a user-supplied selector (name or path) to a porcelain worktree entry. */
 function resolveWorktree(cwd: string, selector: string): PorcelainWorktree | null {
   const repositoryIdentity = worktreeRepositoryIdentity(cwd);
@@ -1040,11 +1223,12 @@ function resolveWorktree(cwd: string, selector: string): PorcelainWorktree | nul
   // (e.g. /tmp on macOS) while git porcelain reports resolved /private/tmp paths.
   const candidates = [abs, path.resolve(base, selector), path.resolve(base, `${path.basename(stripLineEnding(runGit(cwd, ["rev-parse", "--show-toplevel"]).out))}-${selector}`)]
     .map((c) => realPath(c) ?? c);
-  return (
-    entries.find((e) => candidates.some((c) => c === (realPath(e.path) ?? path.resolve(e.path)))) ??
-    entries.find((e) => e.branch === selector) ??
-    null
-  );
+  const exactBranch = entries.filter((entry) => entry.branch === selector);
+  if (exactBranch.length === 1) return exactBranch[0];
+  if (exactBranch.length > 1) return null;
+  return entries.find((entry) =>
+    candidates.some((candidate) => candidate === (realPath(entry.path) ?? path.resolve(entry.path)))
+  ) ?? null;
 }
 
 function shortPath(p: string): string {
@@ -1436,11 +1620,12 @@ export default function (pi: ExtensionAPI) {
 
       // ---- rm ----
       if (sub === "rm" || sub === "remove" || sub === "del") {
-        const rest = argv.slice(1);
-        const force = rest.includes("-f") || rest.includes("--force");
-        const yes = rest.includes("-y") || rest.includes("--yes");
-        const all = rest.includes("-a") || rest.includes("--all");
-        const selector = rest.find((a) => !a.startsWith("-"));
+        const parsedRemove = parseRemoveArguments(argv.slice(1));
+        if (parsedRemove.kind === "error") {
+          notify(`${parsedRemove.detail}\nUsage: /wtm rm <name|path|self> [-f] [-y] | /wtm rm --all [-f] [-y]`, "error");
+          return;
+        }
+        const { force, yes, all, selector } = parsedRemove.options;
 
         // main working tree (where the session falls back to when removing its own worktree)
         const commonDir = stripLineEnding(runGit(ctx.cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).out);
@@ -1701,25 +1886,92 @@ export default function (pi: ExtensionAPI) {
       }
 
       // ---- create (default) ----
-      // parse: [name] [--base <ref>]
-      const positional: string[] = [];
-      let baseRef = "";
-      for (let i = 0; i < argv.length; i++) {
-        if (argv[i] === "--base") {
-          const v = argv[i + 1];
-          if (!v || v.startsWith("-")) { notify("--base requires a git ref", "error"); return; }
-          baseRef = v;
-          i++;
-        } else {
-          positional.push(argv[i]);
-        }
+      const parsedCreate = parseCreateArguments(argv);
+      if (parsedCreate.kind === "error") {
+        notify(`${parsedCreate.detail}\n${HELP}`, "error");
+        return;
+      }
+      const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 12);
+      const name = parsedCreate.branch ?? `wt-${stamp}`;
+      const invalidBranch = validateBranchName(ctx.cwd, name);
+      if (invalidBranch) {
+        notify(`Invalid Git branch name "${name}": ${invalidBranch}. Repository unchanged.`, "error");
+        return;
+      }
+      const baseRef = parsedCreate.baseRef ?? "";
+      const rootResult = runGit(ctx.cwd, ["rev-parse", "--show-toplevel"]);
+      if (rootResult.code !== 0) {
+        notify(`Cannot resolve the Git checkout: ${rootResult.err.trim() || `exit ${rootResult.code}`}`, "error");
+        return;
+      }
+      const root = stripLineEnding(rootResult.out);
+      const repositoryIdentity = worktreeRepositoryIdentity(ctx.cwd);
+      if (!repositoryIdentity) {
+        notify("Cannot verify the current repository identity; create stopped before changing Git state.", "error");
+        return;
+      }
+      const beforeInventory = readGitWorktrees(ctx.cwd);
+      if (beforeInventory.kind === "error") {
+        notify(`Cannot read Git worktree registrations: ${beforeInventory.detail}. Create stopped before changing Git state.`, "error");
+        return;
+      }
+      const beforeEntries = beforeInventory.entries;
+      const beforeBranchEntries = beforeEntries.filter((entry) => entry.branch === name);
+      const liveBranchEntries = beforeBranchEntries.filter((entry) => isLiveWorktree(entry, repositoryIdentity));
+      if (liveBranchEntries.length > 1 || beforeBranchEntries.length !== liveBranchEntries.length) {
+        notify(
+          `Cannot confirm a unique live worktree for branch ${name}; its Git registration is stale, foreign, or duplicated. Repository unchanged.`,
+          "error",
+        );
+        return;
+      }
+      const branchExistedBefore = branchOid(ctx.cwd, name) !== null;
+      if (liveBranchEntries.length === 1 && !branchExistedBefore) {
+        notify(`Git registered a live worktree for ${name}, but its branch ref cannot be resolved. Repository unchanged.`, "error");
+        return;
       }
 
-      const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 12);
-      const name = slugify(positional[0] ?? `wt-${stamp}`);
-      const root = stripLineEnding(runGit(ctx.cwd, ["rev-parse", "--show-toplevel"]).out);
       const baseDir = worktreeBaseDir();
-      const wtPath = path.join(baseDir, `${path.basename(root)}-${name}`);
+      const directorySlug = slugify(name);
+      const wtPath = path.join(baseDir, `${path.basename(root)}-${directorySlug}`);
+      const expectedWorktrunkPath = process.env.OMP_WORKTREE_DIR ? wtPath : null;
+      const pathConflict = (targetPath: string): string | null => {
+        const registration = beforeEntries.find((entry) => canonicalPath(entry.path) === canonicalPath(targetPath));
+        if (registration) {
+          return `Path ${shortPath(targetPath)} is already registered for ${registration.branch ?? "a detached worktree"}`;
+        }
+        if (existsSync(targetPath)) {
+          return `Path ${shortPath(targetPath)} already exists and is not a registered worktree for branch ${name}`;
+        }
+        return null;
+      };
+
+      const reportCreateFailure = (
+        operation: string,
+        detail: string,
+        reconciliation: CreateReconciliation,
+        worktrunkStarted: boolean,
+      ): void => {
+        const noRetry = worktrunkStarted ? "Native Git was not retried." : "No additional write was attempted.";
+        if (reconciliation.kind === "confirmed") {
+          prepareMoveHandoff(reconciliation.entry.path);
+          const state = reconciliation.created ? "appeared during this command" : "was already registered";
+          notify(
+            `${operation}: ${detail}. Git confirms a live registered worktree for branch ${name} at ${shortPath(reconciliation.entry.path)} (${state}). ${noRetry}`,
+            "error",
+          );
+        } else if (reconciliation.kind === "not_created") {
+          notify(
+            `${operation}: ${detail}. Git confirms the worktree was not created for branch ${name}: ${reconciliation.detail}. ${noRetry}`,
+            "error",
+          );
+        } else {
+          notify(
+            `${operation}: ${detail}. Git cannot confirm whether a worktree was created for branch ${name}: ${reconciliation.detail}. Inspect /wtm list and Git state before retrying. ${noRetry}`,
+            "error",
+          );
+        }
+      };
 
       const backend = resolveWorktrunk(ctx.cwd);
       if (backend.kind === "available") {
@@ -1727,8 +1979,14 @@ export default function (pi: ExtensionAPI) {
         if (probe.kind === "error") {
           notify(`Worktrunk switch probe failed (${probe.detail}); using native Git.`, "warning");
         } else {
-          const branchExists = runGit(ctx.cwd, ["branch", "--list", name]).out.trim() !== "";
-          const worktreeExists = probe.list.items.some((item) => item.branch === name);
+          if (expectedWorktrunkPath && liveBranchEntries.length === 0) {
+            const conflict = pathConflict(expectedWorktrunkPath);
+            if (conflict) {
+              notify(`${conflict}; refusing to reuse a colliding worktree directory. Repository unchanged.`, "error");
+              return;
+            }
+          }
+          const worktreeExists = liveBranchEntries.length === 1;
           const phases = worktreeExists
             ? ["pre-switch", "post-switch"]
             : ["pre-switch", "pre-start", "post-start", "post-switch"];
@@ -1740,7 +1998,7 @@ export default function (pi: ExtensionAPI) {
             return;
           } else {
             const worktrunkArgs = ["switch"];
-            if (!branchExists) {
+            if (!branchExistedBefore) {
               worktrunkArgs.push("--create", name, `--base=${baseRef || "@"}`);
             } else {
               worktrunkArgs.push(name);
@@ -1751,52 +2009,58 @@ export default function (pi: ExtensionAPI) {
             }
 
             const result = runWorktrunk(backend, ctx.cwd, worktrunkArgs);
+            const switchDetail = filterWorktrunkStderr(result.err);
+            const reconcile = (reportedPath: string | null = expectedWorktrunkPath) =>
+              reconcileCreateOutcome(
+                ctx.cwd,
+                name,
+                repositoryIdentity,
+                reportedPath,
+                branchExistedBefore,
+                beforeEntries,
+              );
             if (result.code !== 0) {
-              const afterFailure = probeWorktrunkList(backend, ctx.cwd);
-              const retained = afterFailure.kind === "ok"
-                ? afterFailure.list.items.find((item) => item.branch === name)
-                : null;
-              const detail = filterWorktrunkStderr(result.err) || `exit ${result.code}`;
-              notify(
-                retained
-                  ? `Worktrunk switch failed after retaining ${shortPath(retained.path)}: ${detail}. Retry /wtm ${name} to reuse it.`
-                  : `Worktrunk switch failed: ${detail}`,
-                "error",
+              reportCreateFailure(
+                "Worktrunk switch failed",
+                switchDetail || `exit ${result.code}`,
+                reconcile(),
+                true,
               );
               return;
             }
+
             const switched = parseWorktrunkSwitch(result.out);
             if (!switched) {
-              notify("Worktrunk switch changed repository state but returned incompatible JSON; native Git was not retried.", "error");
+              const detail = ["incompatible Worktrunk JSON", switchDetail].filter(Boolean).join(": ");
+              reportCreateFailure("Worktrunk switch returned incompatible JSON", detail, reconcile(), true);
               return;
             }
-            const sourceRepositoryIdentity = worktreeRepositoryIdentity(ctx.cwd);
-            const reconciled = listPorcelain(ctx.cwd);
-            const switchedEntry = reconciled.find((entry) =>
-              canonicalPath(entry.path) === canonicalPath(switched.path)
-            );
+
+            const afterInventory = readGitWorktrees(ctx.cwd);
+            const switchedEntry = afterInventory.kind === "ok"
+              ? afterInventory.entries.find((entry) => canonicalPath(entry.path) === canonicalPath(switched.path))
+              : null;
             if (
               switched.branch !== name ||
               !switchedEntry ||
               switchedEntry.branch !== name ||
-              !sourceRepositoryIdentity ||
-              !isLiveWorktree(switchedEntry, sourceRepositoryIdentity)
+              !isLiveWorktree(switchedEntry, repositoryIdentity) ||
+              branchOid(ctx.cwd, name) === null
             ) {
-              const retained = reconciled.find((entry) =>
-                entry.branch === name &&
-                sourceRepositoryIdentity !== null &&
-                isLiveWorktree(entry, sourceRepositoryIdentity)
-              );
-              notify(
-                `Worktrunk switch returned ${shortPath(switched.path)}, which is not a live registered worktree for branch ${name}.` +
-                `${retained ? ` Reconciled worktree: ${shortPath(retained.path)}.` : ""} Repository state was retained; native Git was not retried.`,
-                "error",
+              const detail = afterInventory.kind === "error"
+                ? afterInventory.detail
+                : `reported ${switched.branch} at ${shortPath(switched.path)}, which is not a live Git registration for ${name}`;
+              reportCreateFailure(
+                "Worktrunk switch result was incompatible",
+                [detail, switchDetail].filter(Boolean).join(": "),
+                reconcile(switched.path),
+                true,
               );
               return;
             }
-            notify(`${worktreeExists ? "Reusing" : "Created"} Worktrunk worktree: ${shortPath(switched.path)} (branch ${switched.branch})`, "info");
+            notify(`${worktreeExists ? "Reusing" : "Created"} Worktrunk worktree: ${shortPath(switchedEntry.path)} (branch ${name})`, "info");
             reportWorktrunkStderr(notify, result.err);
-            prepareMoveHandoff(switched.path);
+            prepareMoveHandoff(switchedEntry.path);
             return;
           }
         }
@@ -1804,33 +2068,62 @@ export default function (pi: ExtensionAPI) {
         notify(worktrunkFallbackWarning(backend), "warning");
       }
 
-      const existing = listPorcelain(ctx.cwd).find((e) => path.resolve(e.path) === path.resolve(wtPath));
-      if (existing) {
-        notify(`Reusing existing worktree: ${shortPath(wtPath)}`, "info");
-      } else {
-        // If a local branch <name> already exists, `git worktree add <path> <name>` checks it
-        // out; otherwise create it from --base (default HEAD).
-        const branches = runGit(ctx.cwd, ["branch", "--list", name]).out.trim();
-        const gitArgs = ["worktree", "add"];
-        if (branches) gitArgs.push(wtPath, name);
-        else if (baseRef) gitArgs.push(wtPath, "-b", name, baseRef);
-        else gitArgs.push(wtPath, "-b", name);
-        const r = runGit(ctx.cwd, gitArgs);
-        if (r.code !== 0) {
-          notify(`git worktree add failed: ${r.err}`, "error");
-          return;
-        }
-        notify(`Created worktree: ${shortPath(wtPath)} (branch ${name})`, "info");
-      }
-
-      const repositoryIdentity = worktreeRepositoryIdentity(ctx.cwd);
-      const destination = listPorcelain(ctx.cwd).find((entry) =>
-        canonicalPath(entry.path) === canonicalPath(wtPath)
-      );
-      if (!destination || destination.branch !== name || !repositoryIdentity || !isLiveWorktree(destination, repositoryIdentity)) {
-        notify(`Cannot verify ${shortPath(wtPath)} as a live registered worktree for branch ${name}.`, "error");
+      if (liveBranchEntries.length === 1) {
+        const existing = liveBranchEntries[0];
+        notify(`Reusing existing worktree: ${shortPath(existing.path)} (branch ${name})`, "info");
+        prepareMoveHandoff(existing.path);
         return;
       }
+
+      const conflict = pathConflict(wtPath);
+      if (conflict) {
+        notify(`${conflict}; refusing to reuse a colliding worktree directory. Repository unchanged.`, "error");
+        return;
+      }
+      const gitArgs = ["worktree", "add"];
+      if (branchExistedBefore) gitArgs.push(wtPath, name);
+      else if (baseRef) gitArgs.push(wtPath, "-b", name, baseRef);
+      else gitArgs.push(wtPath, "-b", name);
+      const result = runGit(ctx.cwd, gitArgs);
+      if (result.code !== 0) {
+        const detail = result.err.trim() || `exit ${result.code}`;
+        reportCreateFailure(
+          "git worktree add failed",
+          detail,
+          reconcileCreateOutcome(ctx.cwd, name, repositoryIdentity, wtPath, branchExistedBefore, beforeEntries),
+          false,
+        );
+        return;
+      }
+
+      const afterInventory = readGitWorktrees(ctx.cwd);
+      const destination = afterInventory.kind === "ok"
+        ? afterInventory.entries.find((entry) =>
+          canonicalPath(entry.path) === canonicalPath(wtPath) &&
+          entry.branch === name &&
+          isLiveWorktree(entry, repositoryIdentity)
+        )
+        : null;
+      if (!destination || branchOid(ctx.cwd, name) === null) {
+        const reconciliation = reconcileCreateOutcome(
+          ctx.cwd,
+          name,
+          repositoryIdentity,
+          wtPath,
+          branchExistedBefore,
+          beforeEntries,
+        );
+        reportCreateFailure(
+          "git worktree add succeeded but Git verification failed",
+          afterInventory.kind === "error"
+            ? afterInventory.detail
+            : `could not verify ${shortPath(wtPath)} as a live worktree for ${name}`,
+          reconciliation,
+          false,
+        );
+        return;
+      }
+      notify(`Created worktree: ${shortPath(destination.path)} (branch ${name})`, "info");
       prepareMoveHandoff(destination.path);
     },
   });
