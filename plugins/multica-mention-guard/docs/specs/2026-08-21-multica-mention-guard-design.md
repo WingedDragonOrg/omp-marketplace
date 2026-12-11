@@ -111,7 +111,7 @@ Multica 正常完成一个 OMP issue task 时，会把该 task 的最终 assista
 
 ### 1. 激活与任务上下文
 
-插件读取三项 task identity env。三项全空时完全 no-op；部分存在时注册一次 fail-closed context reminder，但第二次 stop仍放行。
+插件读取三项 task identity env。三项全空时完全 no-op；部分存在、身份非法，或 daemon marker 缺失、无效、不匹配时也不注册任何 hook、不创建 backend，直接交还宿主按正常 completion 原样交付 final。
 
 三项完整时读取 daemon marker，并要求：
 
@@ -307,6 +307,8 @@ return undefined
 
 ## 错误与边界情况
 
+- Invalid task identity (partial or illegal env, missing/malformed marker, or marker mismatch): register no hooks and create no backend; the first stop follows native completion, delivering the original final once with zero plugin comments.
+
 - 原 final 合法、无既有 task comment：正常 stop，零 plugin POST。
 
 - 原 final 合法、已有完全相同 comment：正常 stop，零 plugin POST。
@@ -340,7 +342,7 @@ return undefined
 - OMP handler abort/timeout：fail-open；不宣称绝对交付或 exactly-once。
 ## 验收标准
 
-1. 非 Multica OMP session 不执行 Multica CLI。
+1. 非 Multica session 不执行 CLI；invalid task context（部分或非法 env、marker 缺失/无效/不匹配）不注册 hook、不创建 backend，首次 stop 按原生路径交付原 final 一次且 plugin 零 comment。
 
 2. `no_action` task 不提醒、不发布 comment。
 

@@ -173,7 +173,7 @@ export class MentionGuard {
       );
     }
 
-    const needsManualDelivery = !exactFinalDelivered && (!fallbackAvailable || needsReminder);
+    const needsManualDelivery = !fallbackAvailable || needsReminder;
 
     if (!needsManualDelivery) return undefined;
 

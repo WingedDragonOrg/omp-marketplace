@@ -19,7 +19,7 @@ Extension modules bind at session creation, so start a new session after install
 | State | Condition | Behaviour |
 |---|---|---|
 | `inactive` | none of `MULTICA_TASK_ID` / `MULTICA_AGENT_ID` / `MULTICA_WORKSPACE_ID` set | no hooks registered, zero overhead |
-| `invalid` | partial env, non-UUID ids, or `.multica/daemon_task_context.json` missing / malformed / `agent_id` mismatched | one advisory reminder on the first stop, then permanent pass-through |
+| `invalid` | partial env, non-UUID ids, or `.multica/daemon_task_context.json` missing / malformed / `agent_id` mismatched | no hooks or backend; pass through the original final to normal host completion |
 | `active` | all three ids are UUIDs and the daemon marker agrees | full guard |
 
 The marker is read from `<cwd>/.multica/daemon_task_context.json` and must carry

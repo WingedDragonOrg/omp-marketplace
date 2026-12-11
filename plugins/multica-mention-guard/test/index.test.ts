@@ -111,26 +111,62 @@ describe("installMentionGuard", () => {
     expect(backend.loadCount).toBe(0);
   });
 
-  test("fails closed without constructing a backend for partial task identity", async () => {
-    const hooks = new FakeHooks();
-    let backendBuilds = 0;
-    installMentionGuard(hooks, {
-      env: { MULTICA_TASK_ID: TASK_ID },
-      readMarker: () => marker,
-      createBackend: () => {
-        backendBuilds++;
-        return new FakeBackend();
+  test("passes the original final through unchanged for invalid task identity", async () => {
+    const invalidContexts = [
+      {
+        env: { MULTICA_TASK_ID: TASK_ID },
+        markerText: marker,
       },
-    });
+      {
+        env: { ...activeEnv, MULTICA_AGENT_ID: "not-a-uuid" },
+        markerText: marker,
+      },
+      {
+        env: activeEnv,
+        markerText: undefined,
+      },
+      {
+        env: activeEnv,
+        markerText: "{",
+      },
+      {
+        env: activeEnv,
+        markerText: JSON.stringify({
+          managed_by: "multica-daemon-task",
+          agent_id: OTHER_AGENT_ID,
+          issue_id: ISSUE_ID,
+        }),
+      },
+    ];
+    const final = "Original final, delivered unchanged.\n";
 
-    expect(backendBuilds).toBe(0);
-    expect(hooks.toolResultHandlers).toHaveLength(0);
-    expect(hooks.sessionStopHandlers).toHaveLength(1);
-    const result = await hooks.sessionStopHandlers[0]!(stopEvent("ignored"));
-    expect(result?.continue).toBe(true);
-    expect(result?.additionalContext).toContain("上下文");
-    expect(
-      await hooks.sessionStopHandlers[0]!(stopEvent("ignored again", true)),
-    ).toBeUndefined();
+    for (const invalidContext of invalidContexts) {
+      const hooks = new FakeHooks();
+      let backendBuilds = 0;
+      installMentionGuard(hooks, {
+        env: invalidContext.env,
+        readMarker: () => invalidContext.markerText,
+        createBackend: () => {
+          backendBuilds++;
+          return new FakeBackend();
+        },
+      });
+
+      const hostFinals: string[] = [];
+      let intercepted = false;
+      for (const handler of hooks.sessionStopHandlers) {
+        const result = await handler(stopEvent(final));
+        if (result?.continue) {
+          intercepted = true;
+          break;
+        }
+      }
+      if (!intercepted) hostFinals.push(final);
+
+      expect(hostFinals).toEqual([final]);
+      expect(hooks.toolResultHandlers).toHaveLength(0);
+      expect(hooks.sessionStopHandlers).toHaveLength(0);
+      expect(backendBuilds).toBe(0);
+    }
   });
 });

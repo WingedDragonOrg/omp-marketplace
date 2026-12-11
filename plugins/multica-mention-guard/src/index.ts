@@ -40,20 +40,7 @@ export function installMentionGuard(
     hasTaskSignal ? dependencies.readMarker() : undefined,
   );
 
-  if (context.kind === "inactive") return;
-  if (context.kind === "invalid") {
-    let reminderIssued = false;
-    hooks.onSessionStop(async event => {
-      if (reminderIssued || event.stop_hook_active) return undefined;
-      reminderIssued = true;
-      return {
-        continue: true,
-        additionalContext:
-          "Multica task 运行时上下文不完整或与 daemon marker 不一致，mention guard 只提醒这一次，下一次 stop 不再阻止。不要重述最终回复；如果没有具体后续工作，不要 mention agent。",
-      };
-    });
-    return;
-  }
+  if (context.kind !== "active") return;
 
   const guard = new MentionGuard(context, dependencies.createBackend(context));
   hooks.onToolResult(event => guard.observeToolResult(event));
