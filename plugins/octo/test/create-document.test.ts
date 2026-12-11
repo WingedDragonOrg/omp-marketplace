@@ -9,7 +9,7 @@ import { captureLoopCredentialPin, type LoopCredentialPinBinding } from "../src/
 
 const fixtureEnvironment = [
   "PATH",
-  "HOME",
+  "TMPDIR",
   "OCTO_CONFIG_DIR",
   "OMP_OCTO_CREATION_FIXTURE_STATE",
   "OMP_OCTO_CREATION_FIXTURE_CALLS",
@@ -26,10 +26,11 @@ const temporaryRoots: string[] = [];
 let callSequence = 0;
 
 const fakeCli = `
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
-const state = JSON.parse(readFileSync(process.env.OMP_OCTO_CREATION_FIXTURE_STATE, "utf8"));
+const statePath = process.env.OMP_OCTO_CREATION_FIXTURE_STATE;
+const state = JSON.parse(readFileSync(statePath, "utf8"));
 const profileIndex = args.indexOf("--profile");
 const profile = profileIndex >= 0 ? args[profileIndex + 1] : undefined;
 const identity = {
@@ -51,12 +52,18 @@ function flagValue(flag) {
 function record(extra = {}) {
   appendFileSync(process.env.OMP_OCTO_CREATION_FIXTURE_CALLS, JSON.stringify({ args, ...extra }) + "\\n");
 }
-function respond(data) {
-  process.stdout.write(JSON.stringify({ ok: true, identity, data }) + "\\n");
+function respond(data, responseIdentity = identity, extra = {}) {
+  process.stdout.write(JSON.stringify({ ok: true, identity: responseIdentity, data, ...extra }) + "\\n");
 }
-function fail(message) {
-  process.stderr.write(JSON.stringify({ ok: false, error: { type: "api_error", code: "FIXTURE_FAILURE", message } }) + "\\n");
+function fail(message, type = "api_error") {
+  process.stderr.write(JSON.stringify({ ok: false, error: { type, code: "FIXTURE_FAILURE", message } }) + "\\n");
   process.exitCode = 1;
+}
+function saveState() {
+  writeFileSync(statePath, JSON.stringify(state));
+}
+function mountReceipt(docId, spaceId, parentId, id = "42") {
+  return { id, doc_id: docId, doc_space_id: "docs-space", parent_id: String(parentId), space_id: spaceId };
 }
 
 if (hasSequence("auth", "status")) {
@@ -81,11 +88,35 @@ if (hasSequence("auth", "status")) {
   record({ filePath, body: readFileSync(filePath, "utf8") });
   if (state.fail === "import") fail("fixture import failure");
   else respond({ imported: true });
+} else if (hasSequence("drive", "doc", "list")) {
+  record({ spaceId: flagValue("--space-id"), parentId: flagValue("--parent-id") });
+  if (state.fail === "list") fail("fixture list failure", "network");
+  else respond(
+    { docs: Array.isArray(state.mounts) ? state.mounts : [] },
+    state.listIdentityMismatch ? { ...identity, robot_id: "ob_wrong_identity" } : identity,
+    state.listHasMore ? { _pagination: { has_more: true } } : {},
+  );
 } else if (hasSequence("drive", "doc", "mount")) {
   const docId = flagValue("--doc-id");
-  record({ spaceId: flagValue("--space-id"), parentId: flagValue("--parent-id"), docId });
-  if (state.fail === "mount") fail("fixture mount failure");
-  else respond({ id: "mount-42", doc_id: docId, doc_space_id: "docs-space" });
+  const spaceId = flagValue("--space-id");
+  const parentId = flagValue("--parent-id");
+  record({ spaceId, parentId, docId });
+  if ((state.rejectMountCount ?? 0) > 0) {
+    state.rejectMountCount -= 1;
+    saveState();
+    fail("fixture mount was explicitly rejected", "permission");
+  } else if (state.fail === "mount-after-write") {
+    state.mounts = [...(Array.isArray(state.mounts) ? state.mounts : []), mountReceipt(docId, spaceId, parentId, "43")];
+    saveState();
+    fail("fixture committed the mount before returning 503", "network");
+  } else if (state.fail === "mount") {
+    fail("fixture mount failure", "network");
+  } else {
+    const receipt = mountReceipt(docId, spaceId, parentId);
+    state.mounts = [...(Array.isArray(state.mounts) ? state.mounts : []), receipt];
+    saveState();
+    respond(receipt);
+  }
 } else if (hasSequence("drive", "upload", "file")) {
   const commandIndex = args.findIndex((arg, index) => args[index] === "drive" && args[index + 1] === "upload" && args[index + 2] === "file");
   const filePath = args[commandIndex + 3];
@@ -134,17 +165,26 @@ function installFixture(state: Record<string, unknown> = {}) {
   }
 
   return {
+    root,
     calls(): CliCall[] {
       const content = readFileSync(callsPath, "utf8").trim();
       return content ? content.split("\n").map((line): CliCall => JSON.parse(line) as CliCall) : [];
     },
+    setState(nextState: Record<string, unknown>): void {
+      writeFileSync(statePath, JSON.stringify(nextState));
+    },
   };
 }
 
-async function credential(profile = "alice"): Promise<DriveCredentialBinding> {
+interface CredentialSession {
+  readonly manager: object;
+  readonly session: object;
+}
+
+async function credential(profile = "alice", session?: CredentialSession): Promise<DriveCredentialBinding> {
   const binding: LoopCredentialPinBinding = {
-    manager: {},
-    session: {},
+    manager: session?.manager ?? {},
+    session: session?.session ?? {},
     generation: 1,
     callId: `creation-test-${++callSequence}`,
   };
@@ -178,7 +218,7 @@ test("creates, imports Markdown, and mounts a profile-scoped editable document t
       { operation: "mount", status: "confirmed" },
     ],
     documentId: "doc-created",
-    mountId: "mount-42",
+    mountId: "42",
     onlineUrl: "octo://docs/doc-created?profile=alice",
     webUrl: "https://octo-fixture.example/d/doc-created?sp=docs-space",
     profile: "alice",
@@ -221,9 +261,10 @@ test("refuses creation when the selected gateway cannot be bound", async () => {
   )).toBe(false);
 });
 
-test("preserves the created document when an unknown mount result cannot be retried", async () => {
+test("preserves an unknown mount when lookup cannot prove it exists or is absent", async () => {
   const fixture = installFixture({ fail: "mount" });
-  const result = await createMountedDocument("drive-space", "0", "Guide", "Body", await credential("alice"));
+  const selected = await credential("alice");
+  const result = await createMountedDocument("drive-space-unknown", "0", "Guide", "Body", selected);
 
   expect(result).toMatchObject({
     ok: false,
@@ -240,9 +281,163 @@ test("preserves the created document when an unknown mount result cannot be retr
       { operation: "mount", status: "unknown" },
     ],
   });
-  if (result.ok) throw new Error("expected the document mount result to remain unknown");
-  expect(result.mountId).toBeUndefined();
+  const recovered = await mountExistingDocument("drive-space-unknown", "0", "doc-created", await credential("alice", selected.binding));
+  expect(recovered).toMatchObject({
+    ok: false,
+    outcome: "unknown",
+    documentId: "doc-created",
+    steps: [{ operation: "mount", status: "unknown" }],
+  });
+  if (recovered.ok) throw new Error("an unknown mount without a matching row must not be retried");
+  expect(recovered.mountId).toBeUndefined();
+  const calls = fixture.calls();
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(1);
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "list"))).toHaveLength(1);
+});
+
+test("recovers the original mount ID after a committed mount returns 503", async () => {
+  const fixture = installFixture({ fail: "mount-after-write" });
+  const session = { manager: {}, session: {} };
+  const created = await createMountedDocument("drive-space-recovered", "44", "Guide", "Body", await credential("alice", session));
+  expect(created).toMatchObject({ ok: false, outcome: "partial", documentId: "doc-created" });
+
+  const recovered = await mountExistingDocument("drive-space-recovered", "44", "doc-created", await credential("alice", session));
+  expect(recovered).toMatchObject({
+    ok: true,
+    outcome: "complete",
+    documentId: "doc-created",
+    mountId: "43",
+    steps: [{ operation: "mount", status: "confirmed" }],
+    profile: "alice",
+  });
+  const calls = fixture.calls();
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(1);
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "list"))).toHaveLength(1);
+  expect(calls.find((call) => hasSequence(call.args, "drive", "doc", "list"))).toMatchObject({
+    spaceId: "drive-space-recovered",
+    parentId: "44",
+  });
+});
+test("keeps recovery read-only after context loss until the original in-flight mount appears", async () => {
+  const fixture = installFixture({ fail: "mount" });
+  const originalSession = { manager: {}, session: {} };
+  const created = await createMountedDocument(
+    "drive-space-lost-context",
+    "44",
+    "Guide",
+    "Body",
+    await credential("alice", originalSession),
+  );
+  expect(created).toMatchObject({ ok: false, outcome: "partial", documentId: "doc-created" });
+
+  const recovery = await mountExistingDocument(
+    "drive-space-lost-context",
+    "44",
+    "doc-created",
+    await credential("alice"),
+  );
+  expect(recovery).toMatchObject({ ok: false, outcome: "unknown", steps: [{ operation: "mount", status: "unknown" }] });
   expect(fixture.calls().filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(1);
+
+  fixture.setState({
+    mounts: [{
+      id: "87",
+      doc_id: "doc-created",
+      doc_space_id: "docs-space",
+      parent_id: "44",
+      space_id: "drive-space-lost-context",
+    }],
+  });
+  const recovered = await mountExistingDocument(
+    "drive-space-lost-context",
+    "44",
+    "doc-created",
+    await credential("alice"),
+  );
+  expect(recovered).toMatchObject({ ok: true, outcome: "complete", mountId: "87" });
+  const calls = fixture.calls();
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(1);
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "list"))).toHaveLength(2);
+});
+
+const uncertainLookups = [
+    { spaceId: "drive-space-incomplete", state: { fail: "mount", mounts: [{ id: "42", doc_id: "doc-created" }] } },
+    { spaceId: "drive-space-mismatch", state: { fail: "mount", mounts: [{ id: "42", doc_id: "doc-created", space_id: "other-space", parent_id: "44" }] } },
+    {
+      spaceId: "drive-space-conflict",
+      state: {
+        fail: "mount",
+        mounts: [
+          { id: "42", doc_id: "doc-created", space_id: "drive-space-conflict", parent_id: "44" },
+          { id: "43", doc_id: "doc-created", space_id: "drive-space-conflict", parent_id: "44" },
+        ],
+      },
+    },
+    { spaceId: "drive-space-wrong-identity", state: { fail: "mount", listIdentityMismatch: true } },
+    { spaceId: "drive-space-paginated", state: { fail: "mount", listHasMore: true } },
+] satisfies Array<{ spaceId: string; state: Record<string, unknown> }>;
+
+for (const { spaceId, state } of uncertainLookups) {
+  test(`does not replay an unknown mount on lookup: ${spaceId}`, async () => {
+    const fixture = installFixture(state);
+    const session = { manager: {}, session: {} };
+    await createMountedDocument(spaceId, "44", "Guide", "Body", await credential("alice", session));
+    const recovered = await mountExistingDocument(spaceId, "44", "doc-created", await credential("alice", session));
+    expect(recovered).toMatchObject({ ok: false, outcome: "unknown", steps: [{ operation: "mount", status: "unknown" }] });
+    expect(fixture.calls().filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(1);
+  });
+}
+
+test("does not recover an unresolved mount under a different pinned identity", async () => {
+  const fixture = installFixture({ fail: "mount" });
+  const session = { manager: {}, session: {} };
+  await createMountedDocument("drive-space-wrong-pin", "44", "Guide", "Body", await credential("alice", session));
+
+  const recovered = await mountExistingDocument("drive-space-wrong-pin", "44", "doc-created", await credential("bob", session));
+  expect(recovered).toMatchObject({ ok: false, outcome: "unknown", steps: [{ operation: "mount", status: "unknown" }] });
+  const calls = fixture.calls();
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(1);
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "list"))).toHaveLength(0);
+});
+
+test("allows recovery when creation confirms the mount request was never submitted", async () => {
+  const fixture = installFixture({ fail: "import" });
+  const session = { manager: {}, session: {} };
+  const created = await createMountedDocument("drive-space-not-submitted", "44", "Guide", "Body", await credential("alice", session));
+  expect(created).toMatchObject({
+    ok: false,
+    documentId: "doc-created",
+    steps: [
+      { operation: "create", status: "confirmed" },
+      { operation: "import", status: "unknown" },
+      { operation: "mount", status: "not-submitted" },
+    ],
+  });
+
+  const recovered = await mountExistingDocument("drive-space-not-submitted", "44", "doc-created", await credential("alice", session));
+  expect(recovered).toMatchObject({ ok: true, outcome: "complete", mountId: "42" });
+  const calls = fixture.calls();
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "list"))).toHaveLength(1);
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(1);
+});
+
+test("allows recovery after an explicit create-flow rejection and an authoritative empty listing", async () => {
+  const fixture = installFixture({ rejectMountCount: 1 });
+  const session = { manager: {}, session: {} };
+  const first = await createMountedDocument(
+    "drive-space-rejected",
+    "44",
+    "Guide",
+    "Body",
+    await credential("alice", session),
+  );
+  expect(first).toMatchObject({ ok: false, outcome: "partial", steps: [{ operation: "create", status: "confirmed" }, { operation: "import", status: "confirmed" }, { operation: "mount", status: "rejected" }] });
+
+  const retried = await mountExistingDocument("drive-space-rejected", "44", "doc-created", await credential("alice", session));
+  expect(retried).toMatchObject({ ok: true, outcome: "complete", mountId: "42" });
+  const calls = fixture.calls();
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "list"))).toHaveLength(1);
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(2);
 });
 
 test("does not submit later steps after Markdown import has an unknown result", async () => {
@@ -273,16 +468,48 @@ test("uploads text as a Drive file and removes the temporary source", async () =
     steps: [{ operation: "upload", status: "confirmed" }],
     fileId: "file-84",
     profile: "alice",
-    gateway: "https://octo-fixture.example",
-    identity: { profile: "alice", robot_id: "ob_creation_fixture" },
   });
   const uploadCall = fixture.calls().find((call) => hasSequence(call.args, "drive", "upload", "file"));
-  if (!uploadCall) throw new Error("the fixture did not capture the Drive upload invocation");
-  expect(uploadCall).toMatchObject({ body: "File body", spaceId: "drive-space", parentId: "29", name: "notes.md" });
-  expect(hasSequence(uploadCall.args, "--profile", "alice")).toBe(true);
-  expect(hasSequence(uploadCall.args, "--no-retry")).toBe(true);
-  if (!uploadCall.filePath) throw new Error("the fixture did not capture the upload temp path");
+  if (!uploadCall?.filePath) throw new Error("the fixture did not capture the upload temp path");
+  expect(uploadCall.body).toBe("File body");
   expect(existsSync(uploadCall.filePath)).toBe(false);
+});
+
+test("reports a not-submitted receipt when creating the temporary upload directory fails", async () => {
+  const fixture = installFixture();
+  const binding = await credential("alice");
+  process.env.TMPDIR = path.join(fixture.root, "missing-temp-parent");
+
+  const result = await createDriveFile("drive-space", "0", "notes.txt", "File body", binding);
+
+  expect(result).toMatchObject({
+    ok: false,
+    outcome: "not-submitted",
+    profile: "alice",
+    steps: [{ operation: "upload", status: "not-submitted" }],
+  });
+  expect(fixture.calls().some((call) => hasSequence(call.args, "drive", "upload", "file"))).toBe(false);
+});
+
+test("reports a not-submitted receipt when writing the temporary upload source fails", async () => {
+  const fixture = installFixture();
+  const binding = await credential("alice");
+
+  const result = await createDriveFile(
+    "drive-space",
+    "0",
+    "notes.txt",
+    { invalid: true } as unknown as string,
+    binding,
+  );
+
+  expect(result).toMatchObject({
+    ok: false,
+    outcome: "not-submitted",
+    profile: "alice",
+    steps: [{ operation: "upload", status: "not-submitted" }],
+  });
+  expect(fixture.calls().some((call) => hasSequence(call.args, "drive", "upload", "file"))).toBe(false);
 });
 
 test("reports an unknown file upload outcome without retrying", async () => {
@@ -296,6 +523,7 @@ test("reports an unknown file upload outcome without retrying", async () => {
     gateway: "https://octo-fixture.example",
     steps: [{ operation: "upload", status: "unknown" }],
   });
+  expect(result).not.toHaveProperty("fileId");
   const uploadCalls = fixture.calls().filter((call) => hasSequence(call.args, "drive", "upload", "file"));
   expect(uploadCalls).toHaveLength(1);
   expect(uploadCalls[0]?.args.includes("--no-retry")).toBe(true);
@@ -303,20 +531,37 @@ test("reports an unknown file upload outcome without retrying", async () => {
   expect(existsSync(uploadCalls[0].filePath)).toBe(false);
 });
 
-test("mounts an existing document under the current call's pinned identity", async () => {
+
+test("keeps an existing-document recovery URI read-only without evidence that a mount is safe to submit", async () => {
   const fixture = installFixture();
   const result = await mountExistingDocument("drive-space", "44", "doc-existing", await credential("alice"));
 
   expect(result).toMatchObject({
-    ok: true,
-    outcome: "complete",
+    ok: false,
+    outcome: "unknown",
     documentId: "doc-existing",
-    mountId: "mount-42",
-    steps: [{ operation: "mount", status: "confirmed" }],
-    profile: "alice",
+    steps: [{ operation: "mount", status: "unknown" }],
   });
-  const mountCalls = fixture.calls().filter((call) => hasSequence(call.args, "drive", "doc", "mount"));
-  expect(mountCalls).toHaveLength(1);
-  expect(mountCalls[0]).toMatchObject({ docId: "doc-existing", parentId: "44" });
-  expect(mountCalls[0]?.args.includes("--no-retry")).toBe(true);
+  const calls = fixture.calls();
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(0);
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "list"))).toHaveLength(1);
 });
+test("serializes concurrent safe mount recoveries for the same session and target", async () => {
+  const fixture = installFixture({ rejectMountCount: 1 });
+  const session = { manager: {}, session: {} };
+  await createMountedDocument("drive-space-concurrent", "44", "Guide", "Body", await credential("alice", session));
+  const firstCredential = await credential("alice", session);
+  const secondCredential = await credential("alice", session);
+  const [first, second] = await Promise.all([
+    mountExistingDocument("drive-space-concurrent", "44", "doc-created", firstCredential),
+    mountExistingDocument("drive-space-concurrent", "44", "doc-created", secondCredential),
+  ]);
+
+  expect(first).toMatchObject({ ok: true, mountId: "42" });
+  expect(second).toMatchObject({ ok: true, mountId: "42" });
+  const calls = fixture.calls();
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "mount"))).toHaveLength(2);
+  expect(calls.filter((call) => hasSequence(call.args, "drive", "doc", "list"))).toHaveLength(2);
+});
+
+

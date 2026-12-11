@@ -184,7 +184,6 @@ function classifySinglePath(raw: string): OctoSearchPathClassification {
     }
     if (segments[0] === "spaces" && segments.length === 2) {
       if (parsedProfile.error) return unsupported(parsedProfile.error);
-      if (!segments[1]) return unsupported("Drive space search requires a space ID");
       return { kind: "supported", scope: { kind: "drive", spaceId: segments[1], ...profileFields, explicitProfile } };
     }
     if (segments[0] === "files" && (segments.length === 2 || segments.length === 3 && segments[2] === "content")) {
@@ -1583,7 +1582,7 @@ async function runGrep(
   const matchesByResource = new Map<string, { candidate: OctoSearchCandidate; readPath: string; rows: MatchRow[] }>();
   let candidatesRead = 0;
   let readFailures = 0;
-  let regexLimited = false;
+  let incompleteMatches = false;
   let timedOut = false;
   let processedCandidates = 0;
   const eligible = backend.candidates.slice(0, MAX_CANDIDATES);
@@ -1638,7 +1637,10 @@ async function runGrep(
         continue;
       }
       candidatesRead++;
-      if (!body.complete) warnings.push(`候选 '${candidate.uri}' 的正文读取不完整；仅报告真实读取片段中的匹配。`);
+      if (!body.complete) {
+        incompleteMatches = true;
+        warnings.push(`候选 '${candidate.uri}' 的正文读取不完整；仅报告真实读取片段中的匹配。`);
+      }
       let nativeMatches: Awaited<ReturnType<typeof grepSegments>>;
       try {
         nativeMatches = await grepSegments(pattern, params.case !== false, body.segments, scratch, signal);
@@ -1658,7 +1660,7 @@ async function runGrep(
         timedOut ||= !operation.signal.aborted;
         break;
       }
-      regexLimited ||= nativeMatches.incomplete;
+      incompleteMatches ||= nativeMatches.incomplete;
       if (nativeMatches.boundaryLimited) {
         warnings.push(`候选 '${candidate.uri}' 的正文分段边界无法验证；未报告依赖文件或行边界的正则命中。`);
       } else if (nativeMatches.incomplete) {
@@ -1722,7 +1724,7 @@ async function runGrep(
     matchingResources: hitFiles.length,
     matches: page.reduce((total, entry) => total + entry.rows.length, 0),
     skip,
-    truncated: timedOut || processedCandidates < eligible.length || regexLimited || readFailures > 0 || backend.warnings.length > 0 || backend.candidates.length > MAX_CANDIDATES || hitFiles.length > page.length + skipped,
+    truncated: timedOut || processedCandidates < eligible.length || incompleteMatches || readFailures > 0 || backend.warnings.length > 0 || backend.candidates.length > MAX_CANDIDATES || hitFiles.length > page.length + skipped,
     files: page.map(entry => entry.candidate.uri),
     fileMatches: page.map(entry => ({ path: entry.candidate.uri, count: entry.rows.length })),
     matchesByFile: page.map(entry => ({

@@ -7,6 +7,7 @@ import {
   runLoopCliWithCredentialPin,
   sameLoopIdentity,
   type LoopCredentialPinRunResult,
+  type LoopIdentity,
 } from "./loop-backend.ts";
 
 const SAFE_IDENTITY_FIELDS = ["type", "profile", "robot_id", "robot_id_claimed", "bot_kind", "source"] as const;
@@ -23,7 +24,7 @@ export interface CreateDocumentIdentity {
 
 export type CreateOperation = "create" | "import" | "mount" | "upload";
 export type CreateStepStatus = "confirmed" | "confirmed-unverified" | "rejected" | "unknown" | "not-submitted";
-export type CreateOutcome = "complete" | "rejected" | "unknown" | "partial";
+export type CreateOutcome = "complete" | "rejected" | "unknown" | "partial" | "not-submitted";
 
 export interface CreateOperationStep {
   readonly operation: CreateOperation;
@@ -35,6 +36,46 @@ interface CreationScope {
   readonly identity: CreateDocumentIdentity;
   readonly profile: string | null;
   readonly gateway: string | null;
+}
+
+interface PendingDriveMount {
+  readonly status: "unknown" | "retryable";
+  readonly identity: LoopIdentity;
+  readonly profile: string | null;
+  readonly gateway: string;
+}
+
+type DriveMountLookup =
+  | { readonly status: "found"; readonly mountId: string; readonly documentSpaceId?: string }
+  | { readonly status: "absent" }
+  | { readonly status: "conflict"; readonly diagnostic: string };
+
+// Keep ambiguous mount POST outcomes across later writes in the same native session.
+// An empty listing cannot prove that an unknown request is no longer in flight.
+const pendingDriveMounts = new WeakMap<object, Map<string, PendingDriveMount>>();
+// Serialize preflight and POST so concurrent calls cannot both mount after empty reads.
+const driveMountLocks = new WeakMap<object, Map<string, Promise<void>>>();
+
+async function withDriveMountLock<T>(
+  session: object,
+  key: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  let locks = driveMountLocks.get(session);
+  if (!locks) {
+    locks = new Map();
+    driveMountLocks.set(session, locks);
+  }
+  const previous = locks.get(key);
+  const { promise: lock, resolve: release } = Promise.withResolvers<void>();
+  locks.set(key, lock);
+  if (previous) await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (locks.get(key) === lock) locks.delete(key);
+  }
 }
 
 interface CreateMountedDocumentFailure extends CreationScope {
@@ -209,6 +250,140 @@ function dataString(value: unknown, field: string): string | undefined {
   return value[field] as string;
 }
 
+function canonicalDriveParentId(value: string): string {
+  if (!/^\d+$/.test(value)) throw new Error("Drive parent ID must be a decimal integer");
+  return BigInt(value).toString();
+}
+
+function driveMountTargetKey(spaceId: string, parentId: string, documentId: string): string {
+  return JSON.stringify([spaceId, /^\d+$/.test(parentId) ? BigInt(parentId).toString() : parentId, documentId]);
+}
+
+
+function pendingMountsFor(credential: DriveCredentialBinding): Map<string, PendingDriveMount> {
+  let pending = pendingDriveMounts.get(credential.binding.session);
+  if (!pending) {
+    pending = new Map();
+    pendingDriveMounts.set(credential.binding.session, pending);
+  }
+  return pending;
+}
+
+function rememberPendingMount(
+  credential: DriveCredentialBinding,
+  scope: MutableCreationScope,
+  spaceId: string,
+  parentId: string,
+  documentId: string,
+  status: PendingDriveMount["status"] = "unknown",
+): void {
+  pendingMountsFor(credential).set(driveMountTargetKey(spaceId, parentId, documentId), {
+    status,
+    identity: credential.pin.identity,
+    profile: scope.profile,
+    gateway: scope.gateway ?? "",
+  });
+}
+
+function clearPendingMount(
+  credential: DriveCredentialBinding,
+  spaceId: string,
+  parentId: string,
+  documentId: string,
+): void {
+  pendingDriveMounts.get(credential.binding.session)?.delete(driveMountTargetKey(spaceId, parentId, documentId));
+}
+
+function pendingMountMatches(
+  pending: PendingDriveMount,
+  credential: DriveCredentialBinding,
+  scope: MutableCreationScope,
+): boolean {
+  return pending.profile === scope.profile &&
+    pending.gateway === scope.gateway &&
+    sameLoopIdentity(pending.identity, credential.pin.identity);
+}
+
+function lookupDriveMount(
+  value: unknown,
+  spaceId: string,
+  parentId: string,
+  documentId: string,
+): DriveMountLookup {
+  const data = requireRecord(value, "Drive document listing");
+  if (!Array.isArray(data.docs)) throw new Error("octo-cli returned an incomplete Drive document listing");
+  const expectedParentId = canonicalDriveParentId(parentId);
+  const matches: Array<{ mountId: string; documentSpaceId?: string }> = [];
+  for (const item of data.docs) {
+    const row = requireRecord(item, "Drive document listing entry");
+    const rowDocumentId = requireString(row.doc_id, "document ID in Drive listing");
+    if (rowDocumentId !== documentId) continue;
+    const rowSpaceId = requireString(row.space_id, "Drive space ID in Drive listing");
+    const rowParentId = requireString(row.parent_id, "Drive parent ID in Drive listing");
+    const mountId = requireString(row.id, "Drive mount ID in listing");
+    const normalizedRowParentId = canonicalDriveParentId(rowParentId);
+    if (rowSpaceId !== spaceId || normalizedRowParentId !== expectedParentId) {
+      return { status: "conflict", diagnostic: "Drive listing returned the document under a different space or folder." };
+    }
+    if (!/^\d+$/.test(mountId)) throw new Error("octo-cli returned an invalid Drive mount ID in the listing");
+    const documentSpaceId = typeof row.doc_space_id === "string" && row.doc_space_id.length > 0
+      ? row.doc_space_id
+      : undefined;
+    matches.push({ mountId, ...(documentSpaceId ? { documentSpaceId } : {}) });
+  }
+  if (matches.length > 1) {
+    return { status: "conflict", diagnostic: "Drive listing returned multiple mounts for the same document and target." };
+  }
+  return matches[0] ? { status: "found", ...matches[0] } : { status: "absent" };
+}
+
+function verifiedMountReceipt(
+  value: unknown,
+  spaceId: string,
+  parentId: string,
+  documentId: string,
+): { mountId: string; documentSpaceId?: string } {
+  const data = requireRecord(value, "document mount receipt");
+  const mountId = requireString(data.id, "document mount id");
+  const rowDocumentId = requireString(data.doc_id, "document ID in mount receipt");
+  const rowSpaceId = requireString(data.space_id, "Drive space ID in mount receipt");
+  const rowParentId = requireString(data.parent_id, "Drive parent ID in mount receipt");
+  if (!/^\d+$/.test(mountId)) throw new Error("octo-cli returned an invalid Drive mount ID");
+  if (rowDocumentId !== documentId) throw new Error(`octo-cli mounted document ${rowDocumentId} instead of ${documentId}`);
+  if (rowSpaceId !== spaceId || canonicalDriveParentId(rowParentId) !== canonicalDriveParentId(parentId)) {
+    throw new Error("octo-cli mounted the document into a different Drive space or folder");
+  }
+  const documentSpaceId = typeof data.doc_space_id === "string" && data.doc_space_id.length > 0
+    ? data.doc_space_id
+    : undefined;
+  return { mountId, ...(documentSpaceId ? { documentSpaceId } : {}) };
+}
+
+function mountSuccess(
+  scope: MutableCreationScope,
+  documentId: string,
+  mountId: string,
+  documentSpaceId?: string,
+  warning?: string,
+): MountExistingDocumentResult {
+  const resolvedWarning = warning ?? gatewayWarning(scope.gateway, documentSpaceId);
+  const onlineUrl = nativeDocumentUrl(documentId, scope.profile);
+  const webUrl = browserDocumentUrl(scope.gateway, documentId, documentSpaceId);
+  return {
+    ok: true,
+    outcome: "complete",
+    steps: [{ operation: "mount", status: "confirmed" }],
+    documentId,
+    mountId,
+    onlineUrl,
+    identity: scope.identity,
+    profile: scope.profile,
+    gateway: scope.gateway,
+    ...(webUrl ? { webUrl } : {}),
+    ...(resolvedWarning ? { warning: resolvedWarning } : {}),
+  };
+}
+
 async function runBoundMutation(
   args: string[],
   credential: DriveCredentialBinding,
@@ -221,7 +396,7 @@ async function runBoundMutation(
     !sameLoopIdentity(result.identity, credential.pin.identity)
   ) {
     throw new LoopCredentialPinConfirmedResponseError(
-      "The creation response did not match the pinned profile, gateway, and identity.",
+      "The Octo CLI response did not match the pinned profile, gateway, and identity.",
       { data: result.envelope.data },
     );
   }
@@ -309,7 +484,7 @@ function uploadedFileFailure(
 ): CreateDriveFileFailure {
   return {
     ok: false,
-    outcome: status === "rejected" ? "rejected" : "unknown",
+    outcome: status === "not-submitted" ? "not-submitted" : status === "rejected" ? "rejected" : "unknown",
     error: `Drive file upload failed: ${safeError(error)}`,
     steps: [{ operation: "upload", status, diagnostic: safeError(error) }],
     identity: scope.identity,
@@ -342,6 +517,7 @@ export async function createMountedDocument(
     const receipt = confirmedData(error);
     documentId = dataString(receipt, "docId");
     documentSpaceId = dataString(receipt, "spaceId");
+    if (documentId) rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     return documentFailure(scope, "Document creation failed", error, "create", [], DOCUMENT_OPERATIONS.slice(1), documentId, undefined, documentSpaceId);
   }
 
@@ -350,6 +526,7 @@ export async function createMountedDocument(
     documentId = requireString(data.docId, "created document id");
     if (typeof data.spaceId === "string" && data.spaceId.length > 0) documentSpaceId = data.spaceId;
   } catch (error) {
+    if (documentId) rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     return documentFailure(
       scope,
       "Document creation was accepted but its receipt could not be verified",
@@ -365,6 +542,7 @@ export async function createMountedDocument(
   }
   const createdStep: CreateOperationStep = { operation: "create", status: "confirmed" };
   if (!documentSpaceId) {
+    rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     return partialDocumentResult(
       scope,
       "The document was created, but octo-cli returned no document Space id; later steps were not submitted.",
@@ -374,6 +552,7 @@ export async function createMountedDocument(
     );
   }
   if (created.cleanupFailed) {
+    rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     return partialDocumentResult(
       scope,
       "The document was created, but its private credential snapshot could not be removed; later steps were not submitted.",
@@ -403,6 +582,7 @@ export async function createMountedDocument(
     const diagnostic = markdownFileCleanupError
       ? new Error(`${safeError(error)}; temporary Markdown cleanup failed: ${safeError(markdownFileCleanupError)}`, { cause: error })
       : error;
+    rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     return documentFailure(
       scope,
       "Markdown body import failed for the created document",
@@ -418,6 +598,7 @@ export async function createMountedDocument(
 
   const importedStep: CreateOperationStep = { operation: "import", status: "confirmed" };
   if (importResult.cleanupFailed || markdownFileCleanupError) {
+    rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     const cleanupDetail = importResult.cleanupFailed
       ? "the private credential snapshot could not be removed"
       : `the temporary Markdown file could not be removed: ${safeError(markdownFileCleanupError)}`;
@@ -433,6 +614,7 @@ export async function createMountedDocument(
 
   let mounted: LoopCredentialPinRunResult;
   let mountId: string | undefined;
+  rememberPendingMount(credential, scope, spaceId, parentId, documentId);
   try {
     mounted = await runBoundMutation(
       ["drive", "doc", "mount", "--space-id", spaceId, "--parent-id", parentId, "--doc-id", documentId],
@@ -440,6 +622,9 @@ export async function createMountedDocument(
       signal,
     );
   } catch (error) {
+    if (creationStatus(error) === "rejected") {
+      rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
+    }
     mountId = dataString(confirmedData(error), "id");
     return documentFailure(
       scope,
@@ -455,7 +640,12 @@ export async function createMountedDocument(
   }
 
   try {
-    mountId = requireString(requireRecord(mounted.envelope.data, "document mount receipt").id, "document mount id");
+    const receipt = verifiedMountReceipt(mounted.envelope.data, spaceId, parentId, documentId);
+    mountId = receipt.mountId;
+    if (receipt.documentSpaceId && documentSpaceId && receipt.documentSpaceId !== documentSpaceId) {
+      throw new Error("octo-cli returned a mount for a different Octo document Space");
+    }
+    documentSpaceId = receipt.documentSpaceId ?? documentSpaceId;
   } catch (error) {
     return documentFailure(
       scope,
@@ -470,6 +660,7 @@ export async function createMountedDocument(
       "confirmed-unverified",
     );
   }
+  clearPendingMount(credential, spaceId, parentId, documentId);
 
   const onlineUrl = nativeDocumentUrl(documentId, scope.profile);
   const webUrl = browserDocumentUrl(scope.gateway, documentId, documentSpaceId);
@@ -491,7 +682,8 @@ export async function createMountedDocument(
   };
 }
 
-/** Mount an existing online document into Drive without creating or importing it. */
+/** Recover a Drive mount for an existing online document without recreating it. */
+
 export async function mountExistingDocument(
   spaceId: string,
   parentId: string,
@@ -499,10 +691,152 @@ export async function mountExistingDocument(
   credential: DriveCredentialBinding,
   signal?: AbortSignal,
 ): Promise<MountExistingDocumentResult> {
+  const targetKey = driveMountTargetKey(spaceId, parentId, documentId);
+  return withDriveMountLock(credential.binding.session, targetKey, () =>
+    mountExistingDocumentUnlocked(spaceId, parentId, documentId, credential, signal)
+  );
+}
+async function mountExistingDocumentUnlocked(
+  spaceId: string,
+  parentId: string,
+  documentId: string,
+  credential: DriveCredentialBinding,
+  signal?: AbortSignal,
+): Promise<MountExistingDocumentResult> {
   const scope = creationScope(credential);
+  const targetKey = driveMountTargetKey(spaceId, parentId, documentId);
+  const pending = pendingDriveMounts.get(credential.binding.session)?.get(targetKey);
+  if (pending && !pendingMountMatches(pending, credential, scope)) {
+    return documentFailure(
+      scope,
+      "Drive mount recovery refused a different pinned scope",
+      new Error("The unresolved mount belongs to another identity, profile, or gateway."),
+      "mount",
+      [],
+      [],
+      documentId,
+      undefined,
+      undefined,
+      "unknown",
+    );
+  }
+
+  let listing: LoopCredentialPinRunResult;
+  try {
+    listing = await runBoundMutation(
+      ["drive", "doc", "list", "--space-id", spaceId, "--parent-id", parentId],
+      credential,
+      signal,
+    );
+  } catch (error) {
+    return documentFailure(
+      scope,
+      "Drive mount recovery lookup failed",
+      error,
+      "mount",
+      [],
+      [],
+      documentId,
+      undefined,
+      undefined,
+      "unknown",
+    );
+  }
+  const pagination = listing.envelope._pagination;
+  if (pagination !== undefined && (!isRecord(pagination) || pagination.has_more !== false)) {
+    return documentFailure(
+      scope,
+      "Drive mount recovery lookup was incomplete",
+      new Error("The Drive document listing did not confirm that all pages were read."),
+      "mount",
+      [],
+      [],
+      documentId,
+      undefined,
+      undefined,
+      "unknown",
+    );
+  }
+
+
+  let lookup: DriveMountLookup;
+  try {
+    lookup = lookupDriveMount(listing.envelope.data, spaceId, parentId, documentId);
+  } catch (error) {
+    return documentFailure(
+      scope,
+      "Drive mount recovery lookup was incomplete",
+      error,
+      "mount",
+      [],
+      [],
+      documentId,
+      undefined,
+      undefined,
+      "unknown",
+    );
+  }
+  if (lookup.status === "found") {
+    clearPendingMount(credential, spaceId, parentId, documentId);
+    return mountSuccess(
+      scope,
+      documentId,
+      lookup.mountId,
+      lookup.documentSpaceId,
+      listing.cleanupFailed
+        ? "The document is mounted, but its private credential snapshot could not be removed."
+        : undefined,
+    );
+  }
+  if (lookup.status === "conflict") {
+    return documentFailure(
+      scope,
+      "Drive mount recovery lookup conflicted",
+      new Error(lookup.diagnostic),
+      "mount",
+      [],
+      [],
+      documentId,
+      undefined,
+      undefined,
+      "unknown",
+    );
+  }
+  if (pending?.status !== "retryable") {
+    return documentFailure(
+      scope,
+      "Drive mount recovery remains unresolved",
+      new Error(
+        pending
+          ? "The earlier request may still be in flight."
+          : "No prior evidence confirms that this recovery is safe to submit.",
+      ),
+      "mount",
+      [],
+      [],
+      documentId,
+      undefined,
+      undefined,
+      "unknown",
+    );
+  }
+  if (listing.cleanupFailed) {
+    return documentFailure(
+      scope,
+      "Drive mount recovery could not safely continue",
+      new Error("The private credential snapshot for the lookup could not be removed; no mount was submitted."),
+      "mount",
+      [],
+      [],
+      documentId,
+      undefined,
+      undefined,
+      "unknown",
+    );
+  }
+
   let mounted: LoopCredentialPinRunResult;
-  let mountId: string | undefined;
-  let documentSpaceId: string | undefined;
+  rememberPendingMount(credential, scope, spaceId, parentId, documentId);
   try {
     mounted = await runBoundMutation(
       ["drive", "doc", "mount", "--space-id", spaceId, "--parent-id", parentId, "--doc-id", documentId],
@@ -510,22 +844,26 @@ export async function mountExistingDocument(
       signal,
     );
   } catch (error) {
+    if (creationStatus(error) === "rejected") {
+      rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
+    }
     const receipt = confirmedData(error);
-    mountId = dataString(receipt, "id");
-    documentSpaceId = dataString(receipt, "doc_space_id");
-    return documentFailure(scope, "Drive mount failed for the existing document", error, "mount", [], [], documentId, mountId, documentSpaceId);
+    return documentFailure(
+      scope,
+      "Drive mount failed for the existing document",
+      error,
+      "mount",
+      [],
+      [],
+      documentId,
+      dataString(receipt, "id"),
+      dataString(receipt, "doc_space_id"),
+    );
   }
 
-  let data: Record<string, unknown>;
+  let receipt: { mountId: string; documentSpaceId?: string };
   try {
-    data = requireRecord(mounted.envelope.data, "document mount receipt");
-    mountId = requireString(data.id, "document mount id");
-    if (typeof data.doc_id === "string" && data.doc_id !== documentId) {
-      throw new Error(`octo-cli mounted document ${data.doc_id} instead of ${documentId}`);
-    }
-    if (typeof data.doc_space_id === "string" && data.doc_space_id.length > 0) {
-      documentSpaceId = data.doc_space_id;
-    }
+    receipt = verifiedMountReceipt(mounted.envelope.data, spaceId, parentId, documentId);
   } catch (error) {
     return documentFailure(
       scope,
@@ -535,30 +873,21 @@ export async function mountExistingDocument(
       [],
       [],
       documentId,
-      mountId,
-      documentSpaceId,
+      undefined,
+      undefined,
       "confirmed-unverified",
     );
   }
-
-  const onlineUrl = nativeDocumentUrl(documentId, scope.profile);
-  const webUrl = browserDocumentUrl(scope.gateway, documentId, documentSpaceId);
-  const warning = mounted.cleanupFailed
-    ? "The document was mounted, but its private credential snapshot could not be removed."
-    : gatewayWarning(scope.gateway, documentSpaceId);
-  return {
-    ok: true,
-    outcome: "complete",
-    steps: [{ operation: "mount", status: "confirmed" }],
+  clearPendingMount(credential, spaceId, parentId, documentId);
+  return mountSuccess(
+    scope,
     documentId,
-    mountId,
-    onlineUrl,
-    identity: scope.identity,
-    profile: scope.profile,
-    gateway: scope.gateway,
-    ...(webUrl ? { webUrl } : {}),
-    ...(warning ? { warning } : {}),
-  };
+    receipt.mountId,
+    receipt.documentSpaceId,
+    mounted.cleanupFailed
+      ? "The document was mounted, but its private credential snapshot could not be removed."
+      : undefined,
+  );
 }
 
 /** Upload UTF-8 text as a Drive file through Octo's supported upload workflow. */
@@ -572,6 +901,7 @@ export async function createDriveFile(
 ): Promise<CreateDriveFileResult> {
   const scope = creationScope(credential);
   let temporaryDirectoryPath: string | undefined;
+  let uploadStarted = false;
   let uploaded: LoopCredentialPinRunResult;
   try {
     temporaryDirectoryPath = temporaryDirectory("omp-octo-drive-");
@@ -579,6 +909,7 @@ export async function createDriveFile(
     const safeExtension = /^\.[A-Za-z0-9]{1,32}$/.test(extension) ? extension : ".txt";
     const filePath = temporaryFilePath(temporaryDirectoryPath, `content${safeExtension}`);
     writeFileSync(filePath, content, { encoding: "utf8", flag: "wx" });
+    uploadStarted = true;
     uploaded = await runBoundMutation(
       ["drive", "upload", "file", filePath, "--space-id", spaceId, "--parent-id", parentId, "--name", name],
       credential,
@@ -593,9 +924,8 @@ export async function createDriveFile(
       }
     }
     const fileId = dataString(confirmedData(error), "id");
-    return uploadedFileFailure(scope, error, creationStatus(error), fileId);
+    return uploadedFileFailure(scope, error, uploadStarted ? creationStatus(error) : "not-submitted", fileId);
   }
-
   let fileId: string | undefined;
   try {
     fileId = requireString(requireRecord(uploaded.envelope.data, "Drive file upload receipt").id, "uploaded Drive file id");

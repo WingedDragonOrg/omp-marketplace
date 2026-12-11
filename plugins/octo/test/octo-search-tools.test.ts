@@ -264,7 +264,7 @@ test("Octo grep accepts gitignore and preserves native file details for matches"
   }
 });
 
-test("Octo grep preserves the true EOF newline and refuses uncertain regex boundaries", async () => {
+test("Octo grep reports partial body coverage and preserves verified matches and boundaries", async () => {
   const run = async (pattern: string, text: string, totalLines: number) => {
     const lineCount = text.split("\n").length - Number(text.endsWith("\n"));
     const base = searchDependencies();
@@ -292,7 +292,7 @@ test("Octo grep preserves the true EOF newline and refuses uncertain regex bound
     return await execute.call(tool, `boundary-${pattern}`, {
       path: "octo://docs",
       pattern,
-    }) as { details?: { files?: unknown[]; warnings?: string[] } };
+    }) as { details?: { files?: unknown[]; warnings?: string[]; truncated?: boolean } };
   };
 
   const fullText = await run("foo\\nbar\\z", "foo\nbar\n", 2);
@@ -301,6 +301,10 @@ test("Octo grep preserves the true EOF newline and refuses uncertain regex bound
   const truncatedText = await run("bar\\n\\z", "foo\nbar\n", 3);
   expect(truncatedText.details?.files).toEqual([]);
   expect(truncatedText.details?.warnings?.some(warning => warning.includes("边界"))).toBe(true);
+
+  expect((await run("needle", "foo\nbar\n", 3)).details).toMatchObject({ files: [], truncated: true });
+  expect((await run("bar", "foo\nbar\n", 3)).details).toMatchObject({ files: ["octo://docs/doc-7"], truncated: true });
+  expect((await run("needle", "foo\nbar\n", 2)).details).toMatchObject({ files: [], truncated: false });
 });
 
 test("Octo candidate reads fail closed instead of falling back to a raw read tool", async () => {

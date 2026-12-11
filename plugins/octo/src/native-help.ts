@@ -17,7 +17,7 @@ const HELP_TEXT: Record<NativeHelpNamespace, string> = {
 - \`spaceId\` 中的特殊字符按 URI 路径段编码（例如 \`shared:abc\` 写作 \`shared%3Aabc\`）；文件夹 ID 使用十进制字符串，\`0\` 表示根目录。
 - 读取 \`octo://drive/files/<fileId>\` 获取节点元数据，读取 \`octo://drive/files/<fileId>/content\` 获取可呈现的文本正文。文件/blob 内容只读；二进制上传、下载使用 \`octo-cli drive\`，原生工具不删除节点。
 - 写入 \`octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>?profile=<name>\` 会创建文本 Drive 文件/blob，不会创建在线文档。
-- 写入 \`.../documents/<percent-encoded-title>\` 会创建 Markdown 在线文档；写入 \`.../html/<percent-encoded-title>\` 会创建并挂载 HTML 文档。使用 \`folders/0\` 创建到空间根目录。若创建成功但挂载失败，使用结果提供的文档 ID 与 \`.../mounts/<docId>\` 恢复挂载，不要重新创建。
+- \`.../documents/<percent-encoded-title>\` 会创建 Markdown 在线文档；写入 \`.../html/<percent-encoded-title>\` 会创建并挂载 HTML 文档。使用 \`folders/0\` 创建到空间根目录。若创建成功但挂载失败，使用结果提供的文档 ID 与 \`.../mounts/<docId>\` 恢复，不要重新创建；恢复先检查原挂载，只有已确认前次 mount 未提交或被明确拒绝且完整列表无匹配时才可重试。新 session 或丢失上下文时无此前状态证据，即使列表未命中也只读核对，不会提交 POST。
 - 重命名或移动先读取节点，再使用原生 hashline \`edit\` 的单一 Drive MV：
   \`\`\`text
   *** Begin Patch

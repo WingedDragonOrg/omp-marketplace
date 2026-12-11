@@ -3656,7 +3656,7 @@ async function prepareNativeWriteMutation(
         pin, binding, requestFingerprint, effectiveArgs, callerArgs, callerFingerprint,
         kind: "drive-mount",
         spaceId: drive.route.spaceId, parentId: drive.route.parentId, documentId: drive.route.documentId,
-        review: [`Mount existing document ${drive.route.documentId} in Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`, identityReview],
+        review: [`Check and safely recover the mount for document ${drive.route.documentId} in Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`, identityReview],
       };
     }
     if (drive.route.kind === "file") {
@@ -5020,10 +5020,16 @@ async function submitNativeMutation(
     runtime.assertCurrent(lease);
     const safeSummary = mutationResultSummary(result);
     const creationDetails = prepared.kind === "drive-document" ? confirmedDocumentCreationDetails(result) : "";
+    const driveFileNotSubmitted = prepared.kind === "drive-file" && isRecord(result) && result.outcome === "not-submitted";
+    const recoveryGuidance = complete
+      ? " Do not retry this confirmed mutation."
+      : driveFileNotSubmitted
+        ? " No remote Drive upload was submitted; fix the local source error and retry without checking the Drive target."
+        : " Do not retry an unknown or partial result; verify the target before any new request.";
     return {
       content: [{
         type: "text",
-        text: `${label} ${complete ? "confirmed complete" : "did not fully complete"}: ${JSON.stringify(safeSummary)}.${creationDetails} Resolved identity: ${JSON.stringify(identity)}.${complete ? " Do not retry this confirmed mutation." : " Do not retry an unknown or partial result; verify the target before any new request."}`,
+        text: `${label} ${complete ? "confirmed complete" : "did not fully complete"}: ${JSON.stringify(safeSummary)}.${creationDetails} Resolved identity: ${JSON.stringify(identity)}.${recoveryGuidance}`,
       }],
       details: {
         outcome: complete ? "confirmed" : safeMutationOutcome(result),

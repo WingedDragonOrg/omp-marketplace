@@ -34,7 +34,8 @@ function operationBlockText(value: unknown): string | undefined {
 
 test("real OMP creates mounted Docs and Drive files through localhost, then reads and edits the returned document", async () => {
   const documents = new Map<string, DocumentFixture>();
-  const requests: Array<{ method: string; path: string; body?: unknown; authorization?: string | null }> = [];
+  const mountedDocs: Array<Record<string, unknown>> = [];
+  const requests: Array<{ method: string; path: string; query?: string; body?: unknown; authorization?: string | null }> = [];
   let uploadedBytes = "";
   let importedMarkdown = "";
   const documentId = "d_native_created";
@@ -56,7 +57,7 @@ test("real OMP creates mounted Docs and Drive files through localhost, then read
           body = undefined;
         }
       }
-      requests.push({ method: request.method, path: url.pathname, body, authorization });
+      requests.push({ method: request.method, path: url.pathname, query: url.search, body, authorization });
 
       if (request.method === "POST" && url.pathname === "/v1/bot/docs") {
         if (!isRecord(body)) return Response.json({ error: "missing document create body" }, { status: 400 });
@@ -72,6 +73,15 @@ test("real OMP creates mounted Docs and Drive files through localhost, then read
         document.blocks = markdown.split(/\n\n/).map(block => block.replace(/\n/g, " "));
         return Response.json({ docId: documentId, imported: true });
       }
+      if (request.method === "GET" && url.pathname === "/v1/bot/drive/docs") {
+        const spaceId = url.searchParams.get("space_id");
+        const parentId = url.searchParams.get("parent_id") ?? "0";
+        return Response.json({
+          docs: mountedDocs.filter(entry =>
+            entry.space_id === spaceId && String(entry.parent_id) === parentId
+          ),
+        });
+      }
       if (request.method === "POST" && url.pathname === "/v1/bot/drive/docs") {
         if (!isRecord(body)) return Response.json({ error: "missing mount body" }, { status: 400 });
         const docId = stringField(body, "doc_id");
@@ -79,8 +89,23 @@ test("real OMP creates mounted Docs and Drive files through localhost, then read
         const parentId = body.parent_id;
         if (typeof parentId !== "number" && typeof parentId !== "string") return Response.json({ error: "invalid mount parent" }, { status: 400 });
         mountAttempt += 1;
-        if (mountAttempt === 1) return Response.json({ error: "fixture mount temporarily unavailable" }, { status: 503 });
-        return Response.json({ created_at: "2026-11-23T00:00:00Z", doc_id: docId, doc_space_id: "docs-space-native", id: String(81001 + mountAttempt), owner_uid: "ob_native_creation", parent_id: String(parentId), source: "user-mount", space_id: spaceId, title: documentTitle, updated_at: "2026-11-23T00:00:00Z" });
+        const mount = {
+          created_at: "2026-11-23T00:00:00Z",
+          doc_id: docId,
+          doc_space_id: "docs-space-native",
+          id: "81003",
+          owner_uid: "ob_native_creation",
+          parent_id: String(parentId),
+          source: "user-mount",
+          space_id: spaceId,
+          title: documentTitle,
+          updated_at: "2026-11-23T00:00:00Z",
+        };
+        mountedDocs.push(mount);
+        if (mountAttempt === 1) {
+          return Response.json({ error: "fixture mount committed but response was unavailable" }, { status: 503 });
+        }
+        return Response.json(mount);
       }
       const metadata = url.pathname.match(/^\/v1\/bot\/docs\/(d_[a-z_]+)$/);
       if (request.method === "GET" && metadata && documents.has(metadata[1]!)) {
@@ -146,7 +171,7 @@ test("real OMP creates mounted Docs and Drive files through localhost, then read
   const hostProgram = `
 import * as sdk from ${JSON.stringify(sdkPath)};
 import * as runtime from ${JSON.stringify(runtimeInitPath)};
-const { AgentRegistry, Settings, SessionManager, createAgentSession } = sdk;
+const { Settings, createAgentSession, SessionManager, AgentRegistry } = sdk;
 const cwd = process.env.OCTO_NATIVE_CREATE_CWD;
 const allowedHosts = new Set(["127.0.0.1", "::1", "localhost"]);
 const realFetch = globalThis.fetch;
@@ -217,8 +242,17 @@ try {
   const patchHeader = header(documentRead.text);
   const editInput = "*** Begin Patch\\n" + patchHeader + "\\nPUT 1.=1:\\n+Created after edit\\n*** End Patch";
   const documentEdit = patchHeader ? await invoke("edit", { input: editInput }, "edit-created-doc") : { isError: true, text: "created document was not readable as a hashline snapshot: " + documentRead.text };
-  const fileCreate = await invoke("write", { path: "octo://drive/spaces/drive-space-native/folders/17/files/notes.txt", content: "Drive file body" }, "create-drive-file");
-  console.log("OCTO_NATIVE_CREATE_HOST_RESULT " + JSON.stringify({ documentCreate, recoveredDocumentId, existingMount, uri, documentRead, documentEdit, fileCreate }));
+  const fileArgs = { path: "octo://drive/spaces/drive-space-native/folders/17/files/notes.txt", content: "Drive file body" };
+  // Keep os.tmpdir() usable for credential pinning while the Drive staging root is missing.
+  const missingStage = cwd + "/missing-drive-staging";
+  process.env.TMP = cwd;
+  process.env.TEMP = process.platform === "win32" ? cwd : missingStage;
+  if (process.platform === "win32") process.env.TMPDIR = missingStage;
+  else delete process.env.TMPDIR;
+  const fileCreateNotSubmitted = await invoke("write", fileArgs, "create-drive-file-not-submitted");
+  process.env.TMPDIR = process.env.TEMP = cwd;
+  const fileCreate = await invoke("write", fileArgs, "create-drive-file");
+  console.log("OCTO_NATIVE_CREATE_HOST_RESULT " + JSON.stringify({ documentCreate, recoveredDocumentId, existingMount, uri, documentRead, documentEdit, fileCreateNotSubmitted, fileCreate }));
 } finally {
   await session.dispose();
 }
@@ -270,8 +304,15 @@ try {
     if (result.documentEdit.isError) throw new Error(`Editing newly created document failed: ${result.documentEdit.text}`);
     expect(result.documentEdit.isError).toBe(false);
     expect(result.documentEdit.text).toContain(result.uri);
+    expect(result.fileCreateNotSubmitted.isError).toBe(true);
+    expect(result.fileCreateNotSubmitted.text).toContain('"outcome":"not-submitted"');
+    expect(result.fileCreateNotSubmitted.text).toContain('"status":"not-submitted"');
+    expect(result.fileCreateNotSubmitted.text).toContain("missing-drive-staging");
+    expect(result.fileCreateNotSubmitted.text).toContain("without checking the Drive target");
     expect(result.fileCreate.isError).toBe(false);
+    expect(result.fileCreate.text).toContain("confirmed complete");
     expect(result.fileCreate.text).toContain(fileId);
+    expect(result.fileCreate.text).toContain("Do not retry this confirmed mutation.");
     expect(uploadedBytes).toBe("Drive file body");
     expect(documents.get(documentId)?.blocks).toEqual(["Created after edit"]);
     const createRequests = requests.filter(entry => entry.method === "POST" && entry.path === "/v1/bot/docs");
@@ -279,17 +320,24 @@ try {
     expect(isRecord(createRequests[0]?.body) && createRequests[0].body.title === documentTitle).toBe(true);
     expect(importedMarkdown).toBe("Created original");
     const mountRequests = requests.filter(entry => entry.method === "POST" && entry.path === "/v1/bot/drive/docs");
-    expect(mountRequests).toHaveLength(2);
+    expect(mountRequests).toHaveLength(1);
     expect(mountRequests.every(entry =>
       isRecord(entry.body) &&
       entry.body.doc_id === documentId &&
       entry.body.space_id === "drive-space-native" &&
       String(entry.body.parent_id) === "17"
     )).toBe(true);
+    const mountLookup = requests.find(entry => entry.method === "GET" && entry.path === "/v1/bot/drive/docs");
+    expect(mountLookup?.query).toContain("space_id=drive-space-native");
+    expect(mountLookup?.query).toContain("parent_id=17");
+    expect(mountedDocs).toHaveLength(1);
     expect(requests.some(entry => entry.method === "PATCH" && entry.path === `/v1/bot/docs/${documentId}/content`)).toBe(true);
-    const prepareRequest = requests.find(entry => entry.method === "POST" && entry.path === "/v1/bot/drive/files/prepare-upload");
+    const prepareRequests = requests.filter(entry => entry.method === "POST" && entry.path === "/v1/bot/drive/files/prepare-upload");
+    const prepareRequest = prepareRequests[0];
+    expect(prepareRequests).toHaveLength(1);
     expect(isRecord(prepareRequest?.body) && prepareRequest.body.name === "notes.txt" && prepareRequest.body.space_id === "drive-space-native" && String(prepareRequest.body.parent_id) === "17").toBe(true);
-    expect(requests.some(entry => entry.method === "POST" && entry.path === `/v1/bot/drive/files/${fileId}/confirm-upload`)).toBe(true);
+    const confirmRequests = requests.filter(entry => entry.method === "POST" && entry.path === `/v1/bot/drive/files/${fileId}/confirm-upload`);
+    expect(confirmRequests).toHaveLength(1);
     expect(requests.filter(entry => entry.path.startsWith("/v1/")).every(entry => entry.authorization === "Bearer bf_native_create_local_fixture")).toBe(true);
     expect(requests.find(entry => entry.method === "PUT")?.authorization).toBeNull();
   } finally {

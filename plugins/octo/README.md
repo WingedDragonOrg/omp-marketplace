@@ -44,11 +44,11 @@ omp plugin install octo@winged-dragon-org
 
 新建资源用 `write` 并选择以下 URI，两者创建的资源不同：
 
-- `octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>?profile=<name>`：内容作为文本创建 Drive 文件/blob。返回的是 Drive 文件资源，不是 Octo 在线文档，不能用 `octo://docs/<docId>` 的 Docs 编辑流程修改。
+- `octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>?profile=<name>`：内容作为文本创建 Drive 文件/blob。返回的是 Drive 文件资源，不是 Octo 在线文档，不能用 `octo://docs/<docId>` 的 Docs 编辑流程修改。上传前本地临时目录或源文件写入失败时，回执的 `outcome` 和 `upload` 步骤均为 `not-submitted`，不会调用远端；修复本地问题后可直接重试，无需先核对远端。上传命令已调用但回执未知时为 `unknown`，不得重放，先核实目标。
 - `octo://drive/spaces/<spaceId>/folders/<folderId>/documents/<percent-encoded-title>?profile=<name>`：内容作为 Markdown 创建可在线编辑的 Octo 文档。使用 `folders/0` 创建到空间根目录；成功结果报告挂载信息和文档 ID，并提供可继续编辑的 `octo://docs/<docId>` 路径（如果指定了 profile，则保留 `?profile=<name>`）。
 - `octo://html/documents/<percent-encoded-title>` 创建 HTML 文档；服务端返回的 `docRef` 用于 `octo://html/<docRef>` 后续读取、修改。若需直接放入 Drive 文件夹，写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/html/<percent-encoded-title>`，创建后挂载；未确认完整创建与挂载时不会报告成功。
 
-若在线文档已创建但挂载到文件夹失败，失败结果会保留创建的 `docId`。使用 `write` 写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/mounts/<docId>?profile=<name>` 重试挂载已有文档；使用创建时的 profile（若未指定则使用 CLI 默认 profile），写入内容未使用。这是对已有文档的挂载恢复，不会重新创建文档。
+若在线文档已创建但挂载失败，结果会保留 `docId`。使用 `write` 写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/mounts/<docId>?profile=<name>` 恢复挂载；内容未使用，不会重新创建文档。恢复先在原 pinned profile、identity 和 gateway 下执行 `drive doc list --space-id <spaceId> --parent-id <folderId>`，只按唯一且完整的 `space_id`、`parent_id`、`doc_id` 匹配；找到时返回已有 mount ID，不重放 POST，不按标题或同名匹配。读取不完整、身份或目标不符、有冲突时保持 unknown、零 POST。该路径仅用于恢复：无前次安全重试证据时（包括新 session 或丢失上下文），即使完整列表没有匹配也只返回 unknown、零 POST；只有已确认前次 mount 未提交或被明确拒绝，并且列表完整确认无挂载时才可在审批下重试。创建新文档的首次 create→import→mount 仍保留原来的单次挂载 POST。`drive doc mount` 没有可用的服务端幂等键；未知结果不得仅凭重复调用或相同内容重试。
 
 例如，`Project Notes` 的标题路径段编码为 `Project%20Notes`；写入 `octo://drive/spaces/shared%3Aabc/folders/0/documents/Project%20Notes?profile=work` 并传入 Markdown 正文会创建在线文档，而写入 `octo://drive/spaces/shared%3Aabc/folders/0/files/Project%20Notes.txt?profile=work` 并传入纯文本会创建 Drive blob.
 
