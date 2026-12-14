@@ -318,7 +318,7 @@ function makeReview(
   const suppressRunRequested = fields.suppress_run === true;
   return Object.freeze({
     previewAvailable: false,
-    notice: "octo-cli has no task mutation preview; execution, cancellation, and notification effects are not authoritatively previewed. Show the exact target and fields and require explicit approval.",
+    notice: "octo-cli has no task mutation preview; execution, cancellation, and notification effects are not authoritatively previewed.",
     statusMayAffectExecution,
     assignmentMayAffectExecution,
     executionMayBeTriggered: operation === "create" || statusMayAffectExecution ||
@@ -507,7 +507,7 @@ export async function commitLoopTaskMutation(
 ): Promise<LoopRead<Readonly<Record<string, unknown>>>> {
   if (!plan || typeof plan !== "object") throw new Error("Invalid Loop task mutation plan");
   const prepared = preparedTaskPlans.get(plan);
-  if (!prepared) throw new Error("Loop task mutation plan is not a verified, unused approval plan");
+  if (!prepared) throw new Error("Loop task mutation plan is not a verified, unused plan");
   preparedTaskPlans.delete(plan);
   const selectedBinding = copyBinding(binding);
   if (!bindingMatches(prepared.binding, selectedBinding)) {
@@ -524,7 +524,7 @@ export async function commitLoopTaskMutation(
     (plan.before !== undefined && prepared.before !== undefined &&
       !sameLoopIdentity(plan.before.identity, prepared.before.identity))
   ) {
-    throw new Error("Loop task mutation request or snapshot changed after approval");
+    throw new Error("Loop task mutation request or snapshot changed after preparation");
   }
 
   await assertLoopCredentialPinCurrent(prepared.pin, selectedBinding, signal);

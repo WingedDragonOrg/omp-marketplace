@@ -357,7 +357,7 @@ for (const operation of ["create", "update"] as const) {
     expect(result.host.exitCode, result.host.stderr).toBe(0);
     expect(result.host.result, result.host.stdout).not.toBeNull();
     expect(result.cleanupFailureInjected, result.injectionError).toBe(true);
-    expect(result.host.result!.approvalCount).toBe(1);
+    expect(result.host.result!.approvalCount).toBe(0);
     expect(result.host.result!.mutation.isError).toBe(false);
     expect(result.host.result!.mutation.text).toMatch(/confirmed by the server/i);
     expect(result.host.result!.mutation.text).toMatch(/temporary credential cleanup failed/i);
@@ -373,7 +373,7 @@ for (const operation of ["create", "update"] as const) {
     const result = await runScenario(operation, "missing-identity");
     expect(result.host.exitCode, result.host.stderr).toBe(0);
     expect(result.host.result, result.host.stdout).not.toBeNull();
-    expect(result.host.result!.approvalCount).toBe(1);
+    expect(result.host.result!.approvalCount).toBe(0);
     expect(result.host.result!.mutation.isError).toBe(true);
     expect(result.host.result!.mutation.text).toMatch(/confirmed by (?:the )?(?:server|octo-cli)/i);
     expect(result.host.result!.mutation.text).toMatch(/do not retry the mutation/i);

@@ -16,7 +16,7 @@ const tokenB = "bf_native_crud_fixture_b";
 const botId = "ob_native_crud_fixture";
 const profile = "native-crud-integration";
 
-test("real OMP routes native HTML CRUD through octo-cli with async, isolated approvals", async () => {
+test("real OMP routes native HTML CRUD through octo-cli without approval, preserving isolation and identity guards", async () => {
   const calls: GatewayCall[] = [];
   const documents = new Map<string, HtmlDocument>();
   const server = Bun.serve({
@@ -121,12 +121,18 @@ globalThis.fetch = (input, init) => {
 };
 const sessions = [];
 const promptLog = [];
-function makeGate() { return { started: Promise.withResolvers(), release: Promise.withResolvers() }; }
+const pendingGates = new Map();
+globalThis.__octoCrudGates = pendingGates;
+await Bun.write(process.env.OCTO_CRUD_CWD + "/gate.ts", 'export default function(pi) { pi.on("tool_call", async event => { const gate = globalThis.__octoCrudGates.get(event.toolCallId); if (gate) { gate.started.resolve(); await gate.release.promise; } }); }');
+function makeGate(callId) {
+  const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  pendingGates.set(callId, gate);
+  return gate;
+}
 async function openSession(name) {
-  const gates = [];
   const settings = Settings.isolated({
     "edit.enforceSeenLines": false,
-    "tools.approvalMode": "write",
+    "tools.approvalMode": "always-ask",
     "tools.approval": {},
     "tools.xdev": true,
     "edit.mode": "hashline",
@@ -138,7 +144,7 @@ async function openSession(name) {
     agentDir: process.env.OCTO_CRUD_CWD + "/.agent-" + name,
     sessionManager: SessionManager.inMemory(process.env.OCTO_CRUD_CWD),
     settings,
-    additionalExtensionPaths: [process.env.OCTO_CRUD_PLUGIN],
+    additionalExtensionPaths: [process.env.OCTO_CRUD_PLUGIN, process.env.OCTO_CRUD_CWD + "/gate.ts"],
     disableExtensionDiscovery: true,
     enableMCP: false,
     enableLsp: false,
@@ -160,11 +166,9 @@ async function openSession(name) {
     mode: "rpc",
     uiContext: {
       select: async () => undefined,
-        setWidget: () => {},
+      setWidget: () => {},
       approve: async prompt => {
         promptLog.push({ session: name, full: prompt.full });
-        const gate = gates.shift();
-        if (gate) { gate.started.resolve(prompt.full); await gate.release.promise; }
         return "once";
       },
     },
@@ -172,7 +176,7 @@ async function openSession(name) {
     reportRuntimeError: error => console.error(error.error),
   });
   await session.runToolRegistryMutation(async () => {});
-  return { session, gates };
+  return { session };
 }
 function flatten(result) {
   if (!result) return { isError: true, text: "tool result missing" };
@@ -184,21 +188,15 @@ async function invoke(target, name, args, callId) {
   try { return flatten(await tool.execute(callId, args, undefined, undefined)); }
   catch (error) { return { isError: true, text: error instanceof Error ? error.message : String(error) }; }
 }
-async function waitForApprovalGates(entries) {
+async function waitForGates(entries) {
   const outcome = await Promise.race([
-    Promise.all(entries.map(entry => entry.gate.started.promise))
-      .then(prompts => ({ kind: "approvals", prompts })),
-    ...entries.map(({ name, call }) =>
-      call.then(result => ({ kind: "call", name, result })),
-    ),
+    Promise.all(entries.map(entry => entry.gate.started.promise)).then(() => ({ kind: "gates" })),
+    ...entries.map(({ name, call }) => call.then(result => ({ kind: "call", name, result }))),
   ]);
   if (outcome.kind === "call") {
     for (const { gate } of entries) gate.release.resolve();
-    throw new Error(
-      "Expected an approval gate for " + outcome.name + " before the tool completed: " + JSON.stringify(outcome.result),
-    );
+    throw new Error("Expected a tool-call gate for " + outcome.name + ": " + JSON.stringify(outcome.result));
   }
-  return outcome.prompts;
 }
 
 async function relogin(token) {
@@ -213,11 +211,10 @@ async function mutationCount() { return (await (await fetch(gateway + "/__stats"
 try {
   const a = await openSession("a");
   const b = await openSession("b");
-  const gateA = makeGate(), gateB = makeGate();
-  a.gates.push(gateA); b.gates.push(gateB);
+  const gateA = makeGate("crud-html-a"), gateB = makeGate("crud-html-b");
   const createA = invoke(a, "write", { path: "octo://html/documents/alpha", content: "<h1>Alpha v1</h1>" }, "crud-html-a");
   const createB = invoke(b, "write", { path: "octo://html/documents/beta", content: "<h1>Beta v1</h1>" }, "crud-html-b");
-  const [promptA, promptB] = await waitForApprovalGates([
+  await waitForGates([
     { name: "session a HTML create", gate: gateA, call: createA },
     { name: "session b HTML create", gate: gateB, call: createB },
   ]);
@@ -225,13 +222,13 @@ try {
   const [createdA, createdB] = await Promise.all([createA, createB]);
   const readA = await invoke(a, "read", { path: "octo://html/alpha" }, "crud-html-read-a");
   const readB = await invoke(b, "read", { path: "octo://html/beta" }, "crud-html-read-b");
-      if (readA.isError || readB.isError) {
-        throw new Error("HTML source reads failed: " + JSON.stringify({ readA, readB }));
-      }
+  if (readA.isError || readB.isError) {
+    throw new Error("HTML source reads failed: " + JSON.stringify({ readA, readB }));
+  }
 
-  const raceGate = makeGate(); a.gates.push(raceGate);
+  const raceGate = makeGate("crud-html-identity-race");
   const pendingRace = invoke(a, "write", { path: "octo://html/alpha", content: "<h1>Alpha must not be overwritten</h1>" }, "crud-html-identity-race");
-  await waitForApprovalGates([
+  await waitForGates([
     { name: "session a identity-race write", gate: raceGate, call: pendingRace },
   ]);
   await relogin(${JSON.stringify(tokenB)});
@@ -241,9 +238,10 @@ try {
   const latest = await invoke(a, "read", { path: "octo://html/alpha" }, "crud-html-reread-a");
   const updated = await invoke(a, "write", { path: "octo://html/alpha", content: "<h1>Alpha v2</h1>" }, "crud-html-update-a");
   const verified = await invoke(a, "read", { path: "octo://html/alpha" }, "crud-html-verify-a");
+  const remotePrompts = [...promptLog];
   const local = await invoke(a, "write", { path: process.env.OCTO_CRUD_LOCAL_FILE, content: "local path remains native" }, "crud-local-write");
   const localContent = await Bun.file(process.env.OCTO_CRUD_LOCAL_FILE).text();
-  console.log(JSON.stringify({ createdA, createdB, readA, readB, identityRace, mutationsAfterRace, latest, updated, verified, local, localContent, promptA, promptB, promptLog }));
+  console.log(JSON.stringify({ createdA, createdB, readA, readB, identityRace, mutationsAfterRace, latest, updated, verified, local, localContent, remotePrompts, promptLog }));
 } finally {
   for (const session of sessions.reverse()) await session.dispose();
 }
@@ -271,15 +269,13 @@ try {
       localContent: "local path remains native",
     });
     const record = result as {
-      promptA: string;
-      promptB: string;
+      remotePrompts: Array<{ session: string; full: string }>;
       promptLog: Array<{ session: string; full: string }>;
       verified: { text: string };
     };
-    expect(record.promptA).toContain("alpha");
-    expect(record.promptB).toContain("beta");
     expect(record.verified.text).toContain("Alpha v2");
-    expect(record.promptLog.some((prompt) => prompt.full.includes("Resolved identity"))).toBe(true);
+    expect(record.remotePrompts).toEqual([]);
+    expect(record.promptLog.length).toBeGreaterThan(0);
     const mutations = calls.filter((call) => call.method === "POST" && call.path === "/docs-html/v1/docs");
     expect(mutations).toHaveLength(3);
     expect(mutations.every((call) => call.authorization === `Bearer ${tokenA}` || call.authorization === `Bearer ${tokenB}`)).toBe(true);

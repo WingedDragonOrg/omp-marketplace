@@ -181,7 +181,7 @@ globalThis.fetch = (input, init) => {
   if (!allowedHosts.has(url.hostname)) throw new Error("native creation test blocked non-loopback request to " + url.origin);
   return realFetch(input, init);
 };
-const settings = Settings.isolated({ "tools.approvalMode": "write", "tools.xdev": true, "edit.mode": "hashline", "plan.enabled": true });
+const settings = Settings.isolated({ "tools.approvalMode": "always-ask", "tools.xdev": true, "edit.mode": "hashline", "plan.enabled": true });
 const created = await createAgentSession({
   cwd,
   agentDir: cwd + "/.agent-native-create-test",
@@ -252,7 +252,7 @@ try {
   const fileCreateNotSubmitted = await invoke("write", fileArgs, "create-drive-file-not-submitted");
   process.env.TMPDIR = process.env.TEMP = cwd;
   const fileCreate = await invoke("write", fileArgs, "create-drive-file");
-  console.log("OCTO_NATIVE_CREATE_HOST_RESULT " + JSON.stringify({ documentCreate, recoveredDocumentId, existingMount, uri, documentRead, documentEdit, fileCreateNotSubmitted, fileCreate }));
+  console.log("OCTO_NATIVE_CREATE_HOST_RESULT " + JSON.stringify({ documentCreate, recoveredDocumentId, existingMount, uri, documentRead, documentEdit, fileCreateNotSubmitted, fileCreate, approvalPrompts }));
 } finally {
   await session.dispose();
 }
@@ -291,6 +291,7 @@ try {
     const resultLine = stdout.split(/\r?\n/).find(line => line.startsWith("OCTO_NATIVE_CREATE_HOST_RESULT "));
     expect(resultLine, stdout).toBeDefined();
     const result = JSON.parse(resultLine!.slice("OCTO_NATIVE_CREATE_HOST_RESULT ".length));
+    expect(result.approvalPrompts).toEqual([]);
     expect(result.documentCreate.isError).toBe(true);
     expect(result.documentCreate.text).toContain(`Created document ID: ${documentId}`);
     expect(result.documentCreate.text).toContain(`Editable document: octo://docs/${documentId}`);

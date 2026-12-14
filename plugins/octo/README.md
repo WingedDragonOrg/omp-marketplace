@@ -48,7 +48,7 @@ omp plugin install octo@winged-dragon-org
 - `octo://drive/spaces/<spaceId>/folders/<folderId>/documents/<percent-encoded-title>?profile=<name>`：内容作为 Markdown 创建可在线编辑的 Octo 文档。使用 `folders/0` 创建到空间根目录；成功结果报告挂载信息和文档 ID，并提供可继续编辑的 `octo://docs/<docId>` 路径（如果指定了 profile，则保留 `?profile=<name>`）。
 - `octo://html/documents/<percent-encoded-title>` 创建 HTML 文档；服务端返回的 `docRef` 用于 `octo://html/<docRef>` 后续读取、修改。若需直接放入 Drive 文件夹，写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/html/<percent-encoded-title>`，创建后挂载；未确认完整创建与挂载时不会报告成功。
 
-若在线文档已创建但挂载失败，结果会保留 `docId`。使用 `write` 写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/mounts/<docId>?profile=<name>` 恢复挂载；内容未使用，不会重新创建文档。恢复先在原 pinned profile、identity 和 gateway 下执行 `drive doc list --space-id <spaceId> --parent-id <folderId>`，只按唯一且完整的 `space_id`、`parent_id`、`doc_id` 匹配；找到时返回已有 mount ID，不重放 POST，不按标题或同名匹配。读取不完整、身份或目标不符、有冲突时保持 unknown、零 POST。该路径仅用于恢复：无前次安全重试证据时（包括新 session 或丢失上下文），即使完整列表没有匹配也只返回 unknown、零 POST；只有已确认前次 mount 未提交或被明确拒绝，并且列表完整确认无挂载时才可在审批下重试。创建新文档的首次 create→import→mount 仍保留原来的单次挂载 POST。`drive doc mount` 没有可用的服务端幂等键；未知结果不得仅凭重复调用或相同内容重试。
+若在线文档已创建但挂载失败，结果会保留 `docId`。使用 `write` 写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/mounts/<docId>?profile=<name>` 恢复挂载；内容未使用，不会重新创建文档。恢复先在原 pinned profile、identity 和 gateway 下执行 `drive doc list --space-id <spaceId> --parent-id <folderId>`，只按唯一且完整的 `space_id`、`parent_id`、`doc_id` 匹配；找到时返回已有 mount ID，不重放 POST，不按标题或同名匹配。读取不完整、身份或目标不符、有冲突时保持 unknown、零 POST。该路径仅用于恢复：无前次安全重试证据时（包括新 session 或丢失上下文），即使完整列表没有匹配也只返回 unknown、零 POST；只有已确认前次 mount 未提交或被明确拒绝，并且列表完整确认无挂载时才可重试。创建新文档的首次 create→import→mount 仍保留原来的单次挂载 POST。`drive doc mount` 没有可用的服务端幂等键；未知结果不得仅凭重复调用或相同内容重试。
 
 例如，`Project Notes` 的标题路径段编码为 `Project%20Notes`；写入 `octo://drive/spaces/shared%3Aabc/folders/0/documents/Project%20Notes?profile=work` 并传入 Markdown 正文会创建在线文档，而写入 `octo://drive/spaces/shared%3Aabc/folders/0/files/Project%20Notes.txt?profile=work` 并传入纯文本会创建 Drive blob.
 
@@ -61,13 +61,13 @@ Drive 节点可通过 `octo://drive/files/<fileId>` 读取元数据，或通过 
 *** End Patch
 ```
 
-审批绑定源快照、目标、原始调用参数、实际身份和网关。移动与重命名可能是两个非原子步骤；结果会逐步报告，失败或未知时不自动回滚、重试。不得将未知结果当作成功。
+操作绑定源快照、目标、原始调用参数、实际身份和网关。移动与重命名可能是两个非原子步骤；结果会逐步报告，失败或未知时不自动回滚、重试。不得将未知结果当作成功。
 
-Loop 任务使用 `octo://loop/workspaces/<workspaceId>/tasks/<taskId>`；以 `write .../tasks/new` 创建，以 `write .../tasks/<taskId>` 部分更新 CLI 支持的 JSON 字段。已有任务须先读取；审批展示 workspace、目标字段及可能的状态、指派或通知影响，不添加用户未要求的副作用。任务和评论变更均须本次调用的明确审批；提交前按发起时固定的身份及快照重新核验。评论的 `/comments` 可读取评论及附件信息，`/comments/<commentId>` 可读取和修改评论正文，`/comments/new` 用于发表新评论，`/comments/<commentId>/replies/new` 用于回复。评论 JSON 示例：`{"content":"回复内容","attachment_ids":[],"suppress_expert_ids":[]}`。已有评论须先读取，`edit` 只支持整个评论正文的 hashline 修改；评论预览缺少权威触发信息时不提交。
+Loop 任务使用 `write octo://loop/workspaces/<workspaceId>/tasks/new` 直接创建。正文为 JSON，例如 `{"title":"修复登录问题"}`。已有任务须先读取，再用 `write .../tasks/<taskId>` 部分更新 CLI 支持的 JSON 字段。仅提交用户要求的字段，指派或状态变更可能触发执行或通知。评论的 `/comments` 可读取评论及附件信息，`/comments/<commentId>` 可读取和修改评论正文，`/comments/new` 用于发表新评论，`/comments/<commentId>/replies/new` 用于回复。评论 JSON 示例：`{"content":"回复内容","attachment_ids":[],"suppress_expert_ids":[]}`。已有评论须先读取，`edit` 只支持整个评论正文的 hashline 修改；内部评论预览缺少权威触发信息时不提交。
 
 二进制附件通过 `octo-cli loop attachment upload --workspace-id <workspaceId> --task-id <taskId> --file <本地文件>` 上传；通过 `octo-cli loop attachment download <attachmentId> --workspace-id <workspaceId> --output <本地文件>` 下载。上传结果的 `attachment_id` 可用于评论的 `attachment_ids`。
 
-HTML、Drive 和 Loop 新增的原生变更遵循 OMP plan mode，并要求本次调用的明确审批；实际身份、网关、目标和审批前的参数快照绑定到该调用，提交前再次核验。未知结果不会自动重试；先读取核实，不能只凭相同内容认定先前请求成功。
+所有 Octo 原生操作由插件免审批，仍遵循 OMP plan mode 和显式 deny。实际身份、网关、目标和原始参数快照绑定到调用，提交前再次核验；必要的预览和触发校验在内部进行，无需展示。未知结果不会自动重试；先读取核实，不能只凭相同内容认定先前请求成功。普通本地文件和其他 URI 的权限机制不变。
 
 普通文件和其他 URI 仍交由 OMP 原生工具处理。
 

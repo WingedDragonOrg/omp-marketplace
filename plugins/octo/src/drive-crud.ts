@@ -309,7 +309,7 @@ function assertSnapshotMatches(
   assertSameCredentialCall(actual.credential, credential);
   assertSnapshotIdentity(expected, credential);
   if (!sameNode(expected.metadata, actual.metadata)) {
-    throw new Error("The Drive node changed after its approved snapshot; read it again and request approval again.");
+    throw new Error("The Drive node changed after it was read; read it again before moving it.");
   }
 }
 

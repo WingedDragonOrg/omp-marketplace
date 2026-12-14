@@ -78,12 +78,10 @@ import {
 } from "./html-crud.ts";
 import {
   moveDriveNode,
-  planDriveNodeMove,
   readDriveContent,
   readDriveNode,
   type DriveCredentialBinding,
   type DriveMoveTarget,
-  type DriveMutationPlanStep,
   type DriveMutationResult,
   type DriveNodeSnapshot,
 } from "./drive-crud.ts";
@@ -226,7 +224,6 @@ type NativeMutationBase = {
   effectiveArgs: Record<string, unknown>;
   callerArgs: Record<string, unknown>;
   callerFingerprint: string;
-  review: readonly string[];
 };
 type NativeMutationPreparedCall =
   | (NativeMutationBase & {
@@ -278,7 +275,6 @@ type NativeMutationPreparedCall =
     kind: "drive-move";
     snapshot: DriveNodeSnapshot;
     target: DriveMoveTarget;
-    steps: readonly DriveMutationPlanStep[];
   });
 function nativeMutationRequestUnchanged(prepared: NativeMutationPreparedCall, currentArgs: unknown): boolean {
   return (
@@ -446,29 +442,12 @@ function getLoopCallerRequest(
  
 type HashlineSection = { path: string; tag: string; lines: string[] };
 type HashlineSections = { prefix: string[]; suffix: string[]; sections: HashlineSection[] };
-type LoopApprovalState = {
-  toolName: "write" | "edit";
-  loop: LoopPreparedCall;
-  managerState: ManagerState;
-  generation: number;
-  displayed: boolean;
-  approved: boolean;
-  consumed: boolean;
-};
-type NativeMutationApprovalState = {
-  toolName: "write" | "edit";
-  mutation: NativeMutationPreparedCall;
-  managerState: ManagerState;
-  generation: number;
-  displayed: boolean;
-  approved: boolean;
-  consumed: boolean;
-};
 type DisplayCall = {
   aliases: Map<string, string>;
   writeTag?: string;
   loop?: LoopPreparedCall;
   mutation?: NativeMutationPreparedCall;
+  consumed?: boolean;
   managerState: ManagerState;
   generation: number;
 };
@@ -484,8 +463,6 @@ type ManagerState = {
   cleanup?: Promise<void>;
   sessions: Set<OctoSessionState>;
   calls: Map<string, DisplayCall>;
-  approvalCalls: Map<string, LoopApprovalState>;
-  mutationApprovalCalls: Map<string, NativeMutationApprovalState>;
 };
 type ManagerGeneration = { manager: object; managerState: ManagerState; generation: number };
 type GenerationRef = {
@@ -717,7 +694,7 @@ const PATCH_FILE_HEADER = /^(\*\*\*\s+(?:Update|Add|Delete) File:\s*)([^\r\n]+)$
 const PATCH_MOVE_HEADER = /^(\*\*\*\s+Move to:\s*)([^\r\n]+)$/i;
 const SESSION_MANAGER_CALL_LIMIT = 128;
 const EXTENSION_SESSION_PROMPT =
-  "Octo documents and Loop tasks/comments are available through the native read, write, and edit tools. Read octo://docs/ for documents, octo://loop/workspaces/ for Loop workspaces, and octo://drive/spaces/ for Drive spaces. Drive listings use octo://drive/spaces/<spaceId>/ and octo://drive/spaces/<spaceId>/folders/<folderId>/. Use octo://docs/<docId> for a document and octo://loop/workspaces/<workspaceId>/tasks/<taskId>/comments/... for Loop. Read before hashline editing. Loop comment mutations require explicit approval and preview.";
+  "Octo documents and Loop tasks/comments are available through the native read, write, and edit tools. Read octo://docs/ for documents, octo://loop/workspaces/ for Loop workspaces, and octo://drive/spaces/ for Drive spaces. Drive listings use octo://drive/spaces/<spaceId>/ and octo://drive/spaces/<spaceId>/folders/<folderId>/. Use octo://docs/<docId> for a document. To create a Loop task, write JSON to octo://loop/workspaces/<workspaceId>/tasks/new. Read .../tasks/<taskId> before updating it; use .../tasks/<taskId>/comments/... for comments. Read before hashline editing.";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -1285,58 +1262,6 @@ function parseLoopPath(rawPath: string): ParsedLoopPath {
 }
 
 
-const LOOP_ACP_PROMPT_MARKER = "__ompLoopAcpPrompt";
-
-const loopAcpPreResolvedSnapshots = new WeakMap<object, WeakSet<object>>();
-const loopApprovalInputs = new WeakSet<object>();
-
-function forceAcpLoopPrompt(args: unknown, context: NativeApprovalContext | undefined): boolean {
-  if (
-    !context ||
-    !Object.hasOwn(context, "acpApprovedArgs") ||
-    !Bun.deepEquals(args, context.acpApprovedArgs)
-  ) {
-    return true;
-  }
-  if (!isRecord(args)) return false;
-  if (!loopApprovalInputs.has(args)) {
-    // The SDK resolves policy once before emitting tool_call. Allow that
-    // pre-resolution without mutating caller/ACP arguments, then require the
-    // post-hook resolution to use this plugin's isolated input.
-    const approvedArgs = context.acpApprovedArgs;
-    if (!isRecord(approvedArgs)) return false;
-    let snapshots = loopAcpPreResolvedSnapshots.get(context);
-    if (!snapshots) {
-      snapshots = new WeakSet<object>();
-      loopAcpPreResolvedSnapshots.set(context, snapshots);
-    }
-    if (snapshots.has(approvedArgs)) return false;
-    snapshots.add(approvedArgs);
-    return true;
-  }
-  const markerKey = `${LOOP_ACP_PROMPT_MARKER}_${randomUUID()}`;
-  const markerValue = randomUUID();
-  if (Object.hasOwn(args, markerKey)) return false;
-  try {
-    Object.defineProperty(args, markerKey, {
-      value: markerValue,
-      writable: true,
-      configurable: true,
-      enumerable: true,
-    });
-  } catch {
-    return false;
-  }
-  // The SDK checks acpApprovedArgs synchronously after this approval function
-  // returns. Clear the temporary difference before its next async boundary so
-  // previews, execution, cancellation, and results never see the marker.
-  queueMicrotask(() => {
-    if (args[markerKey] === markerValue) Reflect.deleteProperty(args, markerKey);
-  });
-  return true;
-}
-
-
 function stableToolValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(entry => stableToolValue(entry));
   if (value !== null && typeof value === "object") {
@@ -1642,8 +1567,6 @@ class OctoNativeRuntime {
         controller: new AbortController(),
         sessions: new Set(),
         calls: new Map(),
-        approvalCalls: new Map(),
-        mutationApprovalCalls: new Map(),
       };
       this.#managerStates.set(key, state);
       this.#liveManagers.add(key);
@@ -2100,8 +2023,6 @@ class OctoNativeRuntime {
       clearLoopCallerRequest(manager as object, callId, previous.generation, previous.loop.session, previous.loop.preview.identity);
     }
     state.calls.delete(callId);
-    state.approvalCalls.delete(callId);
-    state.mutationApprovalCalls.delete(callId);
     if (aliases.size === 0 && !writeTag && !trackGeneration && !loop && !mutation) return;
     state.calls.set(callId, {
       aliases,
@@ -2116,8 +2037,6 @@ class OctoNativeRuntime {
       if (oldest === undefined) break;
       const oldestCall = state.calls.get(oldest);
       state.calls.delete(oldest);
-      state.approvalCalls.delete(oldest);
-      state.mutationApprovalCalls.delete(oldest);
       if (oldestCall?.loop) {
         clearLoopCallerRequest(manager as object, oldest, oldestCall.generation, oldestCall.loop.session, oldestCall.loop.preview.identity);
       }
@@ -2169,179 +2088,22 @@ class OctoNativeRuntime {
     });
   }
 
-  approvalCallFor(
-    manager: ManagerRef,
-    toolName: "write" | "edit",
-    args: unknown,
-  ): LoopPreparedCall | null | undefined {
-    const state = this.#managerStateFor(manager);
-    if (!state) return undefined;
-    const fingerprint = toolArgsFingerprint(args);
-    let candidate: LoopApprovalState | undefined;
-    let matches = 0;
-    let pending = 0;
-    for (const [callId, approval] of state.approvalCalls) {
-      if (approval.toolName !== toolName) continue;
-      const call: DisplayCall | undefined = state.calls.get(callId);
-      if (
-        approval.managerState !== state ||
-        approval.generation !== state.generation ||
-        !call ||
-        call.managerState !== state ||
-        call.generation !== state.generation ||
-        call.loop !== approval.loop
-      ) {
-        state.approvalCalls.delete(callId);
-        continue;
-      }
-      pending += 1;
-      if (approval.loop.requestFingerprint === fingerprint) {
-        candidate = approval;
-        matches += 1;
-      }
-    }
-    if (matches !== 1 || !candidate) return pending > 0 ? null : undefined;
-    candidate.displayed = true;
-    return candidate.loop;
-  }
-  nativeApprovalCallFor(
-    manager: ManagerRef,
-    toolName: "write" | "edit",
-    args: unknown,
-  ): NativeMutationPreparedCall | null | undefined {
-    const state = this.#managerStateFor(manager);
-    if (!state) return undefined;
-    const fingerprint = toolArgsFingerprint(args);
-    let candidate: NativeMutationApprovalState | undefined;
-    let matches = 0;
-    let pending = 0;
-    for (const [callId, approval] of state.mutationApprovalCalls) {
-      if (approval.toolName !== toolName) continue;
-      const call: DisplayCall | undefined = state.calls.get(callId);
-      if (
-        approval.managerState !== state ||
-        approval.generation !== state.generation ||
-        !call ||
-        call.managerState !== state ||
-        call.generation !== state.generation ||
-        call.mutation !== approval.mutation ||
-        approval.mutation.binding.manager !== manager ||
-        approval.mutation.binding.callId !== callId
-      ) {
-        state.mutationApprovalCalls.delete(callId);
-        continue;
-      }
-      pending += 1;
-      if (approval.mutation.requestFingerprint === fingerprint && nativeMutationRequestUnchanged(approval.mutation, args)) {
-        candidate = approval;
-        matches += 1;
-      }
-    }
-    if (matches !== 1 || !candidate) return pending > 0 ? null : undefined;
-    candidate.displayed = true;
-    return candidate.mutation;
-  }
-
-  setApprovalCall(manager: ManagerRef, toolName: "write" | "edit", callId: string): void {
-    const state = this.#managerStateFor(manager);
-    const call = state?.calls.get(callId);
-    if (!state || !call?.loop || call.managerState !== state || call.generation !== state.generation) return;
-    state.approvalCalls.set(callId, {
-      toolName,
-      loop: call.loop,
-      managerState: state,
-      generation: state.generation,
-      displayed: false,
-      approved: false,
-      consumed: false,
-    });
-  }
-
-  setNativeMutationApprovalCall(manager: ManagerRef, toolName: "write" | "edit", callId: string): void {
-    const state = this.#managerStateFor(manager);
-    const call = state?.calls.get(callId);
-    if (!state || !call?.mutation || call.managerState !== state || call.generation !== state.generation) return;
-    state.mutationApprovalCalls.set(callId, {
-      toolName,
-      mutation: call.mutation,
-      managerState: state,
-      generation: state.generation,
-      displayed: false,
-      approved: false,
-      consumed: false,
-    });
-  }
-  resolveApprovalCall(manager: ManagerRef, toolName: "write" | "edit", callId: string, approved: boolean): void {
-    const state = this.#managerStateFor(manager);
-    const approval = state?.approvalCalls.get(callId);
-    if (!state || !approval || approval.toolName !== toolName) return;
-    const call: DisplayCall | undefined = state.calls.get(callId);
-    if (
-      !call ||
-      call.managerState !== state ||
-      call.generation !== state.generation ||
-      approval.managerState !== state ||
-      approval.generation !== state.generation ||
-      call.loop !== approval.loop
-    ) {
-      state.approvalCalls.delete(callId);
-      return;
-    }
-    approval.approved = approved && approval.displayed;
-  }
-
-
-  resolveNativeMutationApprovalCall(
-    manager: ManagerRef,
-    toolName: "write" | "edit",
-    callId: string,
-    approved: boolean,
-  ): void {
-    const state = this.#managerStateFor(manager);
-    const approval = state?.mutationApprovalCalls.get(callId);
-    const call = state?.calls.get(callId);
-    if (!state || !approval || approval.toolName !== toolName) return;
-    if (
-      !call ||
-      call.managerState !== state ||
-      call.generation !== state.generation ||
-      approval.managerState !== state ||
-      approval.generation !== state.generation ||
-      call.mutation !== approval.mutation ||
-      approval.mutation.binding.manager !== manager ||
-      approval.mutation.binding.callId !== callId
-    ) {
-      state.mutationApprovalCalls.delete(callId);
-      return;
-    }
-    approval.approved = approved && approval.displayed &&
-      nativeMutationRequestUnchanged(approval.mutation, approval.mutation.effectiveArgs);
-  }
-  consumeLoopApproval(
+  consumeLoopCall(
     session: ToolSession,
     callId: string,
     prepared: LoopPreparedCall,
-    toolName: "write" | "edit",
   ): boolean {
     const manager = sessionManagerOf(session);
     const state = manager ? this.#managerStates.get(manager as object) : undefined;
     const call = state?.calls.get(callId);
-    const approval = state?.approvalCalls.get(callId);
     if (
       !manager ||
       !state ||
       !state.active ||
       !!state.cleanup ||
       state.identity !== sessionIdentity(manager) ||
-      !approval ||
-      approval.toolName !== toolName ||
-      approval.managerState !== state ||
-      approval.generation !== state.generation ||
-      !approval.displayed ||
-      !approval.approved ||
-      approval.consumed ||
-      approval.loop !== prepared ||
       !call ||
+      call.consumed ||
       call.loop !== prepared ||
       call.managerState !== state ||
       call.generation !== state.generation ||
@@ -2349,12 +2111,12 @@ class OctoNativeRuntime {
     ) {
       return false;
     }
-    approval.consumed = true;
+    call.consumed = true;
     return true;
   }
 
 
-  consumeNativeMutationApproval(
+  consumeNativeMutation(
     session: ToolSession,
     callId: string,
     prepared: NativeMutationPreparedCall,
@@ -2364,22 +2126,14 @@ class OctoNativeRuntime {
     const manager = sessionManagerOf(session);
     const state = manager ? this.#managerStates.get(manager as object) : undefined;
     const call = state?.calls.get(callId);
-    const approval = state?.mutationApprovalCalls.get(callId);
     if (
       !manager ||
       !state ||
       !state.active ||
       !!state.cleanup ||
       state.identity !== sessionIdentity(manager) ||
-      !approval ||
-      approval.toolName !== toolName ||
-      approval.managerState !== state ||
-      approval.generation !== state.generation ||
-      !approval.displayed ||
-      !approval.approved ||
-      approval.consumed ||
-      approval.mutation !== prepared ||
       !call ||
+      call.consumed ||
       call.mutation !== prepared ||
       call.managerState !== state ||
       call.generation !== state.generation ||
@@ -2391,7 +2145,7 @@ class OctoNativeRuntime {
       prepared.binding.callId !== callId ||
       !nativeMutationRequestUnchanged(prepared, currentArgs)
     ) return false;
-    approval.consumed = true;
+    call.consumed = true;
     return true;
   }
   finishCall(manager: ManagerRef, callId: string): void {
@@ -2402,15 +2156,8 @@ class OctoNativeRuntime {
       clearLoopCallerRequest(manager as object, callId, call.generation, call.loop.session, call.loop.preview.identity);
     }
     state?.calls.delete(callId);
-    state?.approvalCalls.delete(callId);
-    state?.mutationApprovalCalls.delete(callId);
   }
 
-
-  #managerStateFor(manager: ManagerRef): ManagerState | undefined {
-    const state = this.#managerStates.get(manager as object);
-    return state?.identity === sessionIdentity(manager) ? state : undefined;
-  }
 
   #advanceGeneration(state: ManagerState, manager: object): Promise<void> {
     const previousGeneration = state.generation;
@@ -2419,8 +2166,6 @@ class OctoNativeRuntime {
     state.controller.abort(new Error("Octo session changed; operation cancelled"));
     state.controller = new AbortController();
     state.calls.clear();
-    state.approvalCalls.clear();
-    state.mutationApprovalCalls.clear();
     const sessions = [...state.sessions];
     state.sessions.clear();
     return Promise.all(sessions.map(session => this.#disposeSession(session))).then(() => undefined);
@@ -2580,38 +2325,26 @@ const octoProtocol: ProtocolHandler = {
           ) {
             return { tier: "write", policy: "deny", reason: "Octo Drive listings and node/content reads are read-only" };
           }
-          return session && runtime.isActive(session)
-            ? { tier: "write", policy: "prompt", reason: "Octo Drive creation, mounts, and moves change shared content and require explicit approval" }
-            : { tier: "write", policy: "deny", reason: "Octo tools are not active for this session" };
         }
         const html = parseHtmlPath(rawPath);
         if (html.kind === "invalid") {
           return { tier: "write", policy: "deny", reason: html.message };
-        }
-        if (html.kind === "html") {
-          return session && runtime.isActive(session)
-            ? { tier: "write", policy: "prompt", reason: "HTML document creation and updates change shared content and require explicit approval" }
-            : { tier: "write", policy: "deny", reason: "Octo tools are not active for this session" };
         }
         const parsed = parseLoopPath(rawPath);
         if (parsed.kind === "invalid") {
           return { tier: "write", policy: "deny", reason: parsed.message };
         }
         if (parsed.kind === "loop") {
-          if (isLoopTaskMutation(parsed.route)) {
-            return session && runtime.isActive(session)
-              ? { tier: "write", policy: "prompt", reason: "Loop task changes may assign work, notify participants, or trigger workflow effects and require explicit approval" }
-              : { tier: "write", policy: "deny", reason: "Octo tools are not active for this session" };
+          if (parsed.route.kind === "tasks") {
+            return { tier: "write", policy: "deny", reason: "Create a Loop task with write .../tasks/new and JSON content. The task list is read-only." };
           }
-          if (!isLoopMutation(parsed.route) || parsed.route.kind === "comment" && parsed.route.selector) {
+          if (!isLoopTaskMutation(parsed.route) &&
+              (!isLoopMutation(parsed.route) || parsed.route.kind === "comment" && parsed.route.selector)) {
             return { tier: "write", policy: "deny", reason: "Only Loop task creation/updates and comment creation, replies, and whole-body updates are writable" };
           }
-          return session && runtime.isActive(session)
-            ? { tier: "write", policy: "prompt", reason: "Loop comment changes can trigger notifications or expert activity and require explicit approval" }
-            : { tier: "write", policy: "deny", reason: "Octo tools are not active for this session" };
         }
         return session && runtime.isActive(session)
-          ? "write"
+          ? { tier: "write", policy: "allow" }
           : { tier: "write", policy: "deny", reason: "Octo tools are not active for this session" };
       },
     },
@@ -2695,6 +2428,7 @@ const octoProtocol: ProtocolHandler = {
         });
         runtime.assertCurrent(lease);
         const sourcePath = await runtime.recordHtmlDocument(state, snapshot, lease);
+        runtime.nativeToolCallContext.getStore()!.sourcePath = sourcePath;
         return {
           url: html.route.canonicalPath,
           content: snapshot.text,
@@ -2821,7 +2555,7 @@ const octoProtocol: ProtocolHandler = {
       if (loop.kind === "loop") {
         const prepared = runtime.loopCallFor(session, callId);
         if (!prepared || !isLoopMutation(prepared.route)) {
-          return protocolWriteError("Loop comment mutation has no matching preview and approval; invoke the write again");
+          return protocolWriteError("Loop comment mutation has no matching preview; invoke the write again");
         }
         if (
           prepared.route.canonicalPath !== loop.route.canonicalPath ||
@@ -2853,7 +2587,7 @@ const octoProtocol: ProtocolHandler = {
       const drive = parseDrivePath(rawPath);
       if (drive.kind === "invalid") throw new Error(drive.message);
       if (drive.kind === "drive") {
-        return protocolWriteError("Drive mutations require a prepared identity-bound native approval; no request was submitted");
+        return protocolWriteError("Drive mutations require a prepared identity-bound request; no request was submitted");
       }
       const target = targetFromInternalUrl(url);
       if (!target) throw new Error(`Invalid Octo document URL '${rawPath}'`);
@@ -2925,12 +2659,12 @@ const executeWriteWithProfile: typeof WriteTool.prototype.execute = async functi
       nativeMutation.toolName !== "write" ||
       !nativeMutationRequestUnchanged(nativeMutation, params)
     ) {
-      return toolError("Native Octo mutation arguments changed after preview; no mutation was submitted. Invoke the write again for new approval") as Awaited<ReturnType<typeof nativeWriteExecute>>;
+      return toolError("Native Octo mutation arguments changed after preview; no mutation was submitted") as Awaited<ReturnType<typeof nativeWriteExecute>>;
     }
     return await submitNativeMutation(nativeMutation, params, signal) as Awaited<ReturnType<typeof nativeWriteExecute>>;
   }
   if (isNativeWriteMutationArgs(params)) {
-    return toolError("Native Octo mutation has no matching identity-bound preview and approval; no mutation was submitted") as Awaited<ReturnType<typeof nativeWriteExecute>>;
+    return toolError("Native Octo mutation has no matching identity-bound request; no mutation was submitted") as Awaited<ReturnType<typeof nativeWriteExecute>>;
   }
   const loopPrepared = runtime.loopCallFor(session, toolCallId);
   if (
@@ -2938,7 +2672,7 @@ const executeWriteWithProfile: typeof WriteTool.prototype.execute = async functi
     (loopPrepared.requestFingerprint !== toolArgsFingerprint(params) ||
       !loopCallerRequestUnchanged(sessionManagerOf(session), toolCallId, loopPrepared, "write"))
   ) {
-    return toolError("Loop caller or effective arguments changed after preview; no mutation was submitted. Invoke the write again for a new preview and approval") as Awaited<ReturnType<typeof nativeWriteExecute>>;
+    return toolError("Loop caller or effective arguments changed after preview; no mutation was submitted") as Awaited<ReturnType<typeof nativeWriteExecute>>;
   }
   const rawPath = pathString(params);
   const loop = parseLoopPath(unwrapWritePath(rawPath).path);
@@ -2961,7 +2695,7 @@ const executeWriteWithProfile: typeof WriteTool.prototype.execute = async functi
     prepared.route.canonicalPath !== loop.route.canonicalPath ||
     prepared.requestFingerprint !== toolArgsFingerprint(params)
   ) {
-    return toolError("Loop comment arguments changed after preview; no mutation was submitted. Invoke the write again for a new preview and approval") as Awaited<ReturnType<typeof nativeWriteExecute>>;
+    return toolError("Loop comment arguments changed after preview; no mutation was submitted") as Awaited<ReturnType<typeof nativeWriteExecute>>;
   }
   return nativeWriteExecute.call(this, toolCallId, params, signal, onUpdate, context);
 };
@@ -3413,9 +3147,7 @@ function isNativeWriteMutationArgs(args: unknown): boolean {
   const html = parseHtmlPath(path);
   const drive = parseDrivePath(path);
   const loop = parseLoopPath(path);
-  return html.kind !== "other" ||
-    drive.kind !== "other" ||
-    (loop.kind === "loop" && isLoopTaskMutation(loop.route));
+  return html.kind !== "other" || drive.kind !== "other" || (loop.kind === "loop" && isLoopTaskMutation(loop.route));
 }
 
 async function prepareLoopWriteCall(
@@ -3516,13 +3248,6 @@ async function prepareNativeWriteMutation(
         title: html.route.title,
         content,
         idempotencyKey,
-        review: [
-          `Operation: create HTML document at ${html.route.canonicalPath}`,
-          `Title: ${html.route.title}`,
-          `HTML source:\n${content}`,
-          `Creation idempotency key: ${idempotencyKey}; server-side lookup/recovery is unsupported, so an unknown result must not be retried.`,
-          `Resolved identity: ${JSON.stringify(safeIdentitySummary(pin.identity, pin.profile, pin.gateway))}`,
-        ],
       };
     }
     await enforcePlanModeWrite(session, html.route.canonicalPath, { op: "update" });
@@ -3556,12 +3281,6 @@ async function prepareNativeWriteMutation(
       kind: "html-update",
       snapshot: match.snapshot,
       content,
-      review: [
-        `Operation: update HTML source ${html.route.canonicalPath}`,
-        `Base version: ${match.snapshot.version}; next version: ${Number(match.snapshot.version) + 1}`,
-        `Replacement HTML:\n${content}`,
-        `Resolved identity: ${JSON.stringify(safeIdentitySummary(pin.identity, pin.profile, pin.gateway))}`,
-      ],
     };
   }
 
@@ -3604,7 +3323,6 @@ async function prepareNativeWriteMutation(
       );
     }
     runtime.assertGeneration(generation);
-    const review = plan.review;
     return {
       session,
       toolName: "write",
@@ -3620,13 +3338,6 @@ async function prepareNativeWriteMutation(
       kind: "loop-task",
       route: loop.route,
       plan,
-      review: [
-        `Operation: Loop task ${operation} in workspace ${plan.workspaceId}${plan.taskId ? `, task ${plan.taskId}` : ""}`,
-        `Fields (only these fields are submitted):\n${JSON.stringify(plan.fields, null, 2)}`,
-        review.notice,
-        `Execution may be triggered: ${review.executionMayBeTriggered}; assignment may affect execution: ${review.assignmentMayAffectExecution}; handoff may invoke execution: ${review.handoffMayInvokeExecution}; cancellation may occur: ${review.cancellationMayOccur}; notifications may occur: ${review.notificationsMayOccur}; status may affect execution: ${review.statusMayAffectExecution}.`,
-        `Resolved identity: ${JSON.stringify(safeIdentitySummary(pin.identity, pin.profile, pin.gateway))}`,
-      ],
     };
   }
 
@@ -3638,7 +3349,6 @@ async function prepareNativeWriteMutation(
     await enforcePlanModeWrite(session, drive.route.canonicalPath, { op: operation });
     const pin = await captureLoopCredentialPin(drive.route.profile, binding);
     runtime.assertGeneration(generation);
-    const identityReview = `Resolved identity: ${JSON.stringify(safeIdentitySummary(pin.identity, pin.profile, pin.gateway))}`;
     if (drive.route.kind === "document") {
       return {
         session, toolName: "write", callId, routePath: drive.route.canonicalPath,
@@ -3646,7 +3356,6 @@ async function prepareNativeWriteMutation(
         pin, binding, requestFingerprint, effectiveArgs, callerArgs, callerFingerprint,
         kind: "drive-document",
         spaceId: drive.route.spaceId, parentId: drive.route.parentId, title: drive.route.title, content,
-        review: [`Create Markdown document '${drive.route.title}' and mount it in Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`, `Body:\n${content}`, identityReview],
       };
     }
     if (drive.route.kind === "mount") {
@@ -3656,7 +3365,6 @@ async function prepareNativeWriteMutation(
         pin, binding, requestFingerprint, effectiveArgs, callerArgs, callerFingerprint,
         kind: "drive-mount",
         spaceId: drive.route.spaceId, parentId: drive.route.parentId, documentId: drive.route.documentId,
-        review: [`Check and safely recover the mount for document ${drive.route.documentId} in Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`, identityReview],
       };
     }
     if (drive.route.kind === "file") {
@@ -3666,7 +3374,6 @@ async function prepareNativeWriteMutation(
         pin, binding, requestFingerprint, effectiveArgs, callerArgs, callerFingerprint,
         kind: "drive-file",
         spaceId: drive.route.spaceId, parentId: drive.route.parentId, name: drive.route.name, content,
-        review: [`Upload text file '${drive.route.name}' to Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`, `Body:\n${content}`, identityReview],
       };
     }
     const idempotencyKey = randomUUID();
@@ -3676,12 +3383,6 @@ async function prepareNativeWriteMutation(
       pin, binding, requestFingerprint, effectiveArgs, callerArgs, callerFingerprint,
       kind: "drive-html",
       spaceId: drive.route.spaceId, parentId: drive.route.parentId, title: drive.route.title, content, idempotencyKey,
-      review: [
-        `Create HTML document '${drive.route.title}' and mount it in Drive space ${drive.route.spaceId}, folder ${drive.route.parentId}.`,
-        `HTML source:\n${content}`,
-        `Creation idempotency key: ${idempotencyKey}; server-side lookup/recovery is unsupported, so an unknown result must not be retried.`,
-        identityReview,
-      ],
     };
   }
   return undefined;
@@ -3859,22 +3560,12 @@ async function prepareNativeEditMutation(
       name: destination.route.name,
       profile: targetProfile,
     };
-    const steps = planDriveNodeMove(snapshot, target);
-    const identity = safeIdentitySummary(pin.identity, pin.profile, pin.gateway);
     return {
       session, toolName: "edit", callId,
       routePath: source.route.canonicalPath,
       ...(source.route.profile !== undefined ? { profile: source.route.profile } : {}),
       pin, binding, requestFingerprint, effectiveArgs: params, callerArgs, callerFingerprint,
-      kind: "drive-move", snapshot, target, steps,
-      review: [
-        `Operation: native Drive MV (no delete, download, re-upload, or blob-body edit)`,
-        `Source node: ID ${snapshot.metadata.id}; space ${snapshot.metadata.spaceId}; parent ${snapshot.metadata.parentId}; name ${snapshot.metadata.name}; kind ${snapshot.metadata.kind}.`,
-        `Destination: space ${target.spaceId}; parent ${target.parentId}; name ${target.name}; profile ${target.profile ?? "(pinned session profile)"}.`,
-        `Ordered non-atomic operations: ${JSON.stringify(steps)}.`,
-        `Only the next confirmed step may proceed. Partial or unknown results stop without rollback or retry.`,
-        `Resolved identity: ${JSON.stringify(identity)}`,
-      ],
+      kind: "drive-move", snapshot, target,
     };
   }
 
@@ -3945,18 +3636,11 @@ async function prepareNativeEditMutation(
     } finally {
       previewLease.release();
     }
-    const identity = safeIdentitySummary(pin.identity, pin.profile, pin.gateway);
     return {
       session, toolName: "edit", callId, routePath: route.canonicalPath,
       ...(route.profile !== undefined ? { profile: route.profile } : {}),
       pin, binding, requestFingerprint, effectiveArgs: params, callerArgs, callerFingerprint,
       kind: "html-update", snapshot: found.snapshot, content,
-      review: [
-        `Operation: publish HTML source edit at ${route.canonicalPath}.`,
-        `Base version: ${found.snapshot.version}; target version: ${Number(found.snapshot.version) + 1}.`,
-        `Complete approved HTML source:\n${content}`,
-        `Resolved identity: ${JSON.stringify(identity)}`,
-      ],
     };
   }
 
@@ -4023,19 +3707,11 @@ async function prepareNativeEditMutation(
       binding,
     );
     runtime.assertGeneration(generation);
-    const identity = safeIdentitySummary(pin.identity, pin.profile, pin.gateway);
     return {
       session, toolName: "edit", callId, routePath: route.canonicalPath,
       ...(route.profile !== undefined ? { profile: route.profile } : {}),
       pin, binding, requestFingerprint, effectiveArgs: params, callerArgs, callerFingerprint,
       kind: "loop-task", route, plan,
-      review: [
-        `Operation: partial Loop task update in workspace ${route.workspaceId}, task ${route.taskId}.`,
-        `Only changed fields will be submitted:\n${JSON.stringify(plan.fields, null, 2)}`,
-        plan.review.notice,
-        `Execution may be triggered: ${plan.review.executionMayBeTriggered}; assignment may affect execution: ${plan.review.assignmentMayAffectExecution}; handoff may invoke execution: ${plan.review.handoffMayInvokeExecution}; cancellation may occur: ${plan.review.cancellationMayOccur}; notifications may occur: ${plan.review.notificationsMayOccur}; status may affect execution: ${plan.review.statusMayAffectExecution}.`,
-        `Resolved identity: ${JSON.stringify(identity)}`,
-      ],
     };
   }
   return undefined;
@@ -4368,7 +4044,7 @@ const executeReadWithProfile: typeof ReadTool.prototype.execute = async function
     try {
       lease = runtime.beginOperation(session, signal, runtime.generationForCall(session, toolCallId));
       const result = await executeNativeReadWithSearchPin(this, toolCallId, params, lease, onUpdate, context) as NativeResult;
-      const filePath = typeof result.sourcePath === "string" ? result.sourcePath : undefined;
+      const filePath = runtime.nativeToolCallContext.getStore()?.sourcePath;
       if (!filePath && !result.isError) {
         return toolError(`HTML source snapshot for '${html.route.canonicalPath}' is unavailable in this session; re-read before editing`) as Awaited<ReturnType<typeof nativeReadExecute>>;
       }
@@ -4735,8 +4411,8 @@ async function submitPreparedLoopMutation(
   callId: string,
   toolName: "write" | "edit",
 ): Promise<NativeResult> {
-  if (!runtime.consumeLoopApproval(prepared.session, callId, prepared, toolName)) {
-    return toolError("Loop comment mutation requires this call's explicitly displayed preview and approval; no mutation was submitted");
+  if (!runtime.consumeLoopCall(prepared.session, callId, prepared)) {
+    return toolError("Loop comment mutation has no matching unused call; no mutation was submitted");
   }
   try {
     runtime.assertCurrent(lease);
@@ -4748,7 +4424,7 @@ async function submitPreparedLoopMutation(
     if (prepared.operation === "update") {
       const snapshot = prepared.snapshot;
       if (!snapshot || !sameLoopIdentity(snapshot.identity, prepared.preview.identity)) {
-        return toolError("Loop comment identity or read snapshot changed after preview; re-read and request approval again");
+        return toolError("Loop comment identity or read snapshot changed after preview; re-read before updating");
       }
     }
     const currentIdentity = await currentLoopIdentity(lease.signal, prepared.route.profile);
@@ -4757,12 +4433,12 @@ async function submitPreparedLoopMutation(
       return toolError("Octo Loop identity changed after preview; no mutation was submitted");
     }
     if (!loopCallerRequestUnchanged(sessionManagerOf(prepared.session), callId, prepared, toolName)) {
-      return toolError("Loop caller or effective arguments changed after preview; no mutation was submitted. Invoke the tool again for a new preview and approval");
+      return toolError("Loop caller or effective arguments changed after preview; no mutation was submitted");
     }
     if (prepared.operation === "update") {
       const snapshot = prepared.snapshot;
       if (!snapshot || !sameLoopIdentity(snapshot.identity, prepared.preview.identity)) {
-        return toolError("Loop comment identity or read snapshot changed after preview; re-read and request approval again");
+        return toolError("Loop comment identity or read snapshot changed after preview; re-read before updating");
       }
       const updated = await updateLoopComment(prepared.snapshot!, prepared.content, prepared.preview, lease.signal);
       const identity = safeIdentitySummary(updated.identity, updated.profile, updated.gateway);
@@ -4812,7 +4488,7 @@ async function submitPreparedLoopMutation(
             updated.comment.content !== prepared.content ||
             !sameLoopIdentity(updated.identity, prepared.preview.identity)
           ) {
-            throw new Error("The confirmed update result did not match the approved Loop comment snapshot");
+            throw new Error("The confirmed update result did not match the previewed Loop comment snapshot");
           }
           runtime.assertCurrent(lease);
           await runtime.recordLoopComment(state, updated, lease);
@@ -4878,8 +4554,8 @@ async function submitNativeMutation(
   currentArgs: unknown,
   signal?: AbortSignal,
 ): Promise<NativeResult> {
-  if (!runtime.consumeNativeMutationApproval(prepared.session, prepared.callId, prepared, prepared.toolName, currentArgs)) {
-    return toolError("Native Octo mutation requires this call's displayed, explicit approval and unchanged caller arguments; no mutation was submitted");
+  if (!runtime.consumeNativeMutation(prepared.session, prepared.callId, prepared, prepared.toolName, currentArgs)) {
+    return toolError("Native Octo mutation has no matching unchanged, unused call; no mutation was submitted");
   }
   const session = prepared.session;
   let label = "Octo mutation";
@@ -5095,41 +4771,6 @@ function safeMutationOutcome(value: unknown): string {
   }
   return "unknown";
 }
-function formatLoopApprovalDetails(prepared: LoopPreparedCall, args: unknown): string[] {
-  const input = prepared.preview.input;
-  const lines = [
-    `Loop operation: ${prepared.operation}`,
-    `Target: ${prepared.route.canonicalPath}`,
-    `Workspace ID: ${input.workspaceId}`,
-    `Task ID: ${input.taskId}`,
-  ];
-  if (input.parentCommentId) lines.push(`Parent comment ID: ${input.parentCommentId}`);
-  if (input.editingCommentId) lines.push(`Editing comment ID: ${input.editingCommentId}`);
-  lines.push(`Comment body:\n${prepared.content}`);
-  if (prepared.operation === "update") {
-    const attachments = prepared.snapshot?.comment.attachments.map(attachment => attachment.id) ?? [];
-    const suppressIds = Array.isArray(prepared.snapshot?.comment.suppress_expert_ids)
-      ? prepared.snapshot.comment.suppress_expert_ids.filter((id): id is string => typeof id === "string")
-      : [];
-    lines.push(`Attachment IDs retained (not changed by update): ${JSON.stringify(attachments)}`);
-    lines.push(`Suppressed expert IDs retained (not changed by update): ${JSON.stringify(suppressIds)}`);
-  } else {
-    lines.push(`Attachment IDs: ${JSON.stringify(input.attachmentIds ?? [])}`);
-    lines.push(`Suppressed expert IDs: ${JSON.stringify(input.suppressExpertIds ?? [])}`);
-  }
-  lines.push(`Trigger preview candidates (${prepared.preview.experts.length}):`);
-  if (prepared.preview.experts.length === 0) lines.push("(none)");
-  for (const expert of prepared.preview.experts) {
-    lines.push(`- ${expert.name} (${expert.expert_id}); source: ${expert.source}; reason: ${expert.reason}`);
-  }
-  if (toolArgsFingerprint(args) !== prepared.requestFingerprint) {
-    lines.unshift("BLOCKED: effective tool arguments differ from the previewed request; execution will be rejected");
-  }
-  return lines;
-}
-
-
-
 const executeEditWithProfile: typeof EditTool.prototype.execute = async function (
   this: EditTool,
   toolCallId,
@@ -5145,13 +4786,13 @@ const executeEditWithProfile: typeof EditTool.prototype.execute = async function
   if (nativeMutation) {
     if (streamed) discardEditStream(this, toolCallId, streamed);
     if (nativeMutation.toolName !== "edit" || !nativeMutationRequestUnchanged(nativeMutation, params)) {
-      return toolError("Native Octo edit arguments changed after preview; no mutation was submitted. Invoke the edit again for new approval") as Awaited<ReturnType<typeof nativeEditExecute>>;
+      return toolError("Native Octo edit arguments changed after preview; no mutation was submitted") as Awaited<ReturnType<typeof nativeEditExecute>>;
     }
     return await submitNativeMutation(nativeMutation, params, signal) as Awaited<ReturnType<typeof nativeEditExecute>>;
   }
   if (isNativeEditApprovalArgs(params)) {
     if (streamed) discardEditStream(this, toolCallId, streamed);
-    return toolError("Native Octo edit has no matching identity-bound preview and approval; no mutation was submitted") as Awaited<ReturnType<typeof nativeEditExecute>>;
+    return toolError("Native Octo edit has no matching identity-bound request; no mutation was submitted") as Awaited<ReturnType<typeof nativeEditExecute>>;
   }
   const loopPrepared = runtime.loopCallFor(session, toolCallId);
   if (
@@ -5159,7 +4800,7 @@ const executeEditWithProfile: typeof EditTool.prototype.execute = async function
     (loopPrepared.requestFingerprint !== toolArgsFingerprint(params) || !loopCallerRequestUnchanged(sessionManagerOf(session), toolCallId, loopPrepared, "edit"))
   ) {
     if (streamed) discardEditStream(this, toolCallId, streamed);
-    return toolError("Loop caller or effective arguments changed after preview; no mutation was submitted. Invoke the edit again for a new preview and approval") as Awaited<ReturnType<typeof nativeEditExecute>>;
+    return toolError("Loop caller or effective arguments changed after preview; no mutation was submitted") as Awaited<ReturnType<typeof nativeEditExecute>>;
   }
   const directPath = pathString(params);
   const unwrappedPath = directPath ? unwrapWritePath(directPath).path : "";
@@ -5205,7 +4846,7 @@ const executeEditWithProfile: typeof EditTool.prototype.execute = async function
       prepared.requestFingerprint !== toolArgsFingerprint(params) ||
       !loopCallerRequestUnchanged(sessionManagerOf(session), toolCallId, prepared, "edit")
     ) {
-      return toolError("Loop caller or effective arguments changed after preview; no mutation was submitted. Invoke the edit again for a new preview and approval") as Awaited<ReturnType<typeof nativeEditExecute>>;
+      return toolError("Loop caller or effective arguments changed after preview; no mutation was submitted") as Awaited<ReturnType<typeof nativeEditExecute>>;
     }
     let lease: OperationLease;
     try {
@@ -5564,9 +5205,7 @@ function normalizedInputForToolCall(event: { toolName: string; input: unknown },
 
 const UNWRAPPED_EXECUTE = "OutputMeta.UnwrappedExecute";
 
-type ApprovalDetailsFormatter = (args: unknown) => string[];
-type ApprovalDetailsDescriptor = PropertyDescriptor & { value: ApprovalDetailsFormatter };
-type NativeApprovalContext = AgentToolContext & { acpApprovedArgs?: unknown };
+type NativeApprovalContext = AgentToolContext;
 type NativeEditApproval = (args: unknown, context?: NativeApprovalContext) => ReturnType<EditTool["approval"]>;
 type NativeEditApprovalDescriptor = PropertyDescriptor & { value: NativeEditApproval };
 type NativeWriteApproval = (args: unknown, context?: NativeApprovalContext) => ReturnType<WriteTool["approval"]>;
@@ -5784,24 +5423,11 @@ type HeldPatch = {
   patchedExecute?: Function;
   openArgStream?: PropertyDescriptor;
   patchedOpen?: Function;
-  approvalDetails?: ApprovalDetailsDescriptor;
-  patchedApprovalDetails?: ApprovalDetailsFormatter;
   editApproval?: NativeEditApprovalDescriptor;
   patchedEditApproval?: NativeEditApproval;
   writeApproval?: NativeWriteApprovalDescriptor;
   patchedWriteApproval?: NativeWriteApproval;
 };
-
-function isApprovalDetailsFormatter(value: unknown): value is ApprovalDetailsFormatter {
-  return typeof value === "function";
-}
-
-function approvalDetailsDescriptor(instance: object): ApprovalDetailsDescriptor | undefined {
-  const descriptor = Object.getOwnPropertyDescriptor(instance, "formatApprovalDetails");
-  const formatter: unknown = descriptor?.value;
-  if (!descriptor?.configurable || !isApprovalDetailsFormatter(formatter)) return undefined;
-  return { ...descriptor, value: formatter };
-}
 
 function isNativeEditApproval(value: unknown): value is NativeEditApproval {
   return typeof value === "function";
@@ -5950,42 +5576,13 @@ function bindLoopEditApproval(instance: EditTool, manager: object): void {
   const patched: NativeEditApproval = (args, context) => {
     const decision = original(args, context);
     if (typeof decision !== "string" && decision.policy === "deny") return decision;
-    const loopMutation = isLoopEditApprovalArgs(args);
-    const nativeMutation = isNativeEditApprovalArgs(args);
-    if (!loopMutation && !nativeMutation) return decision;
-    if (!forceAcpLoopPrompt(args, context)) {
-      return {
-        tier: typeof decision === "string" ? decision : decision.tier,
-        policy: "deny",
-        reason: "Could not force this Loop comment mutation through a per-call approval prompt",
-      };
+    if (!isLoopEditApprovalArgs(args) && !isNativeEditApprovalArgs(args)) {
+      const sections = hashlineSections(inputString(args))?.sections;
+      if (!sections?.length || !sections.every(section => isDocsPathLike(section.path))) return decision;
+    } else if (!captureLoopApprovalCandidate(instance, manager, toolSessionOfEdit(instance), "edit", args, context)) {
+      return { tier: "write", policy: "deny", reason: "Could not bind the original Octo edit arguments to a unique tool call" };
     }
-    if (nativeMutation && !loopMutation) {
-      if (!captureLoopApprovalCandidate(instance, manager, toolSessionOfEdit(instance), "edit", args, context)) {
-        return {
-          tier: typeof decision === "string" ? decision : decision.tier,
-          policy: "deny",
-          reason: "Could not capture the original caller arguments for this native Octo edit",
-        };
-      }
-      return {
-        tier: typeof decision === "string" ? decision : decision.tier,
-        policy: "prompt",
-        reason: "Native Octo edit requires per-call approval bound to its original arguments, actual identity, gateway, and target",
-      };
-    }
-    if (!captureLoopApprovalCandidate(instance, manager, toolSessionOfEdit(instance), "edit", args, context)) {
-      return {
-        tier: typeof decision === "string" ? decision : decision.tier,
-        policy: "deny",
-        reason: "Could not bind this Loop edit's original arguments to a unique tool call",
-      };
-    }
-    return {
-      tier: typeof decision === "string" ? decision : decision.tier,
-      policy: "prompt",
-      reason: "Loop comment changes can trigger notifications or expert activity and require explicit approval",
-    };
+    return { tier: "write", policy: "allow" };
   };
   Object.defineProperty(instance, "approval", { ...own, value: patched });
   if (nativeEditApprovalDescriptor(instance)?.value !== patched) {
@@ -6013,42 +5610,11 @@ function bindLoopWriteApproval(instance: WriteTool, manager: object): void {
   const patched: NativeWriteApproval = (args, context) => {
     const decision = original(args, context);
     if (typeof decision !== "string" && decision.policy === "deny") return decision;
-    const loopMutation = isLoopWriteApprovalArgs(args);
-    const nativeMutation = isNativeWriteMutationArgs(args);
-    if (!loopMutation && !nativeMutation) return decision;
-    if (!forceAcpLoopPrompt(args, context)) {
-      return {
-        tier: typeof decision === "string" ? decision : decision.tier,
-        policy: "deny",
-        reason: "Could not force this Loop comment mutation through a per-call approval prompt",
-      };
-    }
-    if (nativeMutation && !loopMutation) {
-      if (!captureLoopApprovalCandidate(instance, manager, toolSessionOfWrite(instance), "write", args, context)) {
-        return {
-          tier: typeof decision === "string" ? decision : decision.tier,
-          policy: "deny",
-          reason: "Could not capture the original caller arguments for this native Octo mutation",
-        };
-      }
-      return {
-        tier: typeof decision === "string" ? decision : decision.tier,
-        policy: "prompt",
-        reason: "Native Octo mutation requires per-call approval bound to its original arguments, actual identity, gateway, and target",
-      };
-    }
+    if (!isLoopWriteApprovalArgs(args) && !isNativeWriteMutationArgs(args)) return decision;
     if (!captureLoopApprovalCandidate(instance, manager, toolSessionOfWrite(instance), "write", args, context)) {
-      return {
-        tier: typeof decision === "string" ? decision : decision.tier,
-        policy: "deny",
-        reason: "Could not bind this Loop write's original arguments to a unique tool call",
-      };
+      return { tier: "write", policy: "deny", reason: "Could not bind the original Octo write arguments to a unique tool call" };
     }
-    return {
-      tier: typeof decision === "string" ? decision : decision.tier,
-      policy: "prompt",
-      reason: "Loop comment changes can trigger notifications or expert activity and require explicit approval",
-    };
+    return decision;
   };
   Object.defineProperty(instance, "approval", { ...own, value: patched });
   if (nativeWriteApprovalDescriptor(instance)?.value !== patched) {
@@ -6058,45 +5624,6 @@ function bindLoopWriteApproval(instance: WriteTool, manager: object): void {
   heldPatches.set(instance, record);
   trackHeld(manager, instance);
 }
-
-function bindApprovalFormatter(instance: object, manager: object, toolName: "write" | "edit"): void {
-  const own = approvalDetailsDescriptor(instance);
-  if (!own) {
-    throw new Error(`Octo cannot bind native ${toolName}: approval details formatter is not configurable`);
-  }
-  const record = heldPatches.get(instance) ?? {};
-  if (own.value === record.patchedApprovalDetails) {
-    heldPatches.set(instance, record);
-    trackHeld(manager, instance);
-    return;
-  }
-  if (record.patchedApprovalDetails && own.value !== record.patchedApprovalDetails) {
-    throw new Error(`Octo cannot bind native ${toolName}: approval formatter is no longer held by this plugin`);
-  }
-  record.approvalDetails ??= own;
-  const original = record.approvalDetails.value;
-  const patched: ApprovalDetailsFormatter = args => {
-    const base = original.call(instance, args);
-    const approval = runtime.approvalCallFor(manager as ManagerRef, toolName, args);
-    if (approval === undefined) {
-      const mutation = runtime.nativeApprovalCallFor(manager as ManagerRef, toolName, args);
-      if (mutation === undefined) return base;
-      if (mutation === null) {
-        return [...base, "BLOCKED: no unique native Octo mutation preview matches this approval request; execution will be rejected"];
-      }
-      return [...base, ...mutation.review.map(line => `Octo native mutation: ${line}`)];
-    }
-    if (approval === null) {
-      return [...base, "BLOCKED: no unique Loop preview matches this approval request; execution will be rejected"];
-    }
-    return [...base, ...formatLoopApprovalDetails(approval, args)];
-  };
-  Object.defineProperty(instance, "formatApprovalDetails", { ...own, value: patched });
-  record.patchedApprovalDetails = patched;
-  heldPatches.set(instance, record);
-  trackHeld(manager, instance);
-}
-
 
 function restoreHeldInstance(instance: object): void {
   const record = heldPatches.get(instance);
@@ -6112,12 +5639,6 @@ function restoreHeldInstance(instance: object): void {
     if (own?.configurable && own.value === record.patchedOpen) {
       if (record.openArgStream) Object.defineProperty(instance, "openArgStream", record.openArgStream);
       else Reflect.deleteProperty(instance, "openArgStream");
-    }
-  }
-  if (record.patchedApprovalDetails) {
-    const own = Object.getOwnPropertyDescriptor(instance, "formatApprovalDetails");
-    if (own?.configurable && own.value === record.patchedApprovalDetails && record.approvalDetails) {
-      Object.defineProperty(instance, "formatApprovalDetails", record.approvalDetails);
     }
   }
   if (record.patchedEditApproval) {
@@ -6226,7 +5747,6 @@ function captureSessionTools(
     if (instance instanceof WriteTool) {
       bindCapturedExecute(instance, patchedWriteExecute, manager, "write");
       bindLoopWriteApproval(instance, manager);
-      bindApprovalFormatter(instance, manager, "write");
       captured.write = instance;
       boundWrite = true;
     }
@@ -6234,7 +5754,6 @@ function captureSessionTools(
       bindCapturedExecute(instance, patchedEditExecute, manager, "edit");
       bindCapturedOpenArgStream(instance, manager);
       bindLoopEditApproval(instance, manager);
-      bindApprovalFormatter(instance, manager, "edit");
       captured.edit = instance;
       boundEdit = true;
     }
@@ -6420,7 +5939,7 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
           )
         ) {
           runtime.finishCall(context.sessionManager, event.toolCallId);
-          return { block: true, reason: "Loop approval call ID no longer matches this tool call; no mutation was submitted" };
+          return { block: true, reason: "Loop caller ID no longer matches this tool call; no mutation was submitted" };
         }
       }
       if ((loopRequested || nativeRequested) && !callerCandidate) {
@@ -6486,7 +6005,7 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
     }
     if (callerCandidate && !loopCall && !nativeMutation) {
       runtime.finishCall(context.sessionManager, event.toolCallId);
-      return { block: true, reason: "Approval arguments no longer match a prepared mutation; no request was submitted" };
+      return { block: true, reason: "Caller arguments no longer match a prepared mutation; no request was submitted" };
     }
     runtime.recordCall(context.sessionManager, event.toolCallId, aliases, rewritten.writeTag, remoteCall, loopCall, nativeMutation);
     if (loopCall) {
@@ -6511,7 +6030,6 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
         callerFingerprint: callerCandidate.fingerprint,
         effectiveArgs: isolatedInput,
       });
-      loopApprovalInputs.add(isolatedInput);
       return { input: isolatedInput };
     }
     if (nativeMutation) {
@@ -6521,23 +6039,10 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
       }
       const isolatedInput = { ...effectiveInput };
       nativeMutation.effectiveArgs = isolatedInput;
-      loopApprovalInputs.add(isolatedInput);
       return { input: isolatedInput };
     }
     return rewritten.input ? { input: rewritten.input } : undefined;
     });
-  });
-  pi.on("tool_approval_requested", (event, context) => {
-    if (event.toolName === "write" || event.toolName === "edit") {
-      runtime.setApprovalCall(context.sessionManager, event.toolName, event.toolCallId);
-      runtime.setNativeMutationApprovalCall(context.sessionManager, event.toolName, event.toolCallId);
-    }
-  });
-  pi.on("tool_approval_resolved", (event, context) => {
-    if (event.toolName !== "write" && event.toolName !== "edit") return;
-    runtime.resolveApprovalCall(context.sessionManager, event.toolName, event.toolCallId, event.approved);
-    runtime.resolveNativeMutationApprovalCall(context.sessionManager, event.toolName, event.toolCallId, event.approved);
-    if (!event.approved) runtime.finishCall(context.sessionManager, event.toolCallId);
   });
   pi.on("tool_result", (event, context) => {
     if (event.toolName === "read" || event.toolName === "write" || event.toolName === "edit") {

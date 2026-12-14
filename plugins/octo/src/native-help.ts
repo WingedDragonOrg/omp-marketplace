@@ -8,7 +8,7 @@ const HELP_TEXT: Record<NativeHelpNamespace, string> = {
 - 对已有文档使用 \`write\` 整体替换，或在先读取后用 hashline \`edit\` 修改；写入使用服务端版本检查。
 - 创建可在线编辑的 Markdown 文档：写入 \`octo://drive/spaces/<spaceId>/folders/<folderId>/documents/<percent-encoded-title>?profile=<name>\`。使用 \`folders/0\` 表示空间根目录；成功结果含文档 ID 和可继续编辑的 Docs URI。
 - HTML 源码直接读取 \`octo://html/<docRef>\`；在先读取后用 \`write\` 整体替换或用 hashline \`edit\` 修改。创建使用 \`octo://html/documents/<percent-encoded-title>\`；要同时挂载到 Drive，使用 \`octo://drive/spaces/<spaceId>/folders/<folderId>/html/<percent-encoded-title>\`。
-- HTML、Drive 与 Loop 变更须经过本次调用的明确审批；审批绑定原始参数、实际身份、网关和目标。plan mode 禁止的变更会失败。结果未知时不要重试，先核实资源。
+- 所有 Octo 原生操作由插件免审批，仍遵循 plan mode 和显式 deny。必要的预览和触发校验在内部进行，无需展示；变更绑定原始参数、实际身份、网关和目标。结果未知时不要重试，先核实资源。
 - 在 Settings → Tools → Available Tools 的 Octo profile 设置默认身份，默认是 \`default\`。唯一、非空的 URI \`?profile=<name>\` 优先于设置；设置为 default 时沿用环境凭据优先级。task credential mode 使用任务身份，不接受显式 profile。`,
 
   drive: `Octo Drive（本地帮助：\`octo://_help/drive\`；不会访问服务端）
@@ -25,17 +25,18 @@ const HELP_TEXT: Record<NativeHelpNamespace, string> = {
   *** Move to: octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>
   *** End Patch
   \`\`\`
-  审批会显示目标及移动/重命名步骤；两步操作可能部分成功，不回滚也不自动重试。MV 不编辑 blob 正文、不改变文件 ID；不支持删除。
+  移动与重命名可能部分成功，不回滚也不自动重试。MV 不编辑 blob 正文、不改变文件 ID；不支持删除。
+- 所有 Octo 原生操作由插件免审批，仍遵循 plan mode 和显式 deny；操作绑定原始参数、身份、网关和快照，提交前重新核验。
 - 在 Settings → Tools → Available Tools 的 Octo profile 设置默认身份，默认是 \`default\`。\`?profile=<name>\` 优先于设置；设置为 default 时沿用环境凭据优先级。task credential mode 使用任务身份，不接受显式 profile。`,
 
   loop: `Octo Loop（本地帮助：\`octo://_help/loop\`；不会访问服务端）
 
 - 读取 \`octo://loop/workspaces/\` 列出工作区；读取 \`octo://loop/workspaces/<workspaceId>/tasks/\` 列出任务，读取 \`octo://loop/workspaces/<workspaceId>/tasks/<taskId>\` 获取任务，读取 \`.../comments/\` 列出评论及附件信息。列表和任务以 JSON 返回。
-- 任务创建使用 \`write .../tasks/new\`，更新使用 \`write .../tasks/<taskId>\`；正文是 CLI 支持字段的 JSON。更新是部分更新，只提交明确提供的字段；已有任务须先读取。审批展示字段及可能的状态、指派或通知副作用。
+- 使用 \`write .../tasks/new\` 创建任务。正文为 JSON，例如 \`{"title":"修复登录问题"}\`。更新前先读取任务，再用 \`write .../tasks/<taskId>\` 提交要修改的 JSON 字段。仅提交用户要求的字段，指派或状态变更可能触发执行或通知。
 - 读取 \`.../comments/<commentId>\` 获取评论正文。评论 ID、任务 ID 和工作区 ID 必须是 UUID。
 - 对已有评论使用 \`write\` 更新整个正文，或先读取再用单一 whole-body hashline \`edit\` 编辑。写入 \`.../comments/new\` 创建评论，写入 \`.../comments/<commentId>/replies/new\` 回复；内容为 JSON，例如 \`{"content":"正文","attachment_ids":[],"suppress_expert_ids":[]}\`。
-- 评论创建、回复、修改以及任务创建和更新都会显示本次变更预览并要求明确审批。评论可能触发通知或专家活动；附件可用 \`octo-cli loop attachment upload/download\` 管理，再将上传返回的 ID 放入 \`attachment_ids\`。
-- 提交前会检查调用时固定的身份、网关和快照；失败、取消或结果未知时不会自动重试。身份或目标变化后必须重新读取并审批。
+- 所有 Octo 原生操作由插件免审批，仍遵循 plan mode 和显式 deny。评论可能触发通知或专家活动；必要的预览和触发校验在内部进行，缺少权威触发信息时不提交。附件可用 \`octo-cli loop attachment upload/download\` 管理，再将上传返回的 ID 放入 \`attachment_ids\`。
+- 提交前会检查调用时固定的身份、网关和快照；失败、取消或结果未知时不会自动重试。身份或目标变化后必须重新读取并发起调用。
 - 在 Settings → Tools → Available Tools 的 Octo profile 设置默认身份，默认是 \`default\`。\`?profile=<name>\` 优先于设置；设置为 default 时沿用环境凭据优先级。task credential mode 使用任务身份，不接受显式 profile。`,
 };
 

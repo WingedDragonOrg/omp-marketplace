@@ -21,7 +21,7 @@ type GatewayCall = {
   body?: Record<string, unknown>;
 };
 
-test("real OMP routes Drive MV and Loop task CRUD through octo-cli with approval and concurrency guards", async () => {
+test("real OMP routes Drive MV and Loop task CRUD without approval while preserving concurrency guards", async () => {
   const calls: GatewayCall[] = [];
   let gatewayUrl = "";
   let driveNode: Record<string, unknown> = {
@@ -207,17 +207,22 @@ globalThis.fetch = (input, init) => {
 };
 const sessions = [];
 const prompts = [];
-function gate() { return { started: Promise.withResolvers(), release: Promise.withResolvers() }; }
-async function waitForPrompt(pending, operation, label) {
+const pendingGates = new Map();
+globalThis.__octoDriveLoopGates = pendingGates;
+await Bun.write(process.env.CRUD_CWD + "/gate.ts", 'export default function(pi) { pi.on("tool_call", async event => { const gate = globalThis.__octoDriveLoopGates.get(event.toolCallId); if (gate) { gate.started.resolve(); await gate.release.promise; } }); }');
+function gate(callId) {
+  const pending = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  pendingGates.set(callId, pending);
+  return pending;
+}
+async function waitForGate(pending, operation, label) {
   const outcome = await Promise.race([
-    pending.started.promise.then(prompt => ({ kind: "prompt", prompt })),
+    pending.started.promise.then(() => ({ kind: "gate" })),
     operation.then(result => ({ kind: "completed", result })),
   ]);
-  if (outcome.kind !== "prompt") throw new Error(label + " completed before requesting approval: " + JSON.stringify(outcome.result));
-  return outcome.prompt;
+  if (outcome.kind !== "gate") throw new Error(label + " completed before the tool-call gate: " + JSON.stringify(outcome.result));
 }
 async function openSession(name) {
-  const gates = [];
   const settings = Settings.isolated({
     "edit.enforceSeenLines": false,
     "tools.approvalMode": "always-ask",
@@ -232,7 +237,7 @@ async function openSession(name) {
     agentDir: process.env.CRUD_CWD + "/.agent-" + name,
     sessionManager: SessionManager.inMemory(process.env.CRUD_CWD),
     settings,
-    additionalExtensionPaths: [process.env.CRUD_PLUGIN],
+    additionalExtensionPaths: [process.env.CRUD_PLUGIN, process.env.CRUD_CWD + "/gate.ts"],
     disableExtensionDiscovery: true,
     enableMCP: false,
     enableLsp: false,
@@ -257,8 +262,6 @@ async function openSession(name) {
       setWidget: () => {},
       approve: async prompt => {
         prompts.push({ session: name, full: prompt.full });
-        const pending = gates.shift();
-        if (pending) { pending.started.resolve(prompt.full); await pending.release.promise; }
         return "once";
       },
     },
@@ -266,7 +269,7 @@ async function openSession(name) {
     reportRuntimeError: error => console.error(error.error),
   });
   await session.runToolRegistryMutation(async () => {});
-  return { session, gates };
+  return { session };
 }
 function flatten(result) {
   if (!result) return { isError: true, text: "tool result missing" };
@@ -302,9 +305,9 @@ try {
   const driveContent = await invoke(primary, "read", { path: source + "/content" }, "drive-content-primary");
   const crossSessionMove = await invoke(secondary, "edit", { input: movePatch(source, target) }, "drive-cross-session-move");
   const beforeIdentity = await stats();
-  const driveGate = gate(); primary.gates.push(driveGate);
+  const driveGate = gate("drive-identity-race");
   const pendingDriveMove = invoke(primary, "edit", { input: movePatch(source, target) }, "drive-identity-race");
-  const drivePrompt = await waitForPrompt(driveGate, pendingDriveMove, "Drive MV");
+  await waitForGate(driveGate, pendingDriveMove, "Drive MV");
   await relogin(${JSON.stringify(tokenB)});
   driveGate.release.resolve();
   const identityRejectedMove = await pendingDriveMove;
@@ -319,25 +322,32 @@ try {
 
   const taskPath = "octo://loop/workspaces/${workspaceId}/tasks/${taskId}";
   const taskReadA = await invoke(primary, "read", { path: taskPath }, "task-read-a");
+  const taskList = "octo://loop/workspaces/${workspaceId}/tasks";
+  const listWrites = [];
+  for (const path of [taskList, taskList + "/"]) {
+    listWrites.push(await invoke(primary, "write", { path, content: '{"title":"Wrong path"}' }, "list-write-" + listWrites.length));
+  }
+  const promptsBeforeCreate = prompts.length;
   const taskCreate = await invoke(primary, "write", { path: "octo://loop/workspaces/${workspaceId}/tasks/new", content: JSON.stringify({ title: "Created task", description: "Must survive partial update" }) }, "task-create");
+  const createPrompts = prompts.length - promptsBeforeCreate;
   const createdTaskPath = "octo://loop/workspaces/${workspaceId}/tasks/${createdTaskId}";
   const createdTaskRead = await invoke(primary, "read", { path: createdTaskPath }, "created-task-read");
   const taskUpdate = await invoke(primary, "write", { path: createdTaskPath, content: JSON.stringify({ title: "Updated task" }) }, "task-partial-update");
   const updatedTaskRead = await invoke(primary, "read", { path: createdTaskPath }, "updated-task-read");
 
-  const staleGate = gate(); primary.gates.push(staleGate);
+  const staleGate = gate("task-stale-update");
   const pendingStaleUpdate = invoke(primary, "write", { path: taskPath, content: JSON.stringify({ title: "Must not overwrite B" }) }, "task-stale-update");
-  const stalePrompt = await waitForPrompt(staleGate, pendingStaleUpdate, "Loop task update");
+  await waitForGate(staleGate, pendingStaleUpdate, "Loop task update");
   await control("/__set-task", { task_id: ${JSON.stringify(taskId)}, title: "Remote B" });
-  const sameSessionReadB = await invoke(primary, "read", { path: taskPath }, "task-read-b-during-approval");
+  const sameSessionReadB = await invoke(primary, "read", { path: taskPath }, "task-read-b-during-pending-update");
   staleGate.release.resolve();
   const staleTaskUpdate = await pendingStaleUpdate;
   const finalTaskState = await (await fetch(gateway + "/__state")).json();
   const finalStats = await stats();
   console.log(JSON.stringify({
-    driveRead, driveContent, crossSessionMove, beforeIdentity, drivePrompt, identityRejectedMove, afterIdentity,
+    driveRead, driveContent, crossSessionMove, beforeIdentity, identityRejectedMove, afterIdentity,
     driveReadAfterIdentity, successfulMove, driveVerified, nodeAfterMove, blobWrite, blobEdit, deletion,
-    taskReadA, taskCreate, createdTaskRead, taskUpdate, updatedTaskRead, stalePrompt, sameSessionReadB,
+    taskReadA, listWrites, taskCreate, createPrompts, createdTaskRead, taskUpdate, updatedTaskRead, sameSessionReadB,
     staleTaskUpdate, finalTaskState, finalStats, prompts,
   }));
 } finally {
@@ -367,6 +377,8 @@ try {
       blobEdit: { isError: true },
       deletion: { isError: true },
       taskReadA: { isError: false },
+      listWrites: [0, 1].map(() => ({ isError: true, text: expect.stringContaining("/tasks/new") })),
+      createPrompts: 0,
       taskCreate: { isError: false },
       createdTaskRead: { isError: false },
       taskUpdate: { isError: false },
@@ -376,17 +388,12 @@ try {
       finalStats: { driveMutations: 2, taskCreates: 1, taskUpdates: 1 },
     });
     const record = result as {
-      drivePrompt: string;
-      stalePrompt: string;
       successfulMove: { text: string };
       updatedTaskRead: { text: string };
       sameSessionReadB: { text: string };
       finalTaskState: { driveNode: Record<string, unknown>; tasks: Record<string, Record<string, unknown>> };
       prompts: Array<{ session: string; full: string }>;
     };
-    expect(record.drivePrompt).toContain("Drive MV");
-    expect(record.drivePrompt).toContain("renamed name.md");
-    expect(record.stalePrompt).toContain("Must not overwrite B");
     expect(record.successfulMove.text).toContain(driveFileId);
     expect(record.updatedTaskRead.text).toContain("Must survive partial update");
     expect(record.sameSessionReadB.text).toContain("Remote B");
@@ -401,7 +408,7 @@ try {
       description: "Must survive partial update",
     });
     expect(record.finalTaskState.tasks[taskId]).toMatchObject({ title: "Remote B" });
-    expect(record.prompts.some((prompt) => prompt.full.includes("not authoritatively previewed"))).toBe(true);
+    expect(record.prompts).toEqual([]);
 
     const moveCalls = calls.filter((call) => call.method === "POST" && (call.path.endsWith("/move") || call.path.endsWith("/rename")));
     expect(moveCalls.map((call) => call.path.endsWith("/move") ? "move" : "rename")).toEqual(["move", "rename"]);

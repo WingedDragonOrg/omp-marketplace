@@ -25,7 +25,6 @@ type GatewayRequest = {
   body?: unknown;
   credential: string | null;
 };
-type ApprovalPrompt = { full: string };
 
 function startGateway() {
   let commentBody = "Comment A line 1\nComment A line 2";
@@ -509,10 +508,12 @@ test("real OMP routes Loop workspace, tasks, comments and guarded writes through
   const approvalHookPath = join(cwd, "loop-approval-race-hook.ts");
   await writeFile(approvalHookPath, `
 export default function (pi) {
-  pi.on("tool_approval_requested", async event => {
-    if (event.toolCallId !== "concurrent-loop-A" && event.toolCallId !== "loop-before-local-B") return;
+  pi.on("tool_call", async event => {
+    if (!["concurrent-loop-A", "loop-before-local-B", "comment-tamper-after-preview",
+      "edit-tamper-after-approval", "abort-before-cli-spawn",
+      "profile-change-during-approval", "profile-update-change-during-approval"].includes(event.toolCallId)) return;
     const response = await fetch(process.env.OCTO_LOOP_GATEWAY + "/__hold_approval_a", { method: "POST" });
-    if (!response.ok) throw new Error("Loop approval race gate failed: " + response.status);
+    if (!response.ok) throw new Error("Loop mutation race gate failed: " + response.status);
   });
 }
 `);
@@ -791,12 +792,8 @@ try {
     path: replyPath,
     content: JSON.stringify({ content: "Preview transport failure", attachment_ids: ["${ATTACHMENT_ID}"], suppress_expert_ids: [] }),
   }, "comment-reply-preview-failure");
-  const tamperGate = {
-    started: Promise.withResolvers(),
-    release: Promise.withResolvers(),
-  };
-  const tamperApproval = { prompts: [], answer: "once", gate: tamperGate };
-  const tamperSession = await openSession("tamper", { approvalMode: "yolo", approvalCapture: tamperApproval });
+  const tamperApproval = { prompts: [], answer: "once" };
+  const tamperSession = await openSession("tamper", { approvalMode: "yolo", approvalCapture: tamperApproval, extensionPaths: [process.env.OCTO_LOOP_APPROVAL_HOOK] });
   const tamperArgs = {
     path: newCommentPath,
     content: JSON.stringify({
@@ -806,28 +803,23 @@ try {
     }),
   };
   const pendingTamper = invoke("write", tamperArgs, "comment-tamper-after-preview", tamperSession);
-  result.approval.tamperPrompt = await Promise.race([
-    tamperGate.started.promise,
-    pendingTamper.then(() => null),
-  ]);
-  if (result.approval.tamperPrompt) {
+  result.approval.tamperGateStarted = await waitForApprovalAGate(pendingTamper);
+  if (result.approval.tamperGateStarted) {
     tamperArgs.content = JSON.stringify({
       content: "Mutated after approval prompt",
       attachment_ids: [],
       suppress_expert_ids: [],
     });
-    tamperGate.release.resolve();
+    await control("/__release_approval_a");
   }
   result.approval.tamper = await pendingTamper;
   result.approval.tamperPromptCount = tamperApproval.prompts.length;
-  const editTamperGate = {
-    started: Promise.withResolvers(),
-    release: Promise.withResolvers(),
-  };
-  const editTamperApproval = { prompts: [], answer: "once", gate: editTamperGate };
+  await control("/__reset_approval_a");
+  const editTamperApproval = { prompts: [], answer: "once" };
   const editTamperSession = await openSession("edit-tamper", {
     approvalMode: "yolo",
     approvalCapture: editTamperApproval,
+    extensionPaths: [process.env.OCTO_LOOP_APPROVAL_HOOK],
     toolNames: ["read", "write", "edit"],
   });
   result.approval.editTamperTargetBaseline = await invoke(
@@ -847,17 +839,14 @@ try {
   };
   const editTamperUpdatesBefore = (await (await fetch(gateway + "/__stats")).json()).commentUpdateRequests;
   const pendingEditTamper = invoke("edit", editTamperArgs, "edit-tamper-after-approval", editTamperSession);
-  result.approval.editTamperPrompt = await Promise.race([
-    editTamperGate.started.promise,
-    pendingEditTamper.then(() => null),
-  ]);
-  if (result.approval.editTamperPrompt) {
+  result.approval.editTamperGateStarted = await waitForApprovalAGate(pendingEditTamper);
+  if (result.approval.editTamperGateStarted) {
     editTamperArgs.input = patch(
       header(result.approval.editTamperOtherBaseline.text),
       1,
       "Mutated edit target after approval",
     );
-    editTamperGate.release.resolve();
+    await control("/__release_approval_a");
   }
   result.approval.editTamper = await pendingEditTamper;
   const editTamperUpdatesAfter = (await (await fetch(gateway + "/__stats")).json()).commentUpdateRequests;
@@ -866,8 +855,8 @@ try {
   await control("/__set_comment", { content: "Update outcome unknown" });
 
   const mandatoryApproval = { prompts: [], answer: "once" };
-  const mandatory = await openSession("mandatory-approval", {
-    approvalMode: "yolo",
+  const mandatory = await openSession("no-approval", {
+    approvalMode: "write",
     approvalCapture: mandatoryApproval,
   });
   result.approval.yoloCreate = await invoke("write", {
@@ -877,30 +866,14 @@ try {
       attachment_ids: ["${ATTACHMENT_ID}"],
       suppress_expert_ids: ["${SUPPRESS_EXPERT_ID}"],
     }),
-  }, "yolo-mandatory-create", mandatory);
-  result.approval.yoloPrompt = mandatoryApproval.prompts[0] || null;
+  }, "no-approval-create", mandatory);
+  result.approval.noApprovalPrompts = mandatoryApproval.prompts;
   const headless = await openSession("headless-yolo", { approvalMode: "yolo" });
   result.approval.noUiCreate = await invoke("write", {
     path: newCommentPath,
     content: JSON.stringify({ content: "Headless approval must fail closed", attachment_ids: [], suppress_expert_ids: [] }),
   }, "headless-yolo-create", headless);
-  const acpApproval = { prompts: [], answer: "once" };
-  const acp = await openSession("acp-allow-always", {
-    approvalMode: "yolo",
-    approvalCapture: acpApproval,
-  });
-  const acpApprovedArgs = {
-    path: newCommentPath,
-    content: JSON.stringify({ content: "ACP allow_always must still prompt", attachment_ids: [], suppress_expert_ids: [] }),
-  };
-  result.approval.acpAllowAlways = await invoke(
-    "write",
-    acpApprovedArgs,
-    "acp-allow-always",
-    acp,
-    { context: { acpApprovedArgs } },
-  );
-  result.approval.acpAllowAlwaysPrompts = acpApproval.prompts;
+  await control("/__reset_approval_a");
 
   const concurrentApproval = { prompts: [], answer: "once" };
   const concurrent = await openSession("concurrent-approval", {
@@ -920,9 +893,7 @@ try {
   result.approval.concurrentGateStarted = await waitForApprovalAGate(pendingConcurrentA);
   const pendingConcurrentB = invoke("write", concurrentArgsB, "concurrent-loop-B", concurrent);
   result.approval.concurrentB = await pendingConcurrentB;
-  result.approval.concurrentBPromptWhileAWaiting = concurrentApproval.prompts.some(
-    prompt => prompt.full.includes("Concurrent preview B"),
-  );
+  result.approval.concurrentBWhileAWaiting = !result.approval.concurrentB.isError;
   await control("/__release_approval_a");
   result.approval.concurrentA = await pendingConcurrentA;
   result.approval.concurrentPrompts = concurrentApproval.prompts;
@@ -945,24 +916,23 @@ try {
   result.approval.localWriteLoopA = await pendingLoopWriteDuringLocal;
   result.approval.concurrentPrompts = concurrentApproval.prompts;
 
+  await control("/__reset_approval_a");
   const abortController = new AbortController();
-  const abortApproval = {
-    prompts: [],
-    answer: "once",
-    beforeAnswer: async () => abortController.abort(new DOMException("cancelled before submission", "AbortError")),
-  };
   const abortSession = await openSession("abort-before-spawn", {
     approvalMode: "yolo",
-    approvalCapture: abortApproval,
+    extensionPaths: [process.env.OCTO_LOOP_APPROVAL_HOOK],
   });
-  result.failures.abortBeforeSpawn = await invoke(
+  const pendingAbort = invoke(
     "write",
     { path: newCommentPath, content: JSON.stringify({ content: "Aborted before CLI spawn", attachment_ids: [], suppress_expert_ids: [] }) },
     "abort-before-cli-spawn",
     abortSession,
     { signal: abortController.signal },
   );
-  result.failures.abortBeforeSpawnPromptCount = abortApproval.prompts.length;
+  result.failures.abortGateStarted = await waitForApprovalAGate(pendingAbort);
+  abortController.abort(new DOMException("cancelled before submission", "AbortError"));
+  await control("/__release_approval_a");
+  result.failures.abortBeforeSpawn = await pendingAbort;
 
 
   const beforePlan = (await (await fetch(gateway + "/__stats")).json()).commentPageRequests;
@@ -978,9 +948,10 @@ try {
   primary.setPlanModeState(undefined);
   result.plan.commentPageReads = (await (await fetch(gateway + "/__stats")).json()).commentPageRequests - beforePlan;
 
-  const deniedApproval = { prompts: [], answer: "deny" };
+  const deniedApproval = { prompts: [], answer: "once" };
   const denied = await openSession("denied", {
     approvalMode: "yolo",
+    approval: { write: "deny" },
     approvalCapture: deniedApproval,
     toolNames: ["read", "write", "edit"],
   });
@@ -1022,31 +993,26 @@ try {
     for (const key of profileEnvKeys.slice(3)) delete process.env[key];
     process.env.OCTO_CONFIG_DIR = process.env.OCTO_LOOP_PROFILE_HOME;
     await loginDefaultProfile("ob_loop_profile_a", "bf_loop_profile_a");
-    const profileApproval = {
-      prompts: [],
-      answer: "once",
-      beforeAnswer: async () => loginDefaultProfile("ob_loop_profile_b", "bf_loop_profile_b"),
-    };
-    const profileSession = await openSession("profile-change-during-approval", {
+    await control("/__reset_approval_a");
+    const profileSession = await openSession("profile-change-during-preview", {
       approvalMode: "yolo",
-      approvalCapture: profileApproval,
+      extensionPaths: [process.env.OCTO_LOOP_APPROVAL_HOOK],
     });
-    result.identity.profileChangedWrite = await invoke(
+    const pendingProfileWrite = invoke(
       "write",
       { path: newCommentPath, content: JSON.stringify({ content: "Profile identity changed during approval", attachment_ids: [], suppress_expert_ids: [] }) },
       "profile-change-during-approval",
       profileSession,
     );
-    result.identity.profileChangedPrompt = profileApproval.prompts[0] || null;
+    result.identity.profileChangedGateStarted = await waitForApprovalAGate(pendingProfileWrite);
+    await loginDefaultProfile("ob_loop_profile_b", "bf_loop_profile_b");
+    await control("/__release_approval_a");
+    result.identity.profileChangedWrite = await pendingProfileWrite;
     await loginDefaultProfile("ob_loop_profile_a", "bf_loop_profile_a");
-    const profileUpdateApproval = {
-      prompts: [],
-      answer: "once",
-      beforeAnswer: async () => loginDefaultProfile("ob_loop_profile_b", "bf_loop_profile_b"),
-    };
-    const profileUpdateSession = await openSession("profile-update-change-during-approval", {
+    await control("/__reset_approval_a");
+    const profileUpdateSession = await openSession("profile-update-change-during-preview", {
       approvalMode: "yolo",
-      approvalCapture: profileUpdateApproval,
+      extensionPaths: [process.env.OCTO_LOOP_APPROVAL_HOOK],
     });
     result.identity.profileUpdateBaseline = await invoke(
       "read",
@@ -1054,13 +1020,16 @@ try {
       "profile-update-baseline",
       profileUpdateSession,
     );
-    result.identity.profileChangedUpdate = await invoke(
+    const pendingProfileUpdate = invoke(
       "write",
       { path: targetCommentPath, content: "Profile update identity changed during approval" },
       "profile-update-change-during-approval",
       profileUpdateSession,
     );
-    result.identity.profileChangedUpdatePrompt = profileUpdateApproval.prompts[0] || null;
+    result.identity.profileUpdateGateStarted = await waitForApprovalAGate(pendingProfileUpdate);
+    await loginDefaultProfile("ob_loop_profile_b", "bf_loop_profile_b");
+    await control("/__release_approval_a");
+    result.identity.profileChangedUpdate = await pendingProfileUpdate;
   } finally {
     for (const [key, value] of savedProfileEnv) {
       if (value === undefined) delete process.env[key];
@@ -1193,7 +1162,7 @@ try {
     expect(gateway.commentUpdates.filter(request => (request.body as { content?: string } | undefined)?.content === "Cross-identity overwrite")).toHaveLength(0);
     expect(result.identity.profileChangedWrite.isError).toBe(true);
     expect(result.identity.profileChangedWrite.text).toMatch(/identity|profile|credential|session|changed/i);
-    expect(result.identity.profileChangedPrompt).toBeDefined();
+    expect(result.identity.profileChangedGateStarted).toBe(true);
     const profilePreview = gateway.previewRequests.filter(request => (request.body as { content?: string } | undefined)?.content === "Profile identity changed during approval");
     expect(profilePreview).toHaveLength(1);
     expect(profilePreview[0]!.credential).toContain("bf_loop_profile_a");
@@ -1201,8 +1170,7 @@ try {
     expect(result.identity.profileChangedUpdate.isError).toBe(true);
     expect(result.identity.profileChangedUpdate.text, JSON.stringify(result.identity.profileUpdateBaseline)).toMatch(/identity|profile|credential|session|changed/i);
     expect(result.identity.profileUpdateBaseline.isError).toBe(false);
-    expect(result.identity.profileChangedUpdatePrompt).toBeDefined();
-    expect(result.identity.profileChangedUpdatePrompt.full).toContain("Profile update identity changed during approval");
+    expect(result.identity.profileUpdateGateStarted).toBe(true);
     expect(gateway.commentUpdates.filter(request => (request.body as { content?: string } | undefined)?.content === "Profile update identity changed during approval")).toHaveLength(0);
     expect(gateway.requests.some(request =>
       request.method === "GET" &&
@@ -1237,9 +1205,8 @@ try {
     expect(gateway.commentUpdates.filter(request => request.path === `/fleet/api/v1/comments/${TARGET_COMMENT_ID}`)).toHaveLength(3);
     expect(result.approval.editTamperTargetBaseline.isError).toBe(false);
     expect(result.approval.editTamperOtherBaseline.isError).toBe(false);
-    expect(result.approval.editTamperPrompt).toBeDefined();
-    expect(result.approval.editTamperPrompt.full).toContain("Approved edit original");
-    expect(result.approval.editTamperPromptCount).toBe(1);
+    expect(result.approval.editTamperGateStarted).toBe(true);
+    expect(result.approval.editTamperPromptCount).toBe(0);
     expect(result.approval.editTamper.isError).toBe(true);
     expect(result.approval.editTamper.text).toMatch(/changed after preview|no mutation was submitted/i);
     expect(result.approval.editTamperPatchCount).toBe(0);
@@ -1256,8 +1223,7 @@ try {
     expect(result.writes.createOutcomeUnknown.isError).toBe(true);
     expect(result.writes.createOutcomeUnknown.text).toMatch(/unknown|uncertain|re.?read|verify/i);
     expect(result.writes.replyPreviewFailure.isError).toBe(true);
-    expect(result.approval.primaryPrompts.some((prompt: ApprovalPrompt) => prompt.full.includes("Preview missing authority"))).toBe(false);
-    expect(result.approval.primaryPrompts.some((prompt: ApprovalPrompt) => prompt.full.includes("Preview transport failure"))).toBe(false);
+    expect(result.approval.primaryPrompts).toHaveLength(0);
     expect(result.writes.replyConflictingParent.isError).toBe(true);
     expect(result.writes.injection.isError).toBe(false);
     const injectionBody = {
@@ -1313,69 +1279,36 @@ try {
     const mandatoryPreview = gateway.previewRequests.find(request => (request.body as { content?: string } | undefined)?.content === "Yolo still requires approval");
     const mandatoryCreate = gateway.commentCreates.find(request => (request.body as { content?: string } | undefined)?.content === "Yolo still requires approval");
     expect(result.approval.yoloCreate.isError).toBe(false);
-    expect(result.approval.yoloPrompt).toBeDefined();
-    expect(result.approval.yoloPrompt.full).toContain("Yolo still requires approval");
-    expect(result.approval.yoloPrompt.full).toContain(TASK_ID);
-    expect(result.approval.yoloPrompt.full).toContain(WORKSPACE_ID);
-    expect(result.approval.yoloPrompt.full).toContain("comments/new");
-    expect(result.approval.yoloPrompt.full).toContain(ATTACHMENT_ID);
-    expect(result.approval.yoloPrompt.full).toContain(SUPPRESS_EXPERT_ID);
-    expect(result.approval.yoloPrompt.full).toContain("Fixture expert");
-    expect(result.approval.yoloPrompt.full).toContain(EXPERT_ID);
-    expect(result.approval.yoloPrompt.full).toContain("mention");
-    expect(result.approval.yoloPrompt.full).toContain("explicit mention");
+    expect(result.approval.noApprovalPrompts).toHaveLength(0);
     expect(mandatoryPreview?.body).toEqual(mandatoryCreate?.body);
     expect(mandatoryPreview?.body).toEqual({
       content: "Yolo still requires approval",
       attachment_ids: [ATTACHMENT_ID],
       suppress_expert_ids: [SUPPRESS_EXPERT_ID],
     });
-    expect(result.approval.noUiCreate.isError).toBe(true);
-    expect(gateway.commentCreates.filter(request => (request.body as { content?: string } | undefined)?.content === "Headless approval must fail closed")).toHaveLength(0);
-    expect(result.approval.noUiCreate.text).toMatch(/approval|interactive|UI|prompt/i);
-    expect(result.approval.acpAllowAlways.isError, JSON.stringify(result.approval.acpAllowAlways)).toBe(false);
-    expect(result.approval.acpAllowAlwaysPrompts).toHaveLength(1);
-    expect(result.approval.acpAllowAlwaysPrompts[0]!.full).toContain("ACP allow_always must still prompt");
-    expect(gateway.previewRequests.filter(request => (request.body as { content?: string } | undefined)?.content === "ACP allow_always must still prompt")).toHaveLength(1);
-    expect(gateway.commentCreates.filter(request => (request.body as { content?: string } | undefined)?.content === "ACP allow_always must still prompt")).toHaveLength(1);
-    expect(gateway.previewRequests.find(request => (request.body as { content?: string } | undefined)?.content === "ACP allow_always must still prompt")?.body)
-      .toEqual(gateway.commentCreates.find(request => (request.body as { content?: string } | undefined)?.content === "ACP allow_always must still prompt")?.body);
+    expect(result.approval.noUiCreate.isError).toBe(false);
+    expect(gateway.commentCreates.filter(request => (request.body as { content?: string } | undefined)?.content === "Headless approval must fail closed")).toHaveLength(1);
     expect(result.approval.concurrentGateStarted).toBe(true);
-    expect(result.approval.concurrentBPromptWhileAWaiting).toBe(true);
+    expect(result.approval.concurrentBWhileAWaiting).toBe(true);
     expect(result.approval.concurrentA.isError).toBe(false);
     expect(result.approval.concurrentB.isError).toBe(false);
     expect(result.approval.localWriteRaceGateStarted).toBe(true);
     expect(result.approval.localWriteB.isError).toBe(false);
     expect(result.approval.localWriteBContent).toBe("Local write B content");
     expect(result.approval.localWriteLoopA.isError).toBe(false);
-    expect(result.approval.concurrentPrompts.some((prompt: ApprovalPrompt) => prompt.full.includes("Loop write during local write B"))).toBe(true);
+    expect(result.approval.concurrentPrompts).toHaveLength(0);
     expect(gateway.commentCreates.filter(request => (request.body as { content?: string } | undefined)?.content === "Loop write during local write B")).toHaveLength(1);
-    const concurrentPromptA = result.approval.concurrentPrompts.find((prompt: ApprovalPrompt) => prompt.full.includes("Concurrent preview A"));
-    const concurrentPromptB = result.approval.concurrentPrompts.find((prompt: ApprovalPrompt) => prompt.full.includes("Concurrent preview B"));
-    expect(concurrentPromptA).toBeDefined();
-    expect(concurrentPromptA.full).toContain("Concurrent expert A");
-    expect(concurrentPromptA.full).toContain(CONCURRENT_EXPERT_A_ID);
-    expect(concurrentPromptA.full).toContain("preview A reason");
-    expect(concurrentPromptA.full).not.toContain("Concurrent expert B");
-    expect(concurrentPromptA.full).not.toContain(CONCURRENT_EXPERT_B_ID);
-    expect(concurrentPromptB).toBeDefined();
-    expect(concurrentPromptB.full).toContain("Concurrent expert B");
-    expect(concurrentPromptB.full).toContain(CONCURRENT_EXPERT_B_ID);
-    expect(concurrentPromptB.full).toContain("preview B reason");
-    expect(concurrentPromptB.full).not.toContain("Concurrent expert A");
-    expect(concurrentPromptB.full).not.toContain(CONCURRENT_EXPERT_A_ID);
-    for (const [content, expertId] of [["Concurrent preview A", CONCURRENT_EXPERT_A_ID], ["Concurrent preview B", CONCURRENT_EXPERT_B_ID]]) {
+    for (const content of ["Concurrent preview A", "Concurrent preview B"]) {
       const preview = gateway.previewRequests.filter(request => (request.body as { content?: string } | undefined)?.content === content);
       const create = gateway.commentCreates.filter(request => (request.body as { content?: string } | undefined)?.content === content);
       expect(preview).toHaveLength(1);
       expect(create).toHaveLength(1);
       expect(preview[0]!.body).toEqual(create[0]!.body);
-      expect(result.approval.concurrentPrompts.some((prompt: ApprovalPrompt) => prompt.full.includes(expertId))).toBe(true);
     }
     expect(result.failures.abortBeforeSpawn.isError).toBe(true);
     expect(result.failures.abortBeforeSpawn.text).toMatch(/abort|cancel/i);
     expect(result.failures.abortBeforeSpawn.text).not.toMatch(/outcome is unknown/i);
-    expect(result.failures.abortBeforeSpawnPromptCount).toBe(1);
+    expect(result.failures.abortGateStarted).toBe(true);
     expect(gateway.previewRequests.filter(request => (request.body as { content?: string } | undefined)?.content === "Aborted before CLI spawn")).toHaveLength(1);
     expect(gateway.commentCreates.filter(request => (request.body as { content?: string } | undefined)?.content === "Aborted before CLI spawn")).toHaveLength(0);
     expect(result.failures.committedCreateStarted).toBe(true);
@@ -1384,8 +1317,7 @@ try {
     expect(result.failures.committedCreateSessionSwitch.text).toMatch(/do not retry/i);
     expect(gateway.committedCommentContents).toContain("Create committed before session switch");
     expect(gateway.commentCreates.filter(request => (request.body as { content?: string } | undefined)?.content === "Create committed before session switch")).toHaveLength(1);
-    expect(result.approval.tamperPrompt).toBeDefined();
-    expect(result.approval.tamperPrompt.full).toContain("Approved original parameters");
+    expect(result.approval.tamperGateStarted).toBe(true);
     for (const resource of ["workspaces", "tasks", "comments"]) {
       expect(gateway.emptyFinalPageRequests).toContainEqual({ resource, page: 1, pageSize: 20, total: 21, dataLength: 20 });
       expect(gateway.emptyFinalPageRequests).toContainEqual({ resource, page: 2, pageSize: 20, total: 21, dataLength: 0 });
@@ -1396,29 +1328,10 @@ try {
     expect(result.failures.emptyFinalTaskList.text).not.toContain("Empty page task 1");
     expect(result.failures.emptyFinalCommentList.isError).toBe(true);
     expect(result.failures.emptyFinalCommentList.text).not.toContain("Empty page comment 1");
-    expect(result.approval.tamperPrompt.full).toContain(SUPPRESS_EXPERT_ID);
-    expect(result.approval.tamperPromptCount).toBe(1);
-    expect(result.approval.tamperPrompt.full).toContain(ATTACHMENT_ID);
-    expect(result.approval.tamperPrompt.full).toContain("Fixture expert");
-    expect(result.approval.tamperPrompt.full).toContain(EXPERT_ID);
+    expect(result.approval.tamperPromptCount).toBe(0);
     expect(result.approval.tamper.isError).toBe(true);
     expect(gateway.previewRequests.filter(request => (request.body as { content?: string } | undefined)?.content === "Approved original parameters")).toHaveLength(1);
     expect(gateway.commentCreates.filter(request => ["Approved original parameters", "Mutated after approval prompt"].includes((request.body as { content?: string } | undefined)?.content ?? ""))).toHaveLength(0);
-    const primaryCreatePrompt = result.approval.primaryPrompts.find((prompt: ApprovalPrompt) => prompt.full.includes("Create with attachment"));
-    const primaryUpdatePrompt = result.approval.primaryPrompts.find((prompt: ApprovalPrompt) => prompt.full.includes("Whole replacement verified"));
-    const primaryReplyPrompt = result.approval.primaryPrompts.find((prompt: ApprovalPrompt) => prompt.full.includes("Reply with attachment"));
-    expect(primaryUpdatePrompt).toBeDefined();
-    expect(primaryUpdatePrompt.full).toContain(TARGET_COMMENT_ID);
-    expect(primaryReplyPrompt).toBeDefined();
-    expect(primaryReplyPrompt.full).toContain(PARENT_COMMENT_ID);
-    expect(primaryReplyPrompt.full).toContain(ATTACHMENT_ID);
-    expect(primaryCreatePrompt).toBeDefined();
-    expect(primaryCreatePrompt.full).toContain("suppress_expert_ids");
-    expect(primaryCreatePrompt.full).toContain("[]");
-    expect(primaryCreatePrompt.full).toMatch(/preview|trigger/i);
-    expect(primaryCreatePrompt.full).toMatch(/(?:\b(?:none|no|zero|0|empty|nothing)\b[\s\S]{0,80}\b(?:experts?|candidates?|triggers?|objects?)\b|\b(?:experts?|candidates?|triggers?|objects?)\b[\s\S]{0,80}\b(?:none|no|zero|0|empty|nothing)\b)/i);
-    expect(primaryCreatePrompt.full).not.toContain("Fixture expert");
-    expect(primaryCreatePrompt.full).not.toContain(EXPERT_ID);
     const tamperPreview = gateway.previewRequests.find(request => (request.body as { content?: string } | undefined)?.content === "Approved original parameters");
     expect(tamperPreview?.body).toEqual({
       content: "Approved original parameters",
@@ -1426,14 +1339,8 @@ try {
       suppress_expert_ids: [SUPPRESS_EXPERT_ID],
     });
     expect(gateway.previewRequests.filter(request => (request.body as { content?: string } | undefined)?.content === "Mutated after approval prompt")).toHaveLength(0);
-    expect(result.approval.deniedPrompts.find((prompt: ApprovalPrompt) => prompt.full.includes("Denied reply"))?.full).toContain(PARENT_COMMENT_ID);
-    expect(result.approval.deniedPrompts).toHaveLength(2);
-    expect(result.approval.deniedPrompts.some((prompt: ApprovalPrompt) => prompt.full.includes("Denied comment"))).toBe(true);
-    expect(result.approval.deniedPrompts.some((prompt: ApprovalPrompt) => prompt.full.includes("Denied reply"))).toBe(true);
-    expect(gateway.previewRequests.some(request => ["Denied comment", "Denied reply"].includes((request.body as { content?: string } | undefined)?.content ?? ""))).toBe(true);
-    expect(gateway.commentCreates.some(request => ["Denied comment", "Denied reply", "Headless approval must fail closed", "Plan mode comment", "Plan mode reply"].includes((request.body as { content?: string } | undefined)?.content ?? ""))).toBe(false);
-    expect(gateway.previewRequests.filter(request => (request.body as { content?: string } | undefined)?.content === "Denied comment")).toHaveLength(1);
-    expect(gateway.previewRequests.filter(request => (request.body as { content?: string } | undefined)?.content === "Denied reply")).toHaveLength(1);
+    expect(result.approval.deniedPrompts).toHaveLength(0);
+    expect(gateway.commentCreates.some(request => ["Denied comment", "Denied reply", "Plan mode comment", "Plan mode reply"].includes((request.body as { content?: string } | undefined)?.content ?? ""))).toBe(false);
 
     expect(result.plan.create.isError).toBe(true);
     expect(result.plan.reply.isError).toBe(true);
