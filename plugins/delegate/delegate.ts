@@ -9,7 +9,9 @@ import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controller
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
-export type TanControllerContext = ConstructorParameters<typeof TanCommandController>[0];
+export type TanControllerContext = ConstructorParameters<typeof TanCommandController>[0] & {
+  dispatchTangent(work: string, start: number): Disposable & { start(id: string): void };
+};
 export type TanControllerLike = Pick<TanCommandController, "start">;
 
 export interface DelegateDependencies {
@@ -39,12 +41,13 @@ export function createTanSessionManagerFacade(
   clean: SessionManager,
 ): Pick<
   SessionManager,
-  "ensureOnDisk" | "flush" | "getSessionFile" | "getSessionId" | "getCwd" | "getArtifactsDir"
+  "ensureOnDisk" | "flush" | "getSessionFile" | "getHeader" | "getSessionId" | "getCwd" | "getArtifactsDir"
 > {
   return {
     ensureOnDisk: () => clean.ensureOnDisk(),
     flush: () => clean.flush(),
     getSessionFile: () => clean.getSessionFile(),
+    getHeader: () => parent.getHeader(),
     getSessionId: () => parent.getSessionId(),
     getCwd: () => parent.getCwd(),
     getArtifactsDir: () => parent.getArtifactsDir(),
@@ -122,6 +125,12 @@ export async function dispatchDelegate(
     sessionManager: tanSessionManager,
     settings: parent.settings,
     mcpManager: dependencies.mcpManager ?? MCPManager.instance(),
+    dispatchTangent: (request: string, start: number) => {
+      const key = `delegate:${start}`;
+      ctx.ui.setStatus(key, request);
+      const clear = () => ctx.ui.setStatus(key, undefined);
+      return { start: clear, [Symbol.dispose]: clear };
+    },
     showStatus: (message: string) => ctx.ui.notify(message, "info"),
     showError: (message: string) => ctx.ui.notify(message, "error"),
   } as unknown as TanControllerContext;

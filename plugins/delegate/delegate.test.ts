@@ -54,6 +54,7 @@ describe("clean delegate session", () => {
       const facade = createTanSessionManagerFacade(parent, clean);
       expect(facade.getSessionFile()).toBe(cleanFile);
       expect(facade.getSessionId()).toBe(parent.getSessionId());
+      expect(facade.getHeader()).toEqual(parent.getHeader());
       expect(facade.getCwd()).toBe(parent.getCwd());
       expect(facade.getArtifactsDir()).toBe(parent.getArtifactsDir());
       expect(clean.getEntries()).toHaveLength(0);
@@ -86,12 +87,19 @@ describe("delegate dispatch", () => {
       settings: {},
     } as unknown as AgentSession;
     const notices: string[] = [];
+    const statuses = new Map<string, string>();
     const commandContext = {
       hasUI: true,
       mode: "tui",
       cwd: root,
       sessionManager: parent,
-      ui: { notify: (message: string) => notices.push(message) },
+      ui: {
+        notify: (message: string) => notices.push(message),
+        setStatus(key: string, text: string | undefined) {
+          if (text === undefined) statuses.delete(key);
+          else statuses.set(key, text);
+        },
+      },
     } as unknown as ExtensionCommandContext;
     let observed:
       | {
@@ -115,6 +123,12 @@ describe("delegate dispatch", () => {
           return {
             start: async work => {
               if (!observed) throw new Error("controller was not initialized");
+              using pending = tanContext.dispatchTangent(work, 1);
+              expect([...statuses.values()]).toEqual([work]);
+              pending.start("agent-1");
+              expect(statuses.size).toBe(0);
+              using cancelled = tanContext.dispatchTangent("cancelled", 2);
+              expect([...statuses.values()]).toEqual(["cancelled"]);
               observed.work = work;
             },
           };
@@ -128,6 +142,7 @@ describe("delegate dispatch", () => {
         work: "inspect independently",
       });
       expect(parent.getEntries()).toHaveLength(1);
+      expect(statuses.size).toBe(0);
       expect(notices).toEqual([]);
     } finally {
       await parent.dropSession(parentFile);
