@@ -13,46 +13,79 @@ omp plugin install octo@winged-dragon-org
 
 在 `/settings` → **Tools** → **Available Tools** 中使用 **Octo** 开关启用或关闭 Octo 支持，默认开启。关闭后，Octo 操作不可用，普通本地文件和其他 URI 不受影响。
 
-原生 `read` 可浏览以下只读列表：
+### 路径与操作
 
-| 路径 | 列表 |
+从 `read octo://` 查看各域入口。列表支持 `?limit=20&offset=40&fields=task_id,title,status&sort=updated_at&order=desc`；任务另支持 `status`、`priority`、`assignee_id`、`label_ids`。先按服务端条件筛选，再在取回的集合上排序、分页、投影。写入回执提供 `operation`、`outcome`、`uri`、`links`。
+
+`read` 集合列出资源，`write` 可创建的集合新增一项（正文为 JSON），已有资源则先 `read` 实例再更新。集合路径末尾的 `/` 可省略。
+
+| 路径 | `read` 结果 |
 | --- | --- |
 | `octo://docs/` | 当前身份可访问的文档 |
+| `octo://html/` | HTML 文档列表 |
+| `octo://docs/<docId>` | Markdown 正文或 HTML 源码 |
 | `octo://loop/` 或 `octo://loop/workspaces/` | 可访问的 Loop 工作区 |
+| `octo://loop/workspaces/<workspaceId>/` | 本地操作目录，提供 `read`、`write`、`_schema` 链接，保留显式 profile |
+| `octo://loop/workspaces/<workspaceId>/members` | 工作区成员（含机器人） |
+| `octo://loop/workspaces/<workspaceId>/labels` | 工作区标签 |
+| `octo://loop/workspaces/<workspaceId>/projects` | 工作区项目 |
+| `octo://loop/workspaces/<workspaceId>/experts` | 专家 |
+| `octo://loop/workspaces/<workspaceId>/expert-teams` | 专家团 |
 | `octo://loop/workspaces/<workspaceId>/tasks/` | 工作区任务 |
 | `octo://loop/workspaces/<workspaceId>/tasks/<taskId>/comments/` | 任务评论及附件信息 |
+| `octo://loop/workspaces/<workspaceId>/tasks/<taskId>/comments/<commentId>` | 评论正文 |
+| `octo://loop/workspaces/<workspaceId>/tasks/<taskId>/comments/<commentId>/replies` | 该评论的直接回复 |
 | `octo://drive/` 或 `octo://drive/spaces/` | 可访问的 Drive 空间 |
 | `octo://drive/spaces/<spaceId>/` | Drive 空间根目录 |
-| `octo://drive/spaces/<spaceId>/folders/<folderId>/` | Drive 文件夹内容 |
+| `octo://drive/spaces/<spaceId>/folders/<folderId>/` | 文件夹混合列表，保留 CLI 返回的原始字段 |
 | `octo://html/<docRef>` | HTML 源码 |
 | `octo://drive/files/<fileId>` / `.../content` | Drive 节点元数据 / 可呈现的文本正文 |
 | `octo://loop/workspaces/<workspaceId>/tasks/<taskId>` | Loop 任务详情 |
 
-列表路径末尾的 `/` 可省略。`spaceId` 中的特殊字符应按 URI 路径段编码，例如 `shared:abc` 写成 `shared%3Aabc`；Drive 文件夹 ID 按原始十进制字符串传入，`0` 表示空间根目录。
+`spaceId` 中的特殊字符应按 URI 路径段编码，例如 `shared:abc` 写成 `shared%3Aabc`；Drive 文件夹 ID 按原始十进制字符串传入。空间根路径只读，向根目录创建时使用 `folders/0`。
 
 ### 本地帮助与身份选择
 
+读取 `octo://_help/` 查看全部操作说明。对 Docs、HTML 集合和实例、Drive 文件夹和文件节点、Loop 各集合和实例，使用 `read <路径>/_schema` 查看本地 JSON：`operations` 数组列出可用操作，`fields`、`example` 和 `effects` 说明字段、示例和副作用。例如 `octo://docs/_schema?profile=work`、`octo://drive/spaces/shared%3Aabc/folders/0/_schema`、`octo://loop/workspaces/<workspaceId>/tasks/_schema`。返回的路径保留显式 profile。目录和操作说明不请求服务端，不能证明访问权限，也不能代替更新前的实例读取。
+
 使用原生 `read` 查看本地 URL 帮助：`octo://_help/docs`、`octo://_help/drive` 或 `octo://_help/loop`。URI 的最后一段指定 Docs、Drive 或 Loop 帮助；帮助内容不访问服务端。
 
-原生 Octo URI 可附加唯一、非空的 `?profile=<name>`，选择已配置的 CLI profile，优先于 **Octo profile** 设置。它适用于 Docs、Drive 列表和创建 URI、Loop 读取与变更；HTTPS Docs 别名在规范化为原生 Docs 路径后也支持此参数。未知、重复或格式错误的查询参数、空 profile 值，以及 task credential mode 下显式指定 profile 都会失败，不会忽略参数或切换身份。
+`?profile=<name>` 放在完整路径末尾，包括 `/_schema` 之后。HTTPS Docs 别名在规范化为原生 Docs 路径后也支持此参数。
 
-路径使用 `octo://docs/<docId>` 或 `https://im.deepminer.com.cn/d/<docId>`。普通文档以 Markdown 呈现，HTML 文档以 HTML 源码呈现；HTML 也可通过 `octo://html/<docRef>` 直接读取和修改。表格、白板及其他类型不支持。文档中不能直接表示的富文本节点以标记显示；无法证明无损的修改会被拒绝。已有文档的 `write` 表示整体替换；普通 Docs 与 HTML 更新均要求先读并进行服务端版本检查。
+普通文档以 Markdown 呈现，HTML 可通过 `octo://html/<docRef>` 读写源码。更新正文先读取实例；`write` 整体替换并检查服务端版本，无法证明无损的修改会被拒绝。Docs 实例下可读 `metadata`（先读再写 `{"title":"新标题"}`）、`members`、`attachments`（当前富文本正文的附件引用）、`versions` 及 `versions/<docVersionSeq>`。`comments`、`comments/<rootId>/replies` 支持列表和创建。HTML 支持 `versions`、`versions/<version>`、`assets`、`members` 和读写 `comments`。
 
-`grep` 和 `find` 可搜索 `octo://docs/`、`octo://loop/workspaces/<workspaceId>`、`octo://drive/` 和 `octo://drive/spaces/<spaceId>`。它们先通过对应业务服务的索引搜索召回候选；`grep` 匹配候选正文，`find` 使用当前会话的 judge 判断相关性。索引可能遗漏结果，零命中不代表资源不存在；权限错误、截断和未完成的判断会在结果中报告。`grep` 要求正则含可用于召回的必要文字，不支持的正则会报错。Drive 文件夹范围搜索尚不支持。
+在线表格从 `octo://docs/<docId>/sheets` 选择工作表，读取 `.../sheets/default/ranges/A1:F20` 后向同一路径写 `{"cells":{"default!0:0":{"v":"示例"},"default!19:5":null}}`。键为工作表 ID 和绝对零基行列；`null` 删除指定单元格，未列出的单元格保持不变。
+
+`grep` 和 `find` 可搜索 `octo://docs/`、`octo://loop/workspaces/<workspaceId>`、`octo://drive/`、`octo://drive/spaces/<spaceId>` 和 `.../folders/<folderId>`。先通过服务端索引召回候选；文件夹搜索再核对候选是否在子树内，最多浏览 100 个目录。`grep` 正则需含可召回的必要文字；`find` 使用当前会话的 judge 判断相关性。索引可能遗漏结果，零命中不代表资源不存在；截断和覆盖不完整会在结果中报告。
 
 单篇文档可用 `find` 对正文进行语义判断，也可直接使用 `grep`；长文档分段判断，读取或判断不完整时会报告覆盖情况。Loop 评论可直接使用 `grep`。`glob octo://docs/*` 列出可读取的普通文档和 HTML 文档；也可用 `octo://docs/*?profile=<name>` 指定身份。表格和白板不包含在 glob 结果中。
 
-新建资源用 `write` 并选择以下 URI，两者创建的资源不同：
+### 新建文档和 Drive 资源
 
-- `octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>?profile=<name>`：内容作为文本创建 Drive 文件/blob。返回的是 Drive 文件资源，不是 Octo 在线文档，不能用 `octo://docs/<docId>` 的 Docs 编辑流程修改。上传前本地临时目录或源文件写入失败时，回执的 `outcome` 和 `upload` 步骤均为 `not-submitted`，不会调用远端；修复本地问题后可直接重试，无需先核对远端。上传命令已调用但回执未知时为 `unknown`，不得重放，先核实目标。
-- `octo://drive/spaces/<spaceId>/folders/<folderId>/documents/<percent-encoded-title>?profile=<name>`：内容作为 Markdown 创建可在线编辑的 Octo 文档。使用 `folders/0` 创建到空间根目录；成功结果报告挂载信息和文档 ID，并提供可继续编辑的 `octo://docs/<docId>` 路径（如果指定了 profile，则保留 `?profile=<name>`）。
-- `octo://html/documents/<percent-encoded-title>` 创建 HTML 文档；服务端返回的 `docRef` 用于 `octo://html/<docRef>` 后续读取、修改。若需直接放入 Drive 文件夹，写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/html/<percent-encoded-title>`，创建后挂载；未确认完整创建与挂载时不会报告成功。
+将下表中的 JSON 作为 `write` 的 `content` 字符串。名称和标题直接写在 JSON 中，无须 URI 编码。
+
+| `write` 路径 | JSON 示例 | 结果 |
+| --- | --- | --- |
+| `octo://docs/` | `{"title":"Project Notes","content":"# 计划"}` | Markdown 在线文档 |
+| `octo://html/` | `{"title":"Project Notes","content":"<h1>计划</h1>"}` | HTML 在线文档 |
+| `octo://drive/spaces/shared%3Aabc/folders/0?profile=work` | `{"type":"file","name":"Project Notes.txt","content":"计划"}` | Drive 文本文件（blob） |
+| `octo://drive/spaces/shared%3Aabc/folders/0?profile=work` | `{"type":"document","title":"Project Notes","content":"# 计划"}` | 创建 Markdown 文档并挂载 |
+| `octo://drive/spaces/shared%3Aabc/folders/0?profile=work` | `{"type":"html","title":"Project Notes","content":"<h1>计划</h1>"}` | 创建 HTML 文档并挂载 |
+| `octo://drive/spaces/shared%3Aabc/folders/0` | `{"type":"folder","name":"报告"}` | 创建文件夹 |
+| `octo://drive/spaces/shared%3Aabc/folders/0` | `{"type":"upload","path":"report.pdf"}` | 上传工作区文件 |
+| `octo://drive/files/<fileId>/_actions/download` | `{"path":"report.pdf"}` | 下载到工作区新文件 |
+| `octo://drive/files/<fileId>/shares` | `{"permission":"view","expires_in_seconds":86400}` | 创建分享；同路径可列出自己的分享 |
+| `octo://drive/files/<fileId>/copies` | `{"parent_id":"0","name":"副本"}` | 复制，可另传 `target_space_id` |
+
+在线文档使用创建结果中的 `octo://docs/<docId>` 或 `octo://html/<docRef>` 继续读写，保留显式 profile。指定 Drive 文件夹时，创建和挂载均确认才报告完整成功。
 
 若在线文档已创建但挂载失败，结果会保留 `docId`。使用 `write` 写入 `octo://drive/spaces/<spaceId>/folders/<folderId>/mounts/<docId>?profile=<name>` 恢复挂载；内容未使用，不会重新创建文档。恢复先在原 pinned profile、identity 和 gateway 下执行 `drive doc list --space-id <spaceId> --parent-id <folderId>`，只按唯一且完整的 `space_id`、`parent_id`、`doc_id` 匹配；找到时返回已有 mount ID，不重放 POST，不按标题或同名匹配。读取不完整、身份或目标不符、有冲突时保持 unknown、零 POST。该路径仅用于恢复：无前次安全重试证据时（包括新 session 或丢失上下文），即使完整列表没有匹配也只返回 unknown、零 POST；只有已确认前次 mount 未提交或被明确拒绝，并且列表完整确认无挂载时才可重试。创建新文档的首次 create→import→mount 仍保留原来的单次挂载 POST。`drive doc mount` 没有可用的服务端幂等键；未知结果不得仅凭重复调用或相同内容重试。
 
-例如，`Project Notes` 的标题路径段编码为 `Project%20Notes`；写入 `octo://drive/spaces/shared%3Aabc/folders/0/documents/Project%20Notes?profile=work` 并传入 Markdown 正文会创建在线文档，而写入 `octo://drive/spaces/shared%3Aabc/folders/0/files/Project%20Notes.txt?profile=work` 并传入纯文本会创建 Drive blob.
+Drive 文本文件不能用 Docs 编辑流程修改。上传前本地临时目录或源文件写入失败时，回执的 `outcome` 和 `upload` 步骤均为 `not-submitted`，不会调用远端；修复本地问题后可直接重试。上传命令已调用但回执未知时为 `unknown`，不得重放，先核实目标。
 
-Drive 节点可通过 `octo://drive/files/<fileId>` 读取元数据，或通过 `.../<fileId>/content` 读取可呈现文本。原生工具不删除节点、不编辑或替换 blob 正文；二进制上传和下载仍使用 `octo-cli`。重命名或移动需先读取节点，再以单个 hashline `edit` 提交 Drive MV：
+### 移动和重命名
+
+Drive 节点可通过 `octo://drive/files/<fileId>` 读取元数据，`.../<fileId>/content` 读取可呈现文本；`.../<fileId>/versions` 读取挂载 Docs 或 HTML 的历史版本，CLI 不提供普通二进制文件历史。重命名或移动需先读取节点，再以单个 hashline `edit` 提交 Drive MV：
 
 ```text
 *** Begin Patch
@@ -61,15 +94,19 @@ Drive 节点可通过 `octo://drive/files/<fileId>` 读取元数据，或通过 
 *** End Patch
 ```
 
-操作绑定源快照、目标、原始调用参数、实际身份和网关。移动与重命名可能是两个非原子步骤；结果会逐步报告，失败或未知时不自动回滚、重试。不得将未知结果当作成功。
+`folders/<folderId>/files/<percent-encoded-name>` 仅用作 `edit` 的 MV 目的路径，不能用 `write` 创建文件。操作绑定源快照、目标、原始调用参数、实际身份和网关。移动与重命名可能是两个非原子步骤；结果会逐步报告，失败或未知时不自动回滚、重试。不得将未知结果当作成功。
 
-Loop 任务使用 `write octo://loop/workspaces/<workspaceId>/tasks/new` 直接创建。正文为 JSON，例如 `{"title":"修复登录问题"}`。已有任务须先读取，再用 `write .../tasks/<taskId>` 部分更新 CLI 支持的 JSON 字段。仅提交用户要求的字段，指派或状态变更可能触发执行或通知。评论的 `/comments` 可读取评论及附件信息，`/comments/<commentId>` 可读取和修改评论正文，`/comments/new` 用于发表新评论，`/comments/<commentId>/replies/new` 用于回复。评论 JSON 示例：`{"content":"回复内容","attachment_ids":[],"suppress_expert_ids":[]}`。已有评论须先读取，`edit` 只支持整个评论正文的 hashline 修改；内部评论预览缺少权威触发信息时不提交。
+### Loop 任务、评论与回复
+
+`write octo://loop/workspaces/<workspaceId>/tasks` 创建任务，例如 `{"title":"修复登录问题"}`。已有任务须先读取，再用 `write .../tasks/<taskId>` 部分更新。指派给成员时，设置 `assignee_type` 为 `member`，将 `members` 返回的 `uid` 原样填入 `assignee_octo_uid`。向工作区 `labels` 写 `{"name":"Bug"}` 创建标签，向任务 `labels` 写 `{"label_id":"<UUID>"}` 关联标签。项目 `projects/<id>` 先读后改；专家 `experts/<id>` 和专家团 `expert-teams/<id>/members` 可读。
+
+读 `.../tasks/<taskId>/` 查看子资源链接：`children` 可读写，`timeline`、`executions`、`attachments`、`subscribers`、`usage` 可读。先读 `.../_actions` 查看副作用，再向任务的 `.../_actions/rerun` 写 `{"execution_id":"<UUID>"}`、`.../_actions/subscribe` 写 `{}`，或向 `.../executions/<executionId>/_actions/cancel` 写 `{}`。派发、指派和状态变更可能触发执行或通知。
+
+在任务路径下，`write .../comments` 发表评论，`write .../comments/<commentId>/replies` 回复指定评论，例如 `{"content":"回复内容","attachment_ids":[],"suppress_expert_ids":[]}`。父评论由路径指定。`read .../comments` 获取评论及附件信息，`read .../comments/<commentId>/replies` 仅列直接回复。先读 `.../comments/<commentId>` 后可用 `write` 直接替换正文文本，或用 `edit` 做整个评论正文的 hashline 修改。内部评论预览缺少权威触发信息时不提交。
 
 二进制附件通过 `octo-cli loop attachment upload --workspace-id <workspaceId> --task-id <taskId> --file <本地文件>` 上传；通过 `octo-cli loop attachment download <attachmentId> --workspace-id <workspaceId> --output <本地文件>` 下载。上传结果的 `attachment_id` 可用于评论的 `attachment_ids`。
 
-所有 Octo 原生操作由插件免审批，仍遵循 OMP plan mode 和显式 deny。实际身份、网关、目标和原始参数快照绑定到调用，提交前再次核验；必要的预览和触发校验在内部进行，无需展示。未知结果不会自动重试；先读取核实，不能只凭相同内容认定先前请求成功。普通本地文件和其他 URI 的权限机制不变。
-
-普通文件和其他 URI 仍交由 OMP 原生工具处理。
+本地文件传输、创建分享、执行显式动作需审批。所有操作遵循 OMP plan mode 和显式 deny。身份、网关、目标和原始参数快照绑定到调用，提交前再次核验。未知结果不会自动重试；先读取核实，不能只凭相同内容认定先前请求成功。普通本地文件和其他 URI 的权限机制不变。
 
 ### 模型触发评测
 

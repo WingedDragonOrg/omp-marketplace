@@ -32,12 +32,14 @@ function operationBlockText(value: unknown): string | undefined {
   return parts.join("");
 }
 
-test("real OMP creates mounted Docs and Drive files through localhost, then reads and edits the returned document", async () => {
+test("real OMP creates standalone Docs, mounted Docs and Drive files through localhost, then reads and edits the returned document", async () => {
   const documents = new Map<string, DocumentFixture>();
   const mountedDocs: Array<Record<string, unknown>> = [];
   const requests: Array<{ method: string; path: string; query?: string; body?: unknown; authorization?: string | null }> = [];
   let uploadedBytes = "";
-  let importedMarkdown = "";
+  const imports = new Map<string, string>();
+  const standaloneId = "d_native_standalone";
+  const standaloneTitle = "Standalone / weekly report";
   const documentId = "d_native_created";
   const documentTitle = "Native created document";
   const fileId = "91002";
@@ -48,6 +50,7 @@ test("real OMP creates mounted Docs and Drive files through localhost, then read
     port: 0,
     async fetch(request: Request) {
       const url = new URL(request.url);
+      if (url.pathname === "/__stats") return Response.json({ requests: requests.length });
       const authorization = request.headers.get("authorization");
       let body: unknown;
       if (request.method !== "GET" && request.method !== "PUT") {
@@ -62,16 +65,22 @@ test("real OMP creates mounted Docs and Drive files through localhost, then read
       if (request.method === "POST" && url.pathname === "/v1/bot/docs") {
         if (!isRecord(body)) return Response.json({ error: "missing document create body" }, { status: 400 });
         const title = stringField(body, "title");
-        documents.set(documentId, { version: "v1", blocks: [] });
-        return Response.json({ docId: documentId, docType: "doc", documentName: title, folderId: "default-folder", ownerId: "ob_native_creation", role: "admin", spaceId: "docs-space-native", title, createdAt: "2026-11-23T00:00:00Z" });
+        const docId = title === standaloneTitle ? standaloneId : documentId;
+        documents.set(docId, { version: "v1", blocks: [] });
+        return Response.json({ docId, docType: "doc", documentName: title, folderId: "default-folder", ownerId: "ob_native_creation", role: "admin", spaceId: "docs-space-native", title, createdAt: "2026-11-23T00:00:00Z" });
       }
-      if (request.method === "POST" && url.pathname === `/v1/bot/docs/${documentId}/import/markdown`) {
+      const markdownImport = url.pathname.match(/^\/v1\/bot\/docs\/(d_[a-z_]+)\/import\/markdown$/);
+      if (request.method === "POST" && markdownImport) {
+        const docId = markdownImport[1]!;
         const markdown = await request.text();
-        importedMarkdown = markdown;
-        const document = documents.get(documentId);
+        imports.set(docId, markdown);
+        const document = documents.get(docId);
         if (!document) return Response.json({ error: "document not found" }, { status: 404 });
         document.blocks = markdown.split(/\n\n/).map(block => block.replace(/\n/g, " "));
-        return Response.json({ docId: documentId, imported: true });
+        return Response.json({ docId, imported: true });
+      }
+      if (request.method === "POST" && url.pathname === "/docs-html/v1/docs") {
+        return Response.json({ data: { doc_id: "html-mounted", slug: "html-mounted", version: 1 } });
       }
       if (request.method === "GET" && url.pathname === "/v1/bot/drive/docs") {
         const spaceId = url.searchParams.get("space_id");
@@ -93,12 +102,12 @@ test("real OMP creates mounted Docs and Drive files through localhost, then read
           created_at: "2026-11-23T00:00:00Z",
           doc_id: docId,
           doc_space_id: "docs-space-native",
-          id: "81003",
+          id: docId === "html-mounted" ? "81004" : "81003",
           owner_uid: "ob_native_creation",
           parent_id: String(parentId),
           source: "user-mount",
           space_id: spaceId,
-          title: documentTitle,
+          title: docId === "html-mounted" ? "Mounted page" : documentTitle,
           updated_at: "2026-11-23T00:00:00Z",
         };
         mountedDocs.push(mount);
@@ -109,7 +118,7 @@ test("real OMP creates mounted Docs and Drive files through localhost, then read
       }
       const metadata = url.pathname.match(/^\/v1\/bot\/docs\/(d_[a-z_]+)$/);
       if (request.method === "GET" && metadata && documents.has(metadata[1]!)) {
-        return Response.json({ docId: metadata[1], docType: "doc", title: documentTitle, role: "writer" });
+        return Response.json({ docId: metadata[1], docType: "doc", title: metadata[1] === standaloneId ? standaloneTitle : documentTitle, role: "writer" });
       }
       const content = url.pathname.match(/^\/v1\/bot\/docs\/(d_[a-z_]+)\/content$/);
       if (content && request.method === "GET") {
@@ -228,12 +237,33 @@ try {
     reportRuntimeError: error => console.error(error.error),
   });
   await session.runToolRegistryMutation(async () => {});
-  const docPath = "octo://drive/spaces/drive-space-native/folders/17/documents/Native%20created%20document";
-  const documentCreate = await invoke("write", { path: docPath, content: "Created original" }, "create-mounted-doc");
+  const folder = "octo://drive/spaces/drive-space-native/folders/17";
+  const rejected = [];
+  for (const [path, content] of [
+    ["octo://docs/", "{"],
+    ["octo://docs/", JSON.stringify({ title: "Missing content" })],
+    [folder, "not JSON"],
+    [folder, JSON.stringify({ type: "file", title: "Missing name", content: "body" })],
+    [folder + "/documents/Legacy", "old document"],
+    [folder + "/html/Legacy", "<p>old html</p>"],
+    [folder + "/files/legacy.txt", "old file"],
+    ["octo://drive/spaces/drive-space-native/", JSON.stringify({ type: "file", name: "root.txt", content: "body" })],
+  ]) {
+    rejected.push(await invoke("write", { path, content }, "reject-create-" + rejected.length));
+  }
+  const beforeCreation = await (await fetch(process.env.OCTO_API_BASE_URL + "/__stats")).json();
+  const standalone = await invoke("write", {
+    path: "octo://docs/",
+    content: JSON.stringify({ title: ${JSON.stringify(standaloneTitle)}, content: "Standalone first\\n\\nStandalone second" }),
+  }, "create-standalone-doc");
+  const documentCreate = await invoke("write", {
+    path: folder + "/",
+    content: JSON.stringify({ type: "document", title: ${JSON.stringify(documentTitle)}, content: "Created original" }),
+  }, "create-mounted-doc");
   const recoveredDocumentId = documentCreate.text.match(/Created document ID: ([^\\s.]+)/)?.[1] || "";
   const existingMount = recoveredDocumentId
     ? await invoke("write", {
-      path: "octo://drive/spaces/drive-space-native/folders/17/mounts/" + encodeURIComponent(recoveredDocumentId),
+      path: folder + "/mounts/" + encodeURIComponent(recoveredDocumentId),
       content: "",
     }, "mount-existing-doc")
     : { isError: true, text: "creation did not return a recoverable document ID" };
@@ -242,7 +272,11 @@ try {
   const patchHeader = header(documentRead.text);
   const editInput = "*** Begin Patch\\n" + patchHeader + "\\nPUT 1.=1:\\n+Created after edit\\n*** End Patch";
   const documentEdit = patchHeader ? await invoke("edit", { input: editInput }, "edit-created-doc") : { isError: true, text: "created document was not readable as a hashline snapshot: " + documentRead.text };
-  const fileArgs = { path: "octo://drive/spaces/drive-space-native/folders/17/files/notes.txt", content: "Drive file body" };
+  const htmlCreate = await invoke("write", {
+    path: folder,
+    content: JSON.stringify({ type: "html", title: "Mounted page", content: "<h1>Mounted</h1>" }),
+  }, "create-mounted-html");
+  const fileArgs = { path: folder, content: JSON.stringify({ type: "file", name: "notes.txt", content: "Drive file body" }) };
   // Keep os.tmpdir() usable for credential pinning while the Drive staging root is missing.
   const missingStage = cwd + "/missing-drive-staging";
   process.env.TMP = cwd;
@@ -252,7 +286,7 @@ try {
   const fileCreateNotSubmitted = await invoke("write", fileArgs, "create-drive-file-not-submitted");
   process.env.TMPDIR = process.env.TEMP = cwd;
   const fileCreate = await invoke("write", fileArgs, "create-drive-file");
-  console.log("OCTO_NATIVE_CREATE_HOST_RESULT " + JSON.stringify({ documentCreate, recoveredDocumentId, existingMount, uri, documentRead, documentEdit, fileCreateNotSubmitted, fileCreate, approvalPrompts }));
+  console.log("OCTO_NATIVE_CREATE_HOST_RESULT " + JSON.stringify({ rejected, beforeCreation, standalone, documentCreate, recoveredDocumentId, existingMount, uri, documentRead, documentEdit, htmlCreate, fileCreateNotSubmitted, fileCreate, approvalPrompts }));
 } finally {
   await session.dispose();
 }
@@ -292,6 +326,10 @@ try {
     expect(resultLine, stdout).toBeDefined();
     const result = JSON.parse(resultLine!.slice("OCTO_NATIVE_CREATE_HOST_RESULT ".length));
     expect(result.approvalPrompts).toEqual([]);
+    for (const rejection of result.rejected) expect(rejection).toMatchObject({ isError: true });
+    expect(result.beforeCreation.requests).toBe(0);
+    expect(result.standalone).toMatchObject({ isError: false, text: expect.stringContaining(`octo://docs/${standaloneId}`) });
+    expect(documents.get(standaloneId)?.blocks).toEqual(["Standalone first", "Standalone second"]);
     expect(result.documentCreate.isError).toBe(true);
     expect(result.documentCreate.text).toContain(`Created document ID: ${documentId}`);
     expect(result.documentCreate.text).toContain(`Editable document: octo://docs/${documentId}`);
@@ -316,22 +354,23 @@ try {
     expect(result.fileCreate.text).toContain("Do not retry this confirmed mutation.");
     expect(uploadedBytes).toBe("Drive file body");
     expect(documents.get(documentId)?.blocks).toEqual(["Created after edit"]);
+    expect(imports.get(documentId)).toBe("Created original");
+    expect(result.htmlCreate).toMatchObject({ isError: false, text: expect.stringContaining("octo://html/html-mounted") });
+    expect(requests.filter(entry => entry.method === "POST" && entry.path === "/docs-html/v1/docs").map(entry => entry.body))
+      .toMatchObject([{ meta: { title: "Mounted page" }, html: "<h1>Mounted</h1>" }]);
     const createRequests = requests.filter(entry => entry.method === "POST" && entry.path === "/v1/bot/docs");
-    expect(createRequests).toHaveLength(1);
-    expect(isRecord(createRequests[0]?.body) && createRequests[0].body.title === documentTitle).toBe(true);
-    expect(importedMarkdown).toBe("Created original");
+    expect(createRequests.map(entry => entry.body)).toMatchObject([{ title: standaloneTitle }, { title: documentTitle }]);
     const mountRequests = requests.filter(entry => entry.method === "POST" && entry.path === "/v1/bot/drive/docs");
-    expect(mountRequests).toHaveLength(1);
+    expect(mountRequests.map(entry => isRecord(entry.body) && entry.body.doc_id)).toEqual([documentId, "html-mounted"]);
     expect(mountRequests.every(entry =>
       isRecord(entry.body) &&
-      entry.body.doc_id === documentId &&
       entry.body.space_id === "drive-space-native" &&
       String(entry.body.parent_id) === "17"
     )).toBe(true);
     const mountLookup = requests.find(entry => entry.method === "GET" && entry.path === "/v1/bot/drive/docs");
     expect(mountLookup?.query).toContain("space_id=drive-space-native");
     expect(mountLookup?.query).toContain("parent_id=17");
-    expect(mountedDocs).toHaveLength(1);
+    expect(mountedDocs).toHaveLength(2);
     expect(requests.some(entry => entry.method === "PATCH" && entry.path === `/v1/bot/docs/${documentId}/content`)).toBe(true);
     const prepareRequests = requests.filter(entry => entry.method === "POST" && entry.path === "/v1/bot/drive/files/prepare-upload");
     const prepareRequest = prepareRequests[0];

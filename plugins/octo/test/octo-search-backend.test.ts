@@ -170,10 +170,35 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
           pagination: { page, page_size: 1, total: 2 },
         });
       }
+      if (request.method === "GET" && url.pathname === "/v1/bot/drive/browse") {
+        const parent = url.searchParams.get("parent_id");
+        if (parent === "403") return Response.json({ error: "denied" }, { status: 403 });
+        const node = (id: string, type: string) => ({ id, parent_id: parent, type, space_id: "space-a" });
+        if (parent === "7") return Response.json({
+          entries: [
+            node("8", "folder"),
+            node("12", "doc"),
+            { ...node("10", "blob"), parent_id: "77" },
+            { ...node("11", "blob"), space_id: "space-b" },
+          ],
+        });
+        if (parent === "8") return Response.json({
+          entries: [node("9007199254740993123", "blob"), node("7", "folder")],
+          page: { total: 3, page_index: 1 },
+        });
+        return Response.json({ error: "unexpected traversal" }, { status: 400 });
+      }
       if (request.method === "POST" && url.pathname === "/v1/bot/drive/search") {
         const query = String(value(body, "q") ?? "");
         const page = Number(value(body, "page_index", "pageIndex") ?? 0);
         const scope = String(value(body, "scope") ?? "all");
+        if (query === "drive-folder") {
+          const hit = (file_id: string, type = "blob") => ({ file_id, type, space_id: "space-a", path: ["duplicate name"], parent_id: "7" });
+          const items = page === 0
+            ? [hit("9"), hit("10"), hit("11"), hit("7", "folder")]
+            : [hit("9007199254740993123"), hit("12", "doc"), hit("8", "folder")];
+          return Response.json({ items, page_index: page, has_more: page === 0, truncated: page === 1 });
+        }
         if (query === "drive-unauthorized") return Response.json({ error: { type: "auth_error", message: "controlled Drive 401" } }, { status: 401 });
         if (query === "drive-forbidden") return Response.json({ error: { type: "permission", message: "controlled Drive 403" } }, { status: 403 });
         if (query === "drive-failure") return Response.json({ error: { type: "unavailable" } }, { status: 503 });
@@ -280,6 +305,26 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
     const spaceRequest = requests.find((entry) => entry.path === "/v1/bot/drive/search" && value(entry.body, "q") === "drive-space");
     expect(value(spaceRequest?.body, "scope")).toBe("space");
     expect(value(spaceRequest?.body, "space_id", "spaceId")).toBe("space-a");
+
+    const folderOptions = { kind: "drive", terms: ["drive-folder"], spaceId: "space-a", profile: "other" };
+    const folder = await searchInChild(env, { ...folderOptions, folderId: "7" });
+    expect(folder.error).toBeUndefined();
+    expect(folder.candidates.map(candidate => candidate.uri)).toEqual([
+      "octo://drive/files/9007199254740993123?profile=other",
+      "octo://drive/files/12?profile=other",
+      "octo://drive/files/8?profile=other",
+    ]);
+    expect(folder.warnings.join("\n")).toMatch(/truncated index/i);
+    expect(folder.warnings.join("\n")).toMatch(/browse.*incomplete/i);
+    const browses = requests.filter(entry => entry.path === "/v1/bot/drive/browse");
+    expect(browses.map(entry => entry.query.get("parent_id"))).toEqual(["7", "8"]);
+    expect(browses.every(entry => entry.query.get("space_id") === "space-a" && entry.authorization === "Bearer bf_other_fixture")).toBe(true);
+    const folderRequests = requests.filter(entry => entry.body?.q === "drive-folder");
+    expect(folderRequests.map(entry => entry.body?.scope)).toEqual(["space", "space"]);
+    expect(folderRequests.every(entry => entry.body?.space_id === "space-a")).toBe(true);
+    const denied = await searchInChild(env, { ...folderOptions, folderId: "403" });
+    expect(denied.error?.errorType).toBe("permission");
+    expect(denied.candidates).toEqual([]);
 
     const driveFailure = await searchInChild(env, { kind: "drive", terms: ["drive-failure"], profile: "other" });
     expect(driveFailure.error).toBeUndefined();

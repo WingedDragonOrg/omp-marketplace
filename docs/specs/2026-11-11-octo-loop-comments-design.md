@@ -14,7 +14,7 @@
 
 在 `plugins/octo` 的同一个原生工具扩展中增加 Loop 任务和评论能力，远端调用通过 `octo-cli`。先完成 `2026-11-10-octo-native-tools-design.md` 中的 Docs 路径切换，再接入本规格；同一 `octo://` 路由按 authority 分派，不能让 Docs 解析器拦截 Loop 路径。Drive 为独立的后续设计，不在本规格实施。
 
-支持任务及评论读取、已有评论正文整体写入或 hashline 编辑、发表新评论和回复，以及读取评论返回的附件信息。附件二进制上传和下载使用 `octo-cli loop attachment upload/download`，不把本地路径或二进制数据伪装为原生 `write` 的文本内容。评论删除、reaction、resolve/reopen 及派发不在本规格范围。任务创建和更新的后续范围及免审批契约见 `2026-11-10-octo-native-tools-design.md` 的「创建、Drive 和 Loop 扩展」。
+支持任务、评论及回复集合读取和创建、任务部分更新、已有评论正文整体写入或 hashline 编辑，以及读取评论返回的附件信息。附件二进制上传和下载使用 `octo-cli loop attachment upload/download`，不把本地路径或二进制数据伪装为原生 `write` 的文本内容。评论删除、reaction、resolve/reopen 及派发不在本规格范围。任务字段、并发与免审批契约见 `2026-11-10-octo-native-tools-design.md` 的「创建、Drive 和 Loop 扩展」。
 
 ## 路径与工具行为
 
@@ -23,12 +23,14 @@
 | 路径 | 工具 | 行为 |
 | --- | --- | --- |
 | `octo://loop/workspaces` | `read` | 列出当前身份可访问的工作区 |
-| `octo://loop/workspaces/<ws>/tasks` | `read` | 列出工作区任务 |
-| `octo://loop/workspaces/<ws>/tasks/<task>` | `read` | 获取任务详情 |
-| `octo://loop/workspaces/<ws>/tasks/<task>/comments` | `read` | 列出任务评论及服务端返回的回复关系、附件信息 |
+| `octo://loop/workspaces/<ws>` | `read` | 本地操作目录，提供保留显式 profile 的读取、写入及说明链接 |
+| `octo://loop/workspaces/<ws>/tasks` | `read`、`write` | 列出工作区任务；写入 JSON 创建任务 |
+| `octo://loop/workspaces/<ws>/tasks/<task>` | `read`、`write` | 获取任务详情；读取后以 JSON 部分更新 |
+| `octo://loop/workspaces/<ws>/tasks/<task>/comments` | `read`、`write` | 列出任务评论及服务端返回的回复关系、附件信息；写入 JSON 发表新评论 |
 | `octo://loop/workspaces/<ws>/tasks/<task>/comments/<comment>` | `read`、`write`、`edit` | `read` 返回评论正文；`write` 整体替换正文；`edit` 使用 read 返回的 hashline 修改正文 |
-| `octo://loop/workspaces/<ws>/tasks/<task>/comments/new` | `write` | 发表新评论 |
-| `octo://loop/workspaces/<ws>/tasks/<task>/comments/<comment>/replies/new` | `write` | 回复指定评论 |
+| `octo://loop/workspaces/<ws>/tasks/<task>/comments/<comment>/replies` | `read`、`write` | 仅列指定评论的直接回复；写入 JSON 回复该评论 |
+
+集合路径可带尾斜杠。`read <集合或实例路径>/_schema` 返回本地 JSON，含 `operations` 数组、`fields`、`example`、`effects`，链接保留显式 profile；不请求服务端，不能作为实例读取快照。
 
 列表和任务详情以 JSON 呈现，并保留 CLI 返回的资源字段。评论正文以原始文本呈现，支持原生行范围及 hashline；元数据、回复关系和附件信息从评论列表获取，不把显示性字段混入可写正文。列表逐页读取 CLI 实际响应的 `pagination`，直至取得全部页；无法完成时返回错误，不把部分结果伪装成完整列表。按评论 ID 定位时同样遍历评论页，并确认该评论属于路径中的任务；找不到、不可访问或任一分页失败均不提交写入。分页期间并发变化可能影响列表一致性，不声称列表是服务端原子快照。
 
@@ -41,13 +43,13 @@
 - Octo 操作由插件免审批，仍遵循 OMP plan mode 和显式 deny。创建或回复评论可触发通知或 expert / expert-team 执行；不得静默删除或新增 mention，不得自动改变 `suppress_expert_ids`。按 CLI 的 comment preview 契约在内部预览并校验触发信息，无需展示；预览和提交绑定同一身份、workspace、任务、父评论、正文、附件及 `suppress_expert_ids`。预览失败，或响应缺少权威契约要求的解析结果与触发对象信息而无法确认副作用时，停止提交；预览响应字段须按实施时验证的服务端契约判定，不能把缺失字段当成空结果。
 - 创建、回复、更新一旦发出后发生超时、取消或连接中断，服务端结果可能未知：明确提示重新读取核实，不自动重试创建或回复，不把未知结果当作成功或确定失败。相同正文可能由其他请求产生，不能仅凭其存在认定未知请求已成功。已确认成功但后续读取失败时，如实报告已确认提交及验证失败。
 - `octo-cli` 的身份、workspace、权限和错误原样传递；沿用 Docs 插件已确认的 profile 与环境变量优先级。不得因为权限失败而切换身份或工作区。
-- 评论写入路径仅接受对应操作；工作区、任务和评论列表路径只读。任务详情的更新按 `2026-11-10-octo-native-tools-design.md` 中的后续契约执行。涉及多个目标的 Loop 补丁若不支持，必须在任何目标写入前明确拒绝；若支持，中途失败或取消时逐目标区分已确认成功、确定失败、结果未知和未尝试，不声称跨资源原子提交。
+- 工作区列表、操作目录、成员、标签、项目、专家、专家团及操作说明只读。任务、评论、回复集合只接受相应的创建写入，不得整体覆盖列表。涉及多个目标的 Loop 补丁若不支持，必须在任何目标写入前明确拒绝；若支持，中途失败或取消时逐目标区分已确认成功、确定失败、结果未知和未尝试，不声称跨资源原子提交。
 
 ## 验收标准
 
-1. 使用真实 OMP 与 `octo-cli`，验证工作区、任务和跨页评论读取；目标评论的正文、回复关系及附件信息可按上述路径获得。未知任务或不属于目标任务的评论不能被误读或误写。（需求 1、2）
+1. 使用真实 OMP 与 `octo-cli`，验证工作区、任务和跨页评论读取；目标评论的正文、回复关系及附件信息可按上述路径获得。直接回复列表排除其他父评论的回复和更深层后代。未知任务或不属于目标任务的评论不能被误读或误写。（需求 1、2）
 2. 已有评论的 `read`、`write`、hashline `edit` 均能更新指定正文并保留其他评论；本地未见行、失效快照及重读时检测到的正文变化被拒绝。请求基于 A 进行期间远端变为 B 且同会话重新读取 B 时，该请求仍须按固定的 A 检查并拒绝。测试明确保留检查与提交之间仍有竞争的限制。（需求 2、3）
-3. 新评论、指定父评论的回复和关联已有附件分别通过 JSON `write` 创建；免审批但内部仍校验目标、正文、附件、抑制列表和 mention 预览，参数变化不得使用旧预览提交；预览缺少必要触发信息时不提交。失败或结果未知时不会被伪报成功或自动重复发表。（需求 2、4、5）
+3. 向 `comments` 和 `comments/<comment>/replies` 集合写入 JSON，验证新评论、指定父评论的回复和关联已有附件；免审批但内部仍校验目标、正文、附件、抑制列表和 mention 预览，参数变化不得使用旧预览提交；预览缺少必要触发信息时不提交。失败或结果未知时不会被伪报成功或自动重复发表。（需求 2、4、5）
 4. 文档化并以真实 `octo-cli` 验证附件上传和下载；评论列表中的附件标识与 CLI 使用的标识一致。插件不把附件二进制上传或下载冒充原生文本写入。（需求 2、4）
 5. 本地文件、其他 URI 的工具行为和审批及 Docs 的 profile 选择不受影响；所有 Octo 操作免审批，plan mode 和显式 deny 仍生效。多目标补丁要么在任何写入前拒绝，要么在部分失败时逐目标正确报告已确认成功、确定失败、未知和未尝试。通过针对性自动化测试及真实 CLI/OMP 契约验证；远端写入仅使用明确获准的测试任务。（需求 1、5）
 

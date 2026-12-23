@@ -248,8 +248,8 @@ try {
     reportRuntimeError: error => console.error(error.error),
   });
   await session.runToolRegistryMutation(async () => {});
-  const targetPath = "octo://loop/workspaces/${WORKSPACE_ID}/tasks/${TASK_ID}/comments/${COMMENT_ID}";
-  const newCommentPath = "octo://loop/workspaces/${WORKSPACE_ID}/tasks/${TASK_ID}/comments/new";
+  const commentsPath = "octo://loop/workspaces/${WORKSPACE_ID}/tasks/${TASK_ID}/comments";
+  const targetPath = commentsPath + "/${COMMENT_ID}";
   const write = session.getToolByName("write");
   let baseline;
   if (process.env.OMP_LOOP_OPERATION === "update") {
@@ -262,7 +262,7 @@ try {
       text: (readResult.content || []).filter(block => typeof block.text === "string").map(block => block.text).join("\\n"),
     };
   }
-  const mutationPath = process.env.OMP_LOOP_OPERATION === "create" ? newCommentPath : targetPath;
+  const mutationPath = process.env.OMP_LOOP_OPERATION === "create" ? commentsPath : targetPath;
   const mutationContent = process.env.OMP_LOOP_OPERATION === "create"
     ? JSON.stringify({ content: "${CREATE_CONTENT}", attachment_ids: [], suppress_expert_ids: [] })
     : "${UPDATE_CONTENT}";

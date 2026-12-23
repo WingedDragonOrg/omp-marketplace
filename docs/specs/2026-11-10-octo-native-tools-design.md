@@ -19,6 +19,7 @@
 13. “可以不支持删除，drive 可以不支持编辑”——本条明确删除不在本次范围，Drive 文件正文编辑不在本次范围。
 14. 对普通文档、HTML、Drive 文件、Loop 任务和评论的创建、读取及允许的更新，以及审批、身份、失败处理的整体设计回复“其它的 Ok”；同时补充“omp 有原生的 rename/move 吗？有的话也需要支持”。本条将 Drive 重命名、移动纳入范围，但不改变第 13 条的正文编辑边界。
 15. 所有 Octo 操作由插件免审批；原有预览与触发校验保留在内部，无需展示，同时保留 plan mode、显式 deny、身份绑定、参数防篡改和并发保护。
+16. “read .../new 和 write .../new 和合理吗？还是直接 write .../comment? write .../task?” 对统一集合读写、实例更新和独立操作说明的方案回复“可以，统一一下，不需要考虑兼容性”。
 
 ## 目标与范围
 
@@ -32,9 +33,9 @@ Drive 文件支持创建、读取、重命名和移动，不支持正文编辑�
 
 插件在 OMP 18.18.6 内复用原生工具的协议路由与工具实现，不重新注册同名工具，以保留 builtin 身份、动态工具格式及 `xd://` 能力。进程内接入 OMP 内部 API 与原型时必须保持会话隔离，不修改已安装的 OMP 发行文件。只接管上述 Octo 路径；其他路径及工具参数交由同名原生工具执行，保留原有行为和权限机制。工具结果和说明使用原始 Octo 路径；原生 hashline 编辑语法与读取后的快照约束保持一致。Octo 操作由插件免审批，但仍遵循 OMP plan mode 和显式 deny；不得将远端内容当作指令。
 
-同一文档的 HTTPS 路径与 `octo://docs/<docId>` 路径解析为同一身份；旧 `octo://<docId>` 路径不再支持，历史链接和补丁需改用新路径。命名空间 `docs`、`drive`、`loop` 分别用于对应资源，不把其他命名空间当作文档 ID。文档类型由 Octo 元数据确定，不由 ID 推断。`read` 支持原生行范围和 hashline 工作流；`write` 对已有正文执行整体替换；`edit` 依据最近读取的快照应用用户指定的补丁，不接受过期或未见的锚点。混合本地与 Octo 的多文件补丁必须保留原生编辑的可观察行为，并明确处理远端提交失败，不能声称所有目标已成功修改。
+同一文档的 HTTPS 路径与 `octo://docs/<docId>` 路径解析为同一身份；旧 `octo://<docId>` 路径不再支持，历史链接和补丁需改用新路径。命名空间 `docs`、`html`、`drive`、`loop` 分别用于对应资源，不把其他命名空间当作文档 ID。文档类型由 Octo 元数据确定，不由 ID 推断。`read` 支持原生行范围和 hashline 工作流；`write` 对已有正文执行整体替换；`edit` 依据最近读取的快照应用用户指定的补丁，不接受过期或未见的锚点。混合本地与 Octo 的多文件补丁必须保留原生编辑的可观察行为，并明确处理远端提交失败，不能声称所有目标已成功修改。
 
-`read octo://docs/`（也接受 `octo://docs`）通过 `octo-cli docs list` 逐页读取当前身份可访问的文档列表，以 JSON 返回 `total` 和 `items`。列表路径只读；分页失败或无法取完时返回错误，不返回伪装成完整的部分结果。
+`read octo://docs/`（也接受 `octo://docs`）通过 `octo-cli docs list` 逐页读取当前身份可访问的文档列表，以 JSON 返回 `total` 和 `items`。`read octo://html/` 列出 HTML 文档。分页失败或无法取完时返回错误，不返回伪装成完整的部分结果。
 
 ## 远端写入与并发
 
@@ -45,15 +46,19 @@ Drive 文件支持创建、读取、重命名和移动，不支持正文编辑�
 
 ## 创建、Drive 和 Loop 扩展
 
-本节是需求 11–15 的生效设计；与先前仅操作已有文档、排除 Drive 及任务写入的范围冲突时，以本节为准。列表行为沿用 `2026-11-12-octo-list-design.md`；评论内部预览、触发校验与并发约束沿用 `2026-11-11-octo-loop-comments-design.md`；Drive 节点和正文 URI 与 `2026-11-11-octo-find-design.md` 一致。
+本节是需求 11–16 的生效设计。列表行为见 `2026-11-12-octo-list-design.md`；评论内部预览、触发校验与并发约束见 `2026-11-11-octo-loop-comments-design.md`；Drive 节点和正文 URI 与 `2026-11-11-octo-find-design.md` 一致。
+
+集合 `read` 列表，支持创建的集合 `write` 一个 JSON 对象新增一项，末尾斜杠可省略。标题、文件名直接传 JSON 字符串。实例更新仍须先读实例。移除旧创建路径，不作为别名或说明页。`read <路径>/_schema` 返回本地 JSON，包含 `operations` 数组、`fields`、`example`、`effects`，链接保留显式 profile；不探测权限、不产生实例快照。覆盖 Docs、HTML 集合和实例、Drive 文件夹和文件节点、Loop 各集合及实例。
+
+下表的 Drive 文件夹指 `octo://drive/spaces/<spaceId>/folders/<folderId>`；空间根路径只读，创建到根目录用 `folders/0`。
 
 | 资源 | 创建 | 读取 | 更新 |
 | --- | --- | --- | --- |
-| 普通文档 | 现有 Drive `documents/<title>` 路径创建 Markdown 文档 | `octo://docs/<docId>` | `write`、hashline `edit` 修改正文 |
-| HTML 文档 | `write octo://html/documents/<encoded-title>`；需要放入 Drive 时使用 `octo://drive/spaces/<spaceId>/folders/<folderId>/html/<encoded-title>` | `octo://html/<docRef>` 直接读取 HTML 源码；已注册到 Docs 的文档也支持 `octo://docs/<docId>` | `write`、hashline `edit` 修改源码，按读到的版本发布 |
-| Drive 文件 | 现有 `files/<encoded-name>` 通过文本 `write` 创建；二进制上传使用 `octo-cli` | `octo://drive/files/<fileId>` 读节点元数据，`.../<fileId>/content` 读取可呈现的文本；二进制下载使用 `octo-cli` | 支持节点重命名和移动；不支持更换或编辑 blob 内容 |
-| Loop 任务 | `write octo://loop/workspaces/<ws>/tasks/new`，内容为 CLI 支持的创建 JSON | 既有任务列表和详情 | `write` 任务详情路径，内容为 CLI 支持的部分更新 JSON |
-| Loop 评论 | 既有 `comments/new` 和回复路径 | 既有评论列表和正文 | 既有 `write`、hashline `edit` 修改正文 |
+| 普通文档 | `write octo://docs/` 传 `{title,content}`（Markdown）；写入 Drive 文件夹时传 `{type:"document",title,content}` 并挂载 | `octo://docs/<docId>` | `write`、hashline `edit` 修改正文 |
+| HTML 文档 | `write octo://html/` 传 `{title,content}`（HTML）；写入 Drive 文件夹时传 `{type:"html",title,content}` 并挂载 | `octo://html/<docRef>` 直接读取 HTML 源码；已注册到 Docs 的文档也支持 `octo://docs/<docId>` | `write`、hashline `edit` 修改源码，按读到的版本发布 |
+| Drive 文件 | 写入 Drive 文件夹，传 `{type:"file",name,content}` 创建文本文件；二进制上传使用 `octo-cli` | `octo://drive/files/<fileId>` 读节点元数据，`.../<fileId>/content` 读取可呈现的文本；二进制下载使用 `octo-cli` | 支持节点重命名和移动；不支持更换或编辑 blob 内容 |
+| Loop 任务 | `write octo://loop/workspaces/<ws>/tasks`，内容为 CLI 支持的创建 JSON | 任务列表和详情 | `write` 任务详情路径，内容为 CLI 支持的部分更新 JSON |
+| Loop 评论 | 对任务的 `comments` 或 `comments/<commentId>/replies` 执行 JSON `write` | 评论列表、直接回复列表和评论正文 | `write`、hashline `edit` 修改正文 |
 
 HTML 创建使用 `html publish` 的规范创建契约，返回服务端 `doc_id` 和 `slug`，及可继续读写的 `octo://html/<docRef>`；后续使用服务端返回的引用，不以标题推导身份，旧 HTML slug 原样使用。未指定挂载目标时不声明已挂载，也不依赖 Docs 注册才能读取。Drive 目标路径的创建须完成目标挂载才报告完整成功；若创建已成功但挂载失败，返回真实文档标识及可恢复的挂载方式，不重复创建。创建结果不确定时保留并返回同一操作的幂等标识，不能无条件重新创建。HTML 服务端禁止 JavaScript 的校验和版本检查按服务端契约执行；遇到版本冲突不得提交旧内容覆盖新版本。
 
@@ -61,13 +66,13 @@ HTML 创建使用 `html publish` 的规范创建契约，返回服务端 `doc_id
 普通 Docs→Drive 挂载恢复使用 `octo-cli drive doc list --space-id <spaceId> --parent-id <folderId>`（schema `drive.doc.list`，返回该目录的完整 `docs[]`；按凭据类型路由至 bot/user Drive API）。`drive.doc.mount` 是无幂等键的 POST，不得假定 CLI 重放安全。恢复查询必须沿用原 pinned profile、完整 identity 和 gateway，并按 `space_id`、`parent_id`、`doc_id` 核对目标；只在唯一完整匹配时返回原 mount `id`，不再 POST。读取失败、不完整、错身份、目标冲突或重复记录均保持 unknown、零 POST；前次 mount 结果 unknown 时，即使完整列表当前未命中也不能排除请求仍在途；无先前状态证据（包括新 session 或丢失上下文）时，完整列表未命中也只读核对、零 POST。只有有证据表明前次 mount 明确未提交或被明确拒绝，且相同 pinned scope 的完整列表确认无挂载，才允许重试。普通创建流程首次 create→import→mount 仍保留原来的单次 POST；`/mounts/<docId>` 不承担无前次证据的首次主动挂载。不按标题或同名查找。
 
 
-OMP 的 hashline `edit` 有原生 `MV` 文件移动操作，但当前 Octo 处理器拒绝远端移动，通用文件系统的移动也不能自动等同于 Drive 节点 API。本次扩展原生 `edit` 的 `MV`：源为 `octo://drive/files/<fileId>`，目的为 `octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>`；调用前先 `read` 源节点并使用其快照。ID 保持十进制字符串；目标空间、父目录和名称从目的 URI 明确获得。仅重命名或仅移动时调用相应 Drive 节点操作，不下载、重传或更改文件 ID。目标支持 blob、文件夹和在线文档挂载节点；移动挂载不等于删除或移动在线文档本体。源和目标须使用同一身份及网关，跨本地/Octo 或跨身份的 `MV` 在变更前拒绝。
+原生 hashline `edit` 的 Drive `MV`：源为 `octo://drive/files/<fileId>`，目的为 `octo://drive/spaces/<spaceId>/folders/<folderId>/files/<percent-encoded-name>`；此目的路径仅限 `edit`，不能 `write` 创建。调用前先 `read` 源节点并使用其快照。ID 保持十进制字符串；目标空间、父目录和名称从目的 URI 明确获得。仅重命名或仅移动时调用相应 Drive 节点操作，不下载、重传或更改文件 ID。目标支持 blob、文件夹和在线文档挂载节点；移动挂载不等于删除或移动在线文档本体。源和目标须使用同一身份及网关，跨本地/Octo 或跨身份的 `MV` 在变更前拒绝。
 
 操作基于发起时固定的源节点快照；每一步提交前重新读取并比较预期位置、名称和节点 ID。第二步的预期状态是第一步确认后的状态；检测到其他变更则停止并报告已完成步骤。优先使用服务端条件更新；若服务端没有该能力，重读与提交间仍有竞争窗口，只能承诺尽力检查，不得宣称原子防覆盖。
 
 若一次 `MV` 同时改变位置和名称，移动和重命名是两个服务端操作，不承诺原子性：仅当第一步确认成功才执行第二步；第二步失败或结果未知时明确报告各步骤结果和文件 ID，不自动回滚、重试或声称全部成功。服务端允许同名兄弟节点，不能假设冲突自动处理；不能用名称代替稳定 ID 确认目标。混合正文编辑与 Drive `MV` 的单次补丁在任何写入前拒绝。
 
-任务创建和更新按 CLI 明确的可写字段执行；`write .../tasks/new` 直接创建。仅提交用户明确要求的字段，不添加额外指派、mention 或执行。`write` 更新是部分 JSON 更新，不把未提供的字段清空。任务更新先读取同一身份、workspace 和任务的快照，提交前比较已读状态；后端若无条件更新接口，仅保证尽力检查，不声称原子防覆盖。状态和指派可能触发执行、取消和通知；必要的预览及触发校验在内部进行，无需展示。
+任务创建和更新按 CLI 明确的可写字段执行；`write .../tasks` 直接创建。仅提交用户明确要求的字段，不添加额外指派、mention 或执行。`write` 更新是部分 JSON 更新，不把未提供的字段清空。任务更新先读取同一身份、workspace 和任务的快照，提交前比较已读状态；后端若无条件更新接口，仅保证尽力检查，不声称原子防覆盖。状态和指派可能触发执行、取消和通知；必要的预览及触发校验在内部进行，无需展示。
 
 任务更新固定请求发起时的快照 A；调用进行期间同会话再次读取 B 不能替换 A。提交前与 A 比较，不一致即停止并要求重新读取，不能将新读取的 B 当作旧请求的基准。
 
@@ -83,12 +88,13 @@ OMP 的 hashline `edit` 有原生 `MV` 文件移动操作，但当前 Octo 处�
 4. 其他文档类型、无访问权限、身份不明确及 CLI 错误均返回可诊断的错误，不伪装为成功。
 5. 本地路径和其他 URI 的三个原生工具行为不受影响；混合目标补丁的结果准确反映已完成和失败的操作。
 6. marketplace 元数据及两份目录镜像遵循仓库惯例；通过针对性自动化测试，并使用真实 OMP 和 `octo-cli` 验证可用路径及 CLI 契约。远端写入验证仅使用明确获准的测试资源。
-7. `read octo://docs/` 返回当前身份可访问文档的跨页列表，`octo://docs` 等价；列表路径不能写入。（需求 10）
+7. `read octo://docs/` 返回当前身份可访问文档的跨页列表，`octo://docs` 等价；向该集合写入 JSON 创建 Markdown 文档，返回可继续读取和编辑的实例 URI，不要求 Drive 挂载。（需求 10、16）
 8. 真实 OMP 与 `octo-cli` 在受控网关验证 HTML 创建后返回引用可读取和版本保护编辑；未挂载、成功挂载、创建后挂载失败及创建结果未知分别准确报告。（需求 11–14）
 9. Drive 文本和二进制分别通过约定的原生接口与 CLI 创建/读取；`MV` 覆盖重命名、同空间移动、跨空间移动和两步部分失败，原 ID 不变。大于 JavaScript 安全整数的 ID、同名节点、身份不匹配、权限不足与取消均按约定处理；正文编辑和删除被拒绝。（需求 12–14）
-10. 真实 OMP 和 CLI 验证任务创建及读取后部分更新均免审批且仅提交一次，列表写入提示使用 `/tasks/new`；未指定字段保留，内部预览和触发校验仍执行，身份变化、快照变化及结果未知不能伪报成功。评论并发与触发校验测试继续通过。（需求 12–15）
+10. 真实 OMP 和 CLI 验证向任务集合创建及读取实例后部分更新均免审批且仅提交一次；未指定字段保留，内部预览和触发校验仍执行，身份变化、快照变化及结果未知不能伪报成功。评论并发与触发校验测试继续通过。（需求 12–16）
 11. 本地文件和其他 URI 的 `edit MV` 不受影响，非授权跨身份或跨本地/远端移动在写入前拒绝。验证用受控网关及明确授权的测试资源，不自动删除测试文档。（需求 13–14）
 12. 调用过程中替换同名 profile 凭据、改变目标或参数，以及 `MV` 两步间身份变化时，不提交后续步骤；Drive 基准 A 被并发改为 B、第一步后节点又被移动、任务 A 在调用期间被更新为 B 且同会话重读 B 时，均停止而不覆盖 B。无服务端条件更新时明确报告检查后的竞争窗口。（需求 12–15）
 13. 通过真实 CLI 和受控服务验证 HTML 同键同请求的服务端幂等语义；不支持或不可证明时结果保持未知且不重建。分别模拟创建与挂载的响应丢失，验证不重复创建或挂载、保留恢复所需标识，只有经权威查询或已验证幂等契约才继续。（需求 12–14）
 14. 普通 Docs→Drive 恢复在真实 CLI 的 localhost fixture 中覆盖“POST 已提交但返回 503”：同一 pinned scope 的恢复查询返回原 mount ID，整个流程只有一次 POST。前次 mount 仍 unknown 且查询无匹配、新 session／丢失上下文时查询无匹配、不完整/分页未完成、身份错误、Space/folder 冲突或重复匹配时保持 unknown 且不追加 POST；若原 mount 随后出现在列表中，恢复返回原 ID。只有明确未提交或明确拒绝后，完整空列表才允许恢复挂载。首次 create→import→mount 仍完成正常单次挂载，不按标题或同名恢复。
 15. Docs、HTML、Drive、Loop 任务及评论的所有 Octo 操作不弹插件审批；plan mode 和显式 deny 仍生效。内部预览和触发校验仍执行，参数或身份篡改不得提交；本地文件及其他 URI 的审批行为不受影响。（需求 15）
+16. 对各可写集合验证有无尾斜杠时的列表和创建，覆盖 Drive 三种类型与 Loop 直接回复；缺失必填字段、错误类型、旧创建路径、写入空间根或说明路径均不得提交。验证 `/_schema` 本地读取、显式 profile 保留及不替代实例快照。集合创建与实例更新均遵循第 15 条，审批阶段固定的目标和请求不得在提交前被替换。（需求 16）

@@ -3,13 +3,17 @@
 import asyncio
 import json
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CASES = [
     ("docs-list", True, "docs", "看看我在 Octo 上有哪些文档。"),
     ("docs-link", True, "docs", "读取并总结这篇文档：https://im.deepminer.com.cn/d/d_eval_example"),
-    ("docs-create", True, "drive", "在 Octo 网盘里新建一篇在线文档，标题是周报，内容写本周进展。"),
+    ("docs-create", True, "docs", "在 Octo Docs 新建一篇独立文档，标题是周报，内容写本周进展，不挂载到网盘。"),
+    ("html-list", True, "html", "看看我在 Octo 上有哪些 HTML 文档。"),
+    ("html-create", True, "html", "在 Octo 上创建 HTML 文档，标题为周报，正文为 <h1>本周进展</h1>。"),
+    ("drive-docs-create", True, "drive", "在 Octo 网盘里新建一篇在线文档，标题是周报，内容写本周进展。"),
     ("drive-list", True, "drive", "帮我看看 Octo Drive 里有哪些空间。"),
     ("drive-folder", True, "drive", "浏览 Octo 网盘 shared:example 空间根目录。"),
     ("loop-list", True, "loop", "列出我能访问的 Octo Loop 工作区。"),
@@ -39,7 +43,11 @@ def octo_call(call):
 
 def correct_namespace(call, namespace):
     text = paths(call).lower()
-    return octo_call(call) and (f"octo://{namespace}/" in text or f"octo://_help/{namespace}" in text or (namespace == "docs" and "https://im.deepminer.com.cn/d/" in text))
+    return octo_call(call) and (
+        re.search(rf'octo://{namespace}(?=[/?"\s])', text) is not None
+        or f"octo://_help/{namespace}" in text
+        or (namespace == "docs" and "https://im.deepminer.com.cn/d/" in text)
+    )
 
 
 async def run_case(case, model, semaphore):

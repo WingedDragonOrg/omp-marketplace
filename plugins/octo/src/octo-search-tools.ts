@@ -15,6 +15,7 @@ import { DEFAULT_MAX_COLUMN, type ToolSession } from "@oh-my-pi/pi-coding-agent/
 
 import { isRecord } from "./backend.ts";
 import {
+  isDriveParentId,
   searchOctoCandidates,
   type OctoSearchCandidate,
   type SearchOctoCandidatesOptions,
@@ -41,6 +42,7 @@ export type SearchScope = {
   kind: OctoSearchKind;
   workspaceId?: string;
   spaceId?: string;
+  folderId?: string;
   profile?: string;
   explicitProfile: boolean;
 };
@@ -178,6 +180,9 @@ function classifySinglePath(raw: string): OctoSearchPathClassification {
   }
 
   if (host === "drive") {
+    if (parsedProfile.path.includes("//", "octo://".length)) {
+      return unsupported("Drive search paths cannot contain empty path segments");
+    }
     if (segments.length === 0) {
       if (parsedProfile.error) return unsupported(parsedProfile.error);
       return { kind: "supported", scope: { kind: "drive", ...profileFields, explicitProfile } };
@@ -190,7 +195,14 @@ function classifySinglePath(raw: string): OctoSearchPathClassification {
       return { kind: "other" };
     }
     if (segments[0] === "spaces" && segments.length >= 3 && segments[2] === "folders") {
-      return unsupported("Drive folder search is unsupported because the index cannot enforce folder scope; use a space or all Drive");
+      if (parsedProfile.error) return unsupported(parsedProfile.error);
+      if (segments.length !== 4 || !isDriveParentId(segments[3]) || /[\u0000-\u001f\u007f]/.test(segments[1]!)) {
+        return unsupported("Drive folder search requires octo://drive/spaces/<spaceId>/folders/<decimal uint64 folderId>");
+      }
+      return {
+        kind: "supported",
+        scope: { kind: "drive", spaceId: segments[1], folderId: segments[3], ...profileFields, explicitProfile },
+      };
     }
     if (segments[0] === "spaces" || segments[0] === "folders") {
       return unsupported("Unsupported Drive collection path; use octo://drive or octo://drive/spaces/<spaceId>");
@@ -262,7 +274,7 @@ export async function classifyOctoSearchPath(rawPath: unknown, cwd: string): Pro
     return { kind: "unsupported", reason: "Octo collection search accepts exactly one collection path; mixed scopes are rejected" };
   }
   if (paths.some(path =>
-    /octo:\/\/(?:docs|drive(?:\/spaces\/[^/?#;]+)?|loop\/workspaces\/[0-9a-f-]{36})(?:[?#][^;]*)?;/i.test(path),
+    /octo:\/\/(?:docs|drive(?:\/spaces\/[^/?#;]+(?:\/folders\/\d+)?)?|loop\/workspaces\/[0-9a-f-]{36})\/?(?:[?#][^;]*)?;/i.test(path),
   )) {
     return { kind: "unsupported", reason: "Octo collection paths cannot be safely combined with semicolon-delimited entries" };
   }
@@ -1303,6 +1315,7 @@ async function runFind(
     terms,
     ...(scope.workspaceId !== undefined ? { workspaceId: scope.workspaceId } : {}),
     ...(scope.spaceId !== undefined ? { spaceId: scope.spaceId } : {}),
+    ...(scope.folderId !== undefined ? { folderId: scope.folderId } : {}),
     ...(scope.profile !== undefined ? { profile: scope.profile } : {}),
     binding: operation.binding,
     signal,
@@ -1569,6 +1582,7 @@ async function runGrep(
     terms,
     ...(scope.workspaceId !== undefined ? { workspaceId: scope.workspaceId } : {}),
     ...(scope.spaceId !== undefined ? { spaceId: scope.spaceId } : {}),
+    ...(scope.folderId !== undefined ? { folderId: scope.folderId } : {}),
     ...(scope.profile !== undefined ? { profile: scope.profile } : {}),
     binding: operation.binding,
     signal,

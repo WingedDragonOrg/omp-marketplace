@@ -120,6 +120,8 @@ function mutationResource(args: readonly string[]): "document" | "comment" | "ta
     (args[0] === "docs" && (
       args[1] === "create" ||
       args[1] === "import" ||
+      args[1] === "rename" ||
+      args[1] === "sheet" && args[2] === "edit" ||
       args[1] === "content" && args[2] === "edit"
     )) ||
     (args[0] === "html" && args[1] === "publish")
@@ -127,18 +129,25 @@ function mutationResource(args: readonly string[]): "document" | "comment" | "ta
     return "document";
   }
   if (
+    (args[0] === "docs" && args[1] === "comments" && args[2] === "add") ||
+    (args[0] === "html" && args[1] === "comment" && args[2] === "add") ||
     (args[0] === "loop" && args[1] === "task" && args[2] === "comment" && args[3] === "create") ||
     (args[0] === "loop" && args[1] === "comment" && args[2] === "update")
   ) {
     return "comment";
   }
-  if (args[0] === "loop" && args[1] === "task" && (args[2] === "create" || args[2] === "update")) {
+  if (args[0] === "loop" && (
+    args[1] === "task" && (["create", "update", "subscribe", "rerun"].includes(args[2]!) ||
+      args[2] === "label" && args[3] === "add" || args[2] === "execution" && args[3] === "cancel") ||
+    args[1] === "project" && args[2] === "update" || args[1] === "label" && args[2] === "create"
+  )) {
     return "task";
   }
   if (
     args[0] === "drive" &&
     (args[1] === "upload" && args[2] === "file" ||
-      args[1] === "file" && (args[2] === "move" || args[2] === "rename"))
+      (args[1] === "folder" || args[1] === "share") && args[2] === "create" ||
+      args[1] === "file" && ["move", "rename", "copy"].includes(args[2]!))
   ) {
     return "drive";
   }
@@ -170,7 +179,7 @@ function canceledError(
   }
   if (resource === "task") {
     return new OctoCliError(
-      `${reason.message}${detail}; the Loop task mutation may have been submitted; re-read the task to verify its current state.`,
+      `${reason.message}${detail}; the Loop mutation may have been submitted; re-read the target to verify its current state.`,
       "unknown",
       undefined,
       "AbortError",

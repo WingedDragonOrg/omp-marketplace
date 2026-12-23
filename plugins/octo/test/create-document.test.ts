@@ -3,11 +3,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
-import { createDriveFile, createMountedDocument, mountExistingDocument } from "../src/create-document.ts";
+import { createDriveFile, createMountedDocument, createStandaloneDocument, mountExistingDocument } from "../src/create-document.ts";
 import type { DriveCredentialBinding } from "../src/drive-crud.ts";
 import { captureLoopCredentialPin, type LoopCredentialPinBinding } from "../src/loop-backend.ts";
 
 const fixtureEnvironment = [
+  "HOME",
   "PATH",
   "TMPDIR",
   "OCTO_CONFIG_DIR",
@@ -82,7 +83,7 @@ if (hasSequence("auth", "status")) {
   respond({ api_base_url: process.env.OMP_OCTO_CREATION_FIXTURE_GATEWAY });
 } else if (hasSequence("docs", "create")) {
   record();
-  respond({ docId: "doc-created", spaceId: "docs-space" });
+  respond({ docId: "doc-created", spaceId: state.noDocumentSpace ? undefined : "docs-space" });
 } else if (hasSequence("docs", "import")) {
   const filePath = flagValue("--file");
   record({ filePath, body: readFileSync(filePath, "utf8") });
@@ -202,6 +203,60 @@ afterEach(() => {
     else process.env[name] = value;
   }
   for (const root of temporaryRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+test("creates standalone Docs with profile-scoped links and no Drive calls", async () => {
+  const fixture = installFixture();
+  const result = await createStandaloneDocument("Guide", "# Heading\n\nBody", await credential("alice"));
+  expect(result).toMatchObject({
+    ok: true,
+    outcome: "complete",
+    documentId: "doc-created",
+    onlineUrl: "octo://docs/doc-created?profile=alice",
+    webUrl: "https://octo-fixture.example/d/doc-created?sp=docs-space",
+  });
+  expect(result.steps).toEqual([
+    { operation: "create", status: "confirmed" },
+    { operation: "import", status: "confirmed" },
+  ]);
+  expect(result).not.toHaveProperty("mountId");
+  const calls = fixture.calls();
+  expect(calls.some(({ args }) => args.includes("drive"))).toBe(false);
+  const docs = calls.filter(({ args }) => args.includes("docs"));
+  expect(docs).toHaveLength(2);
+  expect(docs.every(({ args }) => hasSequence(args, "--profile", "alice") && args.includes("--no-retry"))).toBe(true);
+  expect(docs.find(({ args }) => hasSequence(args, "docs", "import", "doc-created"))?.body).toBe("# Heading\n\nBody");
+});
+
+test("standalone import failure retains the editable link without authorizing Drive recovery", async () => {
+  const fixture = installFixture({ fail: "import" });
+  const session = { manager: {}, session: {} };
+  const result = await createStandaloneDocument("Guide", "Body", await credential("alice", session));
+  expect(result).toMatchObject({
+    ok: false,
+    outcome: "partial",
+    documentId: "doc-created",
+    onlineUrl: "octo://docs/doc-created?profile=alice",
+  });
+  expect(result.steps.map(({ operation, status }) => [operation, status])).toEqual([
+    ["create", "confirmed"],
+    ["import", "unknown"],
+  ]);
+  const recovery = await mountExistingDocument("drive-space", "0", "doc-created", await credential("alice", session));
+  expect(recovery.ok).toBe(false);
+  expect(fixture.calls().some(({ args }) => hasSequence(args, "drive", "doc", "mount"))).toBe(false);
+});
+
+test("standalone creation stops before import when the document Space is missing", async () => {
+  const fixture = installFixture({ noDocumentSpace: true });
+  const result = await createStandaloneDocument("Guide", "Body", await credential("alice"));
+  expect(result).toMatchObject({ ok: false, outcome: "partial", onlineUrl: "octo://docs/doc-created?profile=alice" });
+  expect(result).not.toHaveProperty("webUrl");
+  expect(result.steps.map(({ operation, status }) => [operation, status])).toEqual([
+    ["create", "confirmed"],
+    ["import", "not-submitted"],
+  ]);
+  expect(fixture.calls().some(({ args }) => hasSequence(args, "docs", "import") || args.includes("drive"))).toBe(false);
 });
 
 test("creates, imports Markdown, and mounts a profile-scoped editable document through one pinned call", async () => {

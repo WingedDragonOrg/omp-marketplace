@@ -1,0 +1,119 @@
+import { expect, test } from "bun:test";
+import { captureLoopCredentialPin } from "../src/loop-backend.ts";
+import { matchLoop } from "../src/loop-resources.ts";
+
+const workspace = "11111111-1111-4111-8111-111111111111";
+const task = "22222222-2222-4222-8222-222222222222";
+const id = "33333333-3333-4333-8333-333333333333";
+const base = `loop/workspaces/${workspace}`;
+const tasks = `tasks/${task}`;
+const route = (suffix: string) => matchLoop(`${base}/${suffix}`.split("/"));
+
+test("Loop actions are discoverable locally, scoped, and never match unsafe or unrelated paths", () => {
+  for (const suffix of ["tasks", tasks, `${tasks}/comments`, `${tasks}/labels/remove`, `${tasks}/_actions/delete`,
+    `${tasks}/executions/--help/_actions/cancel`, `projects/${id}/delete`, "experts/--profile", `${tasks}/usage/more`]) {
+    expect(route(suffix)).toBeUndefined();
+  }
+  expect(matchLoop(["loop", "workspaces", "--help", "labels"])).toBeUndefined();
+  for (const [directory, names] of [
+    [`${tasks}/_actions`, ["rerun", "subscribe"]],
+    [`${tasks}/executions/${id}/_actions`, ["cancel"]],
+  ] as const) {
+    const path = `octo://${base}/${directory}`;
+    const actions = route(directory)!.localRead!(`${path}?profile=work`);
+    expect(actions).toEqual(names.map(name => expect.objectContaining({
+      path: `${path}/${name}?profile=work`, effects: expect.stringMatching(/\S/),
+    })));
+  }
+});
+
+test("real octo-cli keeps Loop resource lists complete and all mutations scoped to the path", async () => {
+  const writes: unknown[] = [];
+  let child: unknown;
+  let broken: "total" | "duplicate" | undefined;
+  const gateway = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const path = url.pathname.replace(/^\/fleet\/api\/v1\//, "");
+      if (path === "workspaces") {
+        return Response.json({ data: [{ workspace_id: workspace }], pagination: {
+          page: 1, page_size: Number(url.searchParams.get("page_size")), total: 1,
+        } });
+      }
+      if (req.headers.get("x-workspace-id") !== workspace) return new Response(null, { status: 403 });
+      if (req.method !== "GET") {
+        const text = await req.text();
+        const body = text ? JSON.parse(text) : undefined;
+        writes.push([req.method, path, body]);
+        if (path === "tasks") {
+          child = { ...body, task_id: id, workspace_id: workspace };
+          return Response.json({ data: child }, { status: 201 });
+        }
+        return Response.json({ data: { id } });
+      }
+      if (path === `tasks/${id}`) return Response.json({ data: child });
+      const page = Number(url.searchParams.get("page"));
+      if (!page) return Response.json({ data: { path, id } });
+      return Response.json({ data: [{ path, id: page === 1 || broken === "duplicate" ? task : id }],
+        pagination: { page, page_size: 1, total: page === 2 && broken === "total" ? 3 : 2 } });
+    },
+  });
+  const saved = Object.entries(process.env).filter(([key]) => key.startsWith("OCTO_"));
+  for (const [key] of saved) delete process.env[key];
+  process.env.OCTO_CREDENTIAL_MODE = "task";
+  process.env.OCTO_TASK_TOKEN = "bf_loop_resources_fixture";
+  process.env.OCTO_API_BASE_URL = `http://127.0.0.1:${gateway.port}`;
+  try {
+    const binding = { manager: {}, session: {}, generation: 1, callId: "loop-resource" };
+    const pin = await captureLoopCredentialPin(undefined, binding);
+    const ctx = (suffix: string) => ({ binding, pin, cwd: process.cwd(), path: `octo://${base}/${suffix}` });
+    const read = (suffix: string) => route(suffix)!.read!(ctx(suffix));
+    const write = (suffix: string, body: Record<string, unknown>) => route(suffix)!.write!(ctx(suffix), body);
+    for (const suffix of ["children", "labels", "timeline", "attachments", "subscribers", "executions"]) {
+      const path = `${tasks}/${suffix}`;
+      expect(await read(path)).toEqual([{ path, id: task }, { path, id }]);
+    }
+    const team = `expert_teams/${id}/members`;
+    expect(await read(`expert-teams/${id}/members`)).toEqual([{ path: team, id: task }, { path: team, id }]);
+    for (const path of [`projects/${id}`, `experts/${id}`, `${tasks}/usage`]) {
+      expect(await read(path)).toEqual({ path, id });
+    }
+    broken = "total";
+    await expect(read(`${tasks}/children`)).rejects.toThrow(/pagination/);
+    broken = "duplicate";
+    await expect(read(`${tasks}/labels`)).rejects.toThrow(/duplicate/);
+    const cancel = `${tasks}/executions/${id}/_actions/cancel`;
+    const actions = `${tasks}/_actions`;
+    await expect(write(`${tasks}/children`, { title: "bad", parent_task_id: id })).rejects.toThrow(/parent_task_id/);
+    await expect(write(`${tasks}/labels`, { label_id: "--profile" })).rejects.toThrow(/label_id/);
+    await expect(write("labels", { name: "bug", workspace_id: id })).rejects.toThrow(/workspace_id/);
+    await expect(write(`projects/${id}`, { lead_type: "expert", lead_octo_uid: "uid" })).rejects.toThrow(/lead/);
+    await expect(write(`${actions}/rerun`, {})).rejects.toThrow(/execution_id/);
+    await expect(write(`${actions}/subscribe`, { user_type: "member" })).rejects.toThrow(/user_id/);
+    await expect(write(cancel, { execution_id: task })).rejects.toThrow(/execution_id/);
+    expect(writes).toEqual([]);
+    expect(await write(`${tasks}/children`, { title: "child" })).toMatchObject({ parent_task_id: task, task_id: id });
+    expect(await write("labels", { name: "bug", color: "#abcdef" })).toEqual({ id });
+    await write(`${tasks}/labels`, { label_id: id });
+    await write(`projects/${id}`, { description: null, status: "paused" });
+    await write(`${actions}/rerun`, { execution_id: id });
+    await write(`${actions}/subscribe`, { user_type: "expert", user_id: id });
+    await write(cancel, {});
+    expect(writes).toEqual([
+      ["POST", "tasks", { title: "child", parent_task_id: task }],
+      ["POST", "labels", { name: "bug", color: "#abcdef" }],
+      ["POST", `${tasks}/labels`, { label_id: id }],
+      ["PATCH", `projects/${id}`, { description: null, status: "paused" }],
+      ["POST", `${tasks}/rerun`, { execution_id: id }],
+      ["POST", `${tasks}/subscribe`, { user_type: "expert", user_id: id }],
+      ["POST", `${tasks}/executions/${id}/cancel`, undefined],
+    ]);
+  } finally {
+    gateway.stop(true);
+    delete process.env.OCTO_CREDENTIAL_MODE;
+    delete process.env.OCTO_TASK_TOKEN;
+    delete process.env.OCTO_API_BASE_URL;
+    for (const [key, value] of saved) process.env[key] = value;
+  }
+}, 30000);

@@ -10,6 +10,7 @@ const profile = "drive-loop-crud-integration";
 const workspaceId = "11111111-1111-4111-8111-111111111111";
 const taskId = "22222222-2222-4222-8222-222222222222";
 const createdTaskId = "77777777-7777-4777-8777-777777777777";
+const secondTaskId = "77777777-7777-4777-8777-777777777778";
 const driveFileId = "18446744073709551615";
 const targetParentId = "18446744073709551614";
 
@@ -145,8 +146,9 @@ test("real OMP routes Drive MV and Loop task CRUD without approval while preserv
       }
       if (request.method === "POST" && url.pathname === "/fleet/api/v1/tasks") {
         if (workspaceHeader?.toLowerCase() !== workspaceId) return Response.json({ error: "wrong workspace scope" }, { status: 403 });
-        const created = { ...body, task_id: createdTaskId, workspace_id: workspaceId };
-        tasks.set(createdTaskId, created);
+        const id = tasks.has(createdTaskId) ? secondTaskId : createdTaskId;
+        const created = { ...body, task_id: id, workspace_id: workspaceId };
+        tasks.set(id, created);
         return Response.json({ data: created }, { status: 201 });
       }
       if (request.method === "PATCH" && taskRoute) {
@@ -323,12 +325,9 @@ try {
   const taskPath = "octo://loop/workspaces/${workspaceId}/tasks/${taskId}";
   const taskReadA = await invoke(primary, "read", { path: taskPath }, "task-read-a");
   const taskList = "octo://loop/workspaces/${workspaceId}/tasks";
-  const listWrites = [];
-  for (const path of [taskList, taskList + "/"]) {
-    listWrites.push(await invoke(primary, "write", { path, content: '{"title":"Wrong path"}' }, "list-write-" + listWrites.length));
-  }
   const promptsBeforeCreate = prompts.length;
-  const taskCreate = await invoke(primary, "write", { path: "octo://loop/workspaces/${workspaceId}/tasks/new", content: JSON.stringify({ title: "Created task", description: "Must survive partial update" }) }, "task-create");
+  const taskCreate = await invoke(primary, "write", { path: taskList, content: JSON.stringify({ title: "Created task", description: "Must survive partial update" }) }, "task-create");
+  const taskCreateSlash = await invoke(primary, "write", { path: taskList + "/", content: '{"title":"Second task"}' }, "task-create-slash");
   const createPrompts = prompts.length - promptsBeforeCreate;
   const createdTaskPath = "octo://loop/workspaces/${workspaceId}/tasks/${createdTaskId}";
   const createdTaskRead = await invoke(primary, "read", { path: createdTaskPath }, "created-task-read");
@@ -347,7 +346,7 @@ try {
   console.log(JSON.stringify({
     driveRead, driveContent, crossSessionMove, beforeIdentity, identityRejectedMove, afterIdentity,
     driveReadAfterIdentity, successfulMove, driveVerified, nodeAfterMove, blobWrite, blobEdit, deletion,
-    taskReadA, listWrites, taskCreate, createPrompts, createdTaskRead, taskUpdate, updatedTaskRead, sameSessionReadB,
+    taskReadA, taskCreate, taskCreateSlash, createPrompts, createdTaskRead, taskUpdate, updatedTaskRead, sameSessionReadB,
     staleTaskUpdate, finalTaskState, finalStats, prompts,
   }));
 } finally {
@@ -377,15 +376,15 @@ try {
       blobEdit: { isError: true },
       deletion: { isError: true },
       taskReadA: { isError: false },
-      listWrites: [0, 1].map(() => ({ isError: true, text: expect.stringContaining("/tasks/new") })),
       createPrompts: 0,
       taskCreate: { isError: false },
+      taskCreateSlash: { isError: false },
       createdTaskRead: { isError: false },
       taskUpdate: { isError: false },
       updatedTaskRead: { isError: false },
       sameSessionReadB: { isError: false },
       staleTaskUpdate: { isError: true },
-      finalStats: { driveMutations: 2, taskCreates: 1, taskUpdates: 1 },
+      finalStats: { driveMutations: 2, taskCreates: 2, taskUpdates: 1 },
     });
     const record = result as {
       successfulMove: { text: string };
@@ -407,14 +406,18 @@ try {
       title: "Updated task",
       description: "Must survive partial update",
     });
+    expect(record.finalTaskState.tasks[secondTaskId]).toMatchObject({ title: "Second task" });
     expect(record.finalTaskState.tasks[taskId]).toMatchObject({ title: "Remote B" });
     expect(record.prompts).toEqual([]);
 
     const moveCalls = calls.filter((call) => call.method === "POST" && (call.path.endsWith("/move") || call.path.endsWith("/rename")));
     expect(moveCalls.map((call) => call.path.endsWith("/move") ? "move" : "rename")).toEqual(["move", "rename"]);
     expect(moveCalls.every((call) => call.authorization === `Bearer ${tokenB}`)).toBe(true);
-    const taskCreateCall = calls.find((call) => call.method === "POST" && call.path === "/fleet/api/v1/tasks");
-    expect(taskCreateCall?.body).toEqual({ title: "Created task", description: "Must survive partial update" });
+    const taskCreates = calls.filter((call) => call.method === "POST" && call.path === "/fleet/api/v1/tasks");
+    expect(taskCreates.map(call => call.body)).toEqual([
+      { title: "Created task", description: "Must survive partial update" },
+      { title: "Second task" },
+    ]);
     const taskUpdateCalls = calls.filter((call) => call.method === "PATCH" && call.path.startsWith("/fleet/api/v1/tasks/"));
     expect(taskUpdateCalls).toHaveLength(1);
     expect(taskUpdateCalls[0]?.body).toEqual({ title: "Updated task" });

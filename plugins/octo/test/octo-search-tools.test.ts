@@ -45,11 +45,21 @@ test("classifies only the supported Octo collection roots", async () => {
     kind: "supported",
     scope: { kind: "drive", spaceId: "space-42", profile: "work", explicitProfile: true },
   });
+  expect(await classifyOctoSearchPath("octo://drive/spaces/shared%3A42/folders/18446744073709551615/?profile=work", cwd)).toEqual({
+    kind: "supported",
+    scope: { kind: "drive", spaceId: "shared:42", folderId: "18446744073709551615", profile: "work", explicitProfile: true },
+  });
 });
 
 test("rejects unsupported collections while preserving native mixed single-resource paths", async () => {
   for (const path of [
     "octo://drive/spaces/space-42/folders/folder-7",
+    "octo://drive/spaces/space-42/folders/18446744073709551616",
+    "octo://drive/spaces/space-42/folders/7/files",
+    "octo://drive/spaces/space-42/folders//7",
+    "octo://drive/spaces//folders/",
+    "octo://drive/spaces/space-42/folders/7;local://notes",
+    "octo://drive/spaces/space-42/folders/7?profile=a&profile=b",
     "octo://loop/workspaces/current",
     "octo://docs/nested/collection",
     "octo://unrecognized/resource",

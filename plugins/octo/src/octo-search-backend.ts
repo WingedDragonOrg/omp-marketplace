@@ -13,6 +13,7 @@ export interface SearchOctoCandidatesOptions {
   readonly terms: string[];
   readonly workspaceId?: string;
   readonly spaceId?: string;
+  readonly folderId?: string;
   readonly profile?: string;
   readonly binding: LoopCredentialPinBinding;
   readonly signal?: AbortSignal;
@@ -36,6 +37,7 @@ export interface SearchOctoCandidatesResult {
 
 const PAGE_SIZE = 50;
 const MAX_PAGES_PER_TERM = 100;
+const MAX_FOLDER_BROWSES = 100;
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const MAX_DRIVE_ID = "18446744073709551615";
 
@@ -220,17 +222,18 @@ function loopCandidate(item: unknown, workspaceId: string, profile: string | und
   );
 }
 
+export function isDriveParentId(value: unknown): value is string {
+  return typeof value === "string" && /^(?:0|[1-9]\d*)$/.test(value) &&
+    (value.length < MAX_DRIVE_ID.length || value.length === MAX_DRIVE_ID.length && value <= MAX_DRIVE_ID);
+}
+
 function driveCandidate(item: unknown, profile: string | undefined, spaceId: string | undefined): OctoSearchCandidate {
   if (!isRecord(item)) throw new Error("invalid Drive candidate record");
   const node = isRecord(item.node) ? item.node : item;
   const id = optionalString(node, ["file_id", "fileId", "id"]);
   if (!id || !/^\d+$/.test(id)) throw new Error("Drive candidate ID is not a lossless decimal string");
   const canonicalId = id.replace(/^0+(?=\d)/, "");
-  if (
-    canonicalId === "0" ||
-    canonicalId.length > MAX_DRIVE_ID.length ||
-    canonicalId.length === MAX_DRIVE_ID.length && canonicalId > MAX_DRIVE_ID
-  ) {
+  if (canonicalId === "0" || !isDriveParentId(canonicalId)) {
     throw new Error("Drive candidate ID is outside the unsigned 64-bit range");
   }
   const nodeSpace = optionalString(node, ["space_id", "spaceId"]);
@@ -316,6 +319,10 @@ function validateOptions(options: SearchOctoCandidatesOptions): { terms: string[
   }
   if (terms.length === 0) throw new Error("Octo search requires at least one non-empty search term.");
 
+  if (options.folderId !== undefined &&
+    (options.kind !== "drive" || !options.spaceId || !isDriveParentId(options.folderId))) {
+    throw new Error("Drive folder search requires a space ID and a decimal uint64 parent ID.");
+  }
   if (options.kind === "loop") {
     if (options.spaceId !== undefined) throw new Error("Loop task search does not accept a Drive space ID.");
     if (typeof options.workspaceId !== "string" || !UUID_PATTERN.test(options.workspaceId)) {
@@ -349,6 +356,10 @@ async function handlePageFailure(
   assertCurrent: (signal?: AbortSignal) => Promise<void>,
 ): Promise<void> {
   throwIfAborted(signal);
+  if (error instanceof OctoCliError && (
+    ["auth_error", "permission", "credential_mode_restricted"].includes(error.errorType?.toLowerCase() ?? "") ||
+    error.message.includes("OCTO_CREDENTIAL_MODE=task only allows Loop commands")
+  )) throw error;
   if (isIdentityFailure(error)) {
     throw new Error("The Octo identity, gateway, or credential snapshot changed during search; results were withheld.");
   }
@@ -383,6 +394,66 @@ function driveArgs(term: string, spaceId: string | undefined, page: number): str
   ];
 }
 
+// Search supports only all/space. Breadcrumbs are names, not IDs, and indexed
+// parent IDs can be stale. Intersect hits with live, verified directory edges.
+async function restrictToDriveFolder(
+  spaceId: string,
+  folderId: string,
+  candidates: Map<string, OctoSearchCandidate>,
+  warnings: Set<string>,
+  options: SearchOctoCandidatesOptions,
+  pin: LoopCredentialPin,
+  assertCurrent: SearchOctoCandidatesResult["assertCurrent"],
+): Promise<void> {
+  if (!candidates.size) return;
+  const folders = new Set([folderId]);
+  const verified = new Set<string>();
+  const invalid = "Drive browse returned invalid directory entries; coverage is incomplete.";
+  for (const parentId of folders) {
+    if (verified.size === candidates.size) break;
+    let envelope: OctoCliEnvelope;
+    try {
+      envelope = await runPage(
+        ["drive", "browse", `--space-id=${spaceId}`, `--parent-id=${parentId}`],
+        pin, options.binding, options.signal,
+      );
+    } catch (error) {
+      await handlePageFailure(error, options.signal, assertCurrent);
+      warnings.add(`Drive browse failed; unverified candidates were omitted and coverage is incomplete (${responseErrorKind(error)}).`);
+      continue;
+    }
+    const data = envelope.data;
+    if (!isRecord(data) || !Array.isArray(data.entries)) {
+      warnings.add(invalid);
+      continue;
+    }
+    // Drive v1 returns the full listing; page_size does not limit entries.
+    for (const meta of [data, data.page, envelope._pagination]) {
+      if (!isRecord(meta)) continue;
+      if (meta.truncated === true || meta.has_more === true ||
+        (meta.total !== undefined && meta.total !== data.entries.length)) {
+        warnings.add("Drive browse reported a partial listing; coverage is incomplete.");
+      }
+    }
+    for (const entry of data.entries) {
+      if (!isRecord(entry) || entry.space_id !== spaceId || entry.parent_id !== parentId ||
+        !isDriveParentId(entry.id) || entry.id === "0" || folders.has(entry.id) ||
+        (entry.type !== "folder" && entry.type !== "blob" && entry.type !== "doc")) {
+        warnings.add(invalid);
+        continue;
+      }
+      const uri = scopedUri(`octo://drive/files/${entry.id}`, options.profile);
+      if (candidates.has(uri)) verified.add(uri);
+      if (entry.type !== "folder") continue;
+      if (folders.size < MAX_FOLDER_BROWSES) folders.add(entry.id);
+      else warnings.add(`Drive browse reached the ${MAX_FOLDER_BROWSES}-folder limit; coverage is incomplete.`);
+    }
+  }
+  for (const uri of candidates.keys()) {
+    if (!verified.has(uri)) candidates.delete(uri);
+  }
+}
+
 export async function searchOctoCandidates(options: SearchOctoCandidatesOptions): Promise<SearchOctoCandidatesResult> {
   const scope = validateOptions(options);
   throwIfAborted(options.signal);
@@ -397,12 +468,6 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
   const candidates = new Map<string, OctoSearchCandidate>();
   const warnings = new Set<string>([ensureCompleteSearchWarning(options.kind)]);
   const reportFailure = async (termIndex: number, page: number, returned: number, error: unknown): Promise<void> => {
-    throwIfAborted(options.signal);
-    const errorType = error instanceof OctoCliError ? error.errorType?.toLowerCase() : undefined;
-    const taskModeRefusal = error instanceof OctoCliError &&
-      error.message.includes("OCTO_CREDENTIAL_MODE=task only allows Loop commands");
-    if (errorType === "auth_error" || errorType === "permission" ||
-      errorType === "credential_mode_restricted" || taskModeRefusal) throw error;
     await handlePageFailure(error, options.signal, assertCurrent);
     warnings.add(
       `${options.kind} search term ${termIndex + 1} failed at page ${page} after returning ${returned} candidate rows; coverage is incomplete (${responseErrorKind(error)}).`,
@@ -554,6 +619,9 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
           warnings.add(`Drive search term ${termIndex + 1} reached the ${MAX_PAGES_PER_TERM}-page safety limit; coverage is incomplete.`);
         }
       }
+    }
+    if (options.folderId !== undefined) {
+      await restrictToDriveFolder(spaceId!, options.folderId, candidates, warnings, options, pin, assertCurrent);
     }
   }
 

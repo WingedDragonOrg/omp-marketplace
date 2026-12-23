@@ -16,6 +16,13 @@ const SUPPRESS_EXPERT_ID = "88888888-8888-4888-8888-888888888888";
 const CONCURRENT_EXPERT_A_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const CONCURRENT_EXPERT_B_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const INJECTION_CONTENT = `Quoted 'body'; --workspace-id ${OTHER_TASK_ID}; $(printf expanded)`;
+const COLLECTIONS = ["members", "labels", "projects", "experts", "expert-teams"] as const;
+const PAGED_COLLECTION_IDS: Record<string, string> = {
+  "/fleet/api/v1/labels": "label_id",
+  "/fleet/api/v1/projects": "project_id",
+  "/fleet/api/v1/experts": "expert_id",
+  "/fleet/api/v1/expert_teams": "expert_team_id",
+};
 
 type GatewayRequest = {
   method: string;
@@ -138,6 +145,7 @@ function startGateway() {
       }
       if (url.pathname === "/__stats" && request.method === "GET") {
         return Response.json({
+          requestCount: requests.length,
           commentPageRequests: commentPages.length,
           failedCommentPageTwoRequests,
           previewRequests: previewRequests.length,
@@ -199,6 +207,34 @@ function startGateway() {
             updated_at: "2026-11-11T00:00:00Z",
           }],
           pagination: { page: 1, page_size: 20, total: 1 },
+        });
+      }
+
+      if (request.method === "GET" && workspaceMatches && url.pathname === `/fleet/api/v1/workspaces/${WORKSPACE_ID}/members`) {
+        const page = Number(url.searchParams.get("page") ?? 1);
+        const pageSize = Number(url.searchParams.get("page_size") ?? 50);
+        if (pageSize < 1 || pageSize > 200 || page > 2) {
+          return Response.json({ error: "invalid member page" }, { status: 400 });
+        }
+        // Fleet forwards a bare Project member array, without Loop pagination metadata.
+        return Response.json(Array.from({ length: page === 1 ? pageSize : 1 }, (_, index) => ({
+          uid: `Member-${page}-${index}`,
+          name: `members page ${page} row ${index}`,
+          robot: 0,
+          role: 0,
+        })));
+      }
+
+      if (request.method === "POST" && workspaceMatches && url.pathname === "/fleet/api/v1/labels") {
+        return Response.json({ data: { label_id: TASK_ID, name: "Bug" } });
+      }
+      const collectionId = PAGED_COLLECTION_IDS[url.pathname];
+      if (request.method === "GET" && workspaceMatches && collectionId) {
+        const page = Number(url.searchParams.get("page") ?? 1);
+        const collection = url.pathname.slice("/fleet/api/v1/".length).replace("_", "-");
+        return Response.json({
+          data: [{ [collectionId]: `55555555-5555-4555-8555-${String(page).padStart(12, "0")}`, name: `${collection} page ${page} row 0` }],
+          pagination: { page, page_size: 1, total: 2 },
         });
       }
 
@@ -343,6 +379,13 @@ function startGateway() {
                 content: commentBody,
                 parent_id: PARENT_COMMENT_ID,
                 attachments: [{ id: ATTACHMENT_ID }],
+              },
+              {
+                comment_id: "33333333-3333-4333-8333-333333333336",
+                task_id: TASK_ID,
+                content: "Nested reply",
+                parent_id: TARGET_COMMENT_ID,
+                attachments: [],
               },
             ]
           : [{ comment_id: OTHER_COMMENT_ID, task_id: OTHER_TASK_ID, content: "Other task comment", parent_id: null, attachments: [] }];
@@ -681,15 +724,51 @@ const commentsPath = taskPath + "/comments";
 const unknownTaskCommentsPath = unknownTaskPath + "/comments";
 const targetCommentPath = commentsPath + "/${TARGET_COMMENT_ID}";
 const foreignCommentPath = commentsPath + "/${OTHER_COMMENT_ID}";
-const newCommentPath = commentsPath + "/new";
-const unknownTaskCommentPath = unknownTaskCommentsPath + "/new";
-const replyPath = commentsPath + "/${PARENT_COMMENT_ID}/replies/new";
+const replyPath = commentsPath + "/${PARENT_COMMENT_ID}/replies";
 const result = { reads: {}, snapshots: {}, identity: {}, writes: {}, plan: {}, approval: {}, failures: {} };
 try {
   result.reads.workspaces = await invoke("read", { path: "octo://loop/workspaces" }, "workspace-list");
+  const collections = ${JSON.stringify(COLLECTIONS)};
+  const beforeLocal = await (await fetch(gateway + "/__stats")).json();
+  result.reads.entry = await invoke("read", { path: "octo://" }, "entry");
+  result.reads.taskDirectory = await invoke("read", { path: taskPath + "/?profile=work" }, "task-directory");
+  result.reads.actions = await invoke("read", { path: taskPath + "/_actions" }, "task-actions");
+  result.reads.range = await invoke("read", { path: "octo://docs/abc/sheets/default/ranges/A1:F20/_schema" }, "range-schema");
+  result.reads.badQuery = await invoke("read", { path: tasksPath + "?limit=2&limit=1" }, "duplicate-limit");
+  result.reads.directory = await invoke("read", { path: root }, "workspace-directory");
+  result.reads.profileDirectory = await invoke("read", { path: root + "/?profile=work" }, "workspace-profile-directory");
+  result.reads.taskSchema = await invoke("read", { path: tasksPath + "/_schema?profile=work" }, "task-schema");
+  result.reads.commentSchema = await invoke("read", { path: commentsPath + "/_schema" }, "comment-schema");
+  result.reads.replySchema = await invoke("read", { path: replyPath + "/_schema" }, "reply-schema");
+  result.reads.memberSchema = await invoke("read", { path: root + "/members/_schema" }, "member-schema");
+  result.reads.taskDetailSchema = await invoke("read", { path: taskPath + "/_schema" }, "task-detail-schema");
+  result.reads.commentDetailSchema = await invoke("read", { path: targetCommentPath + "/_schema" }, "comment-detail-schema");
+  for (const [name, collection] of Object.entries({ task: tasksPath, comment: commentsPath, reply: replyPath })) {
+    const path = collection + "/new";
+    const content = JSON.stringify(name === "task" ? { title: "Legacy task" } : { content: "Legacy " + name });
+    result.reads[name + "Legacy"] = await invoke("read", { path }, "legacy-read-" + name);
+    result.writes[name + "Legacy"] = await invoke("write", { path, content }, "legacy-write-" + name);
+  }
+  result.reads.unknownCollection = await invoke("read", { path: root + "/unknown" }, "unknown-collection");
+  for (const name of collections) {
+    if (name === "labels") continue;
+    result.writes[name] = await invoke("write", { path: root + "/" + name, content: '{"title":"Rejected"}' }, "write-" + name);
+  }
+  const afterLocal = await (await fetch(gateway + "/__stats")).json();
+  result.localRequests = afterLocal.requestCount - beforeLocal.requestCount;
+  result.writes.labels = await invoke("write", { path: root + "/labels", content: '{"name":"Bug"}' }, "create-label");
+  result.reads.filtered = await invoke("read", { path: tasksPath + "?status=todo&priority=high&fields=title&limit=1" }, "task-filter");
+  result.reads.sorted = await invoke("read", { path: root + "/projects?sort=name&order=desc&offset=1&fields=name" }, "project-sort");
+  for (const name of collections) {
+    const path = root + "/" + name;
+    result.reads[name] = await invoke("read", { path }, "list-" + name);
+    result.reads[name + "Slash"] = await invoke("read", { path: path + "/" }, "list-" + name + "-slash");
+  }
   result.reads.tasks = await invoke("read", { path: tasksPath }, "task-list");
   result.reads.task = await invoke("read", { path: taskPath }, "task-detail");
   result.reads.comments = await invoke("read", { path: commentsPath }, "comment-list");
+  result.reads.replies = await invoke("read", { path: replyPath }, "reply-list");
+  result.reads.repliesSlash = await invoke("read", { path: replyPath + "/" }, "reply-list-slash");
   result.reads.workspacesSlash = await invoke("read", { path: "octo://loop/workspaces/" }, "workspace-list-slash");
   result.reads.tasksSlash = await invoke("read", { path: tasksPath + "/" }, "task-list-slash");
   result.reads.commentsSlash = await invoke("read", { path: commentsPath + "/" }, "comment-list-slash");
@@ -719,7 +798,7 @@ try {
     process.env.OCTO_TOKEN = originalToken;
   }
   result.writes.unknownTaskCreate = await invoke("write", {
-    path: unknownTaskCommentPath,
+    path: unknownTaskCommentsPath,
     content: JSON.stringify({ content: "Unknown task comment", attachment_ids: [], suppress_expert_ids: [] }),
   }, "unknown-task-create");
   result.reads.wrongTaskWrite = await invoke("write", { path: foreignCommentPath, content: "Cross-task overwrite" }, "wrong-task-write");
@@ -756,15 +835,15 @@ try {
   result.writes.updateOutcomeUnknown = await invoke("write", { path: targetCommentPath, content: "Update outcome unknown" }, "comment-update-unknown");
 
   result.writes.createMissingPreview = await invoke("write", {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({ content: "Preview missing authority", attachment_ids: ["${ATTACHMENT_ID}"], suppress_expert_ids: [] }),
   }, "comment-create-missing-preview");
   result.writes.create = await invoke("write", {
-    path: newCommentPath,
+    path: commentsPath + "/",
     content: JSON.stringify({ content: "Create with attachment", attachment_ids: ["${ATTACHMENT_ID}"], suppress_expert_ids: [] }),
   }, "comment-create");
   result.writes.reply = await invoke("write", {
-    path: replyPath,
+    path: replyPath + "/",
     content: JSON.stringify({ content: "Reply with attachment", attachment_ids: ["${ATTACHMENT_ID}"], suppress_expert_ids: [] }),
   }, "comment-reply");
   result.writes.replyConflictingParent = await invoke("write", {
@@ -777,7 +856,7 @@ try {
     }),
   }, "reply-conflicting-parent");
   result.writes.injection = await invoke("write", {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({
       content: ${JSON.stringify(INJECTION_CONTENT)},
       attachment_ids: [],
@@ -785,7 +864,7 @@ try {
     }),
   }, "comment-injection-literal");
   result.writes.createOutcomeUnknown = await invoke("write", {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({ content: "Create outcome unknown", attachment_ids: [], suppress_expert_ids: [] }),
   }, "comment-create-unknown");
   result.writes.replyPreviewFailure = await invoke("write", {
@@ -795,7 +874,7 @@ try {
   const tamperApproval = { prompts: [], answer: "once" };
   const tamperSession = await openSession("tamper", { approvalMode: "yolo", approvalCapture: tamperApproval, extensionPaths: [process.env.OCTO_LOOP_APPROVAL_HOOK] });
   const tamperArgs = {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({
       content: "Approved original parameters",
       attachment_ids: ["${ATTACHMENT_ID}"],
@@ -860,7 +939,7 @@ try {
     approvalCapture: mandatoryApproval,
   });
   result.approval.yoloCreate = await invoke("write", {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({
       content: "Yolo still requires approval",
       attachment_ids: ["${ATTACHMENT_ID}"],
@@ -870,7 +949,7 @@ try {
   result.approval.noApprovalPrompts = mandatoryApproval.prompts;
   const headless = await openSession("headless-yolo", { approvalMode: "yolo" });
   result.approval.noUiCreate = await invoke("write", {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({ content: "Headless approval must fail closed", attachment_ids: [], suppress_expert_ids: [] }),
   }, "headless-yolo-create", headless);
   await control("/__reset_approval_a");
@@ -882,11 +961,11 @@ try {
     extensionPaths: [process.env.OCTO_LOOP_APPROVAL_HOOK],
   });
   const concurrentArgsA = {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({ content: "Concurrent preview A", attachment_ids: [], suppress_expert_ids: [] }),
   };
   const concurrentArgsB = {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({ content: "Concurrent preview B", attachment_ids: [], suppress_expert_ids: [] }),
   };
   const pendingConcurrentA = invoke("write", concurrentArgsA, "concurrent-loop-A", concurrent);
@@ -901,7 +980,7 @@ try {
   const localWriteRacePath = cwd + "/local-write-race.txt";
   await Bun.write(localWriteRacePath, "Local original content");
   const pendingLoopWriteDuringLocal = invoke("write", {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({ content: "Loop write during local write B", attachment_ids: [], suppress_expert_ids: [] }),
   }, "loop-before-local-B", concurrent);
   result.approval.localWriteRaceGateStarted = await waitForApprovalAGate(pendingLoopWriteDuringLocal);
@@ -924,7 +1003,7 @@ try {
   });
   const pendingAbort = invoke(
     "write",
-    { path: newCommentPath, content: JSON.stringify({ content: "Aborted before CLI spawn", attachment_ids: [], suppress_expert_ids: [] }) },
+    { path: commentsPath, content: JSON.stringify({ content: "Aborted before CLI spawn", attachment_ids: [], suppress_expert_ids: [] }) },
     "abort-before-cli-spawn",
     abortSession,
     { signal: abortController.signal },
@@ -938,7 +1017,7 @@ try {
   const beforePlan = (await (await fetch(gateway + "/__stats")).json()).commentPageRequests;
   primary.setPlanModeState({ enabled: true, planFilePath: cwd + "/PLAN.md" });
   result.plan.create = await invoke("write", {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({ content: "Plan mode comment", attachment_ids: [], suppress_expert_ids: [] }),
   }, "plan-comment-create");
   result.plan.reply = await invoke("write", {
@@ -956,7 +1035,7 @@ try {
     toolNames: ["read", "write", "edit"],
   });
   result.approval.create = await invoke("write", {
-    path: newCommentPath,
+    path: commentsPath,
     content: JSON.stringify({ content: "Denied comment", attachment_ids: [], suppress_expert_ids: [] }),
   }, "denied-comment-create", denied);
   result.approval.reply = await invoke("write", {
@@ -1000,7 +1079,7 @@ try {
     });
     const pendingProfileWrite = invoke(
       "write",
-      { path: newCommentPath, content: JSON.stringify({ content: "Profile identity changed during approval", attachment_ids: [], suppress_expert_ids: [] }) },
+      { path: commentsPath, content: JSON.stringify({ content: "Profile identity changed during approval", attachment_ids: [], suppress_expert_ids: [] }) },
       "profile-change-during-approval",
       profileSession,
     );
@@ -1064,7 +1143,7 @@ try {
   await control("/__hold_next_comment_create_response");
   const pendingCommittedCreate = invoke(
     "write",
-    { path: newCommentPath, content: JSON.stringify({ content: committedContent, attachment_ids: [], suppress_expert_ids: [] }) },
+    { path: commentsPath, content: JSON.stringify({ content: committedContent, attachment_ids: [], suppress_expert_ids: [] }) },
     "commit-before-session-switch",
   );
   result.failures.committedCreateStarted = await waitForCommentCreate(pendingCommittedCreate);
@@ -1119,6 +1198,72 @@ try {
 
     expect(result.reads.workspaces.isError).toBe(false);
     expect(result.reads.workspaces.text).toContain("Loop fixture workspace");
+    const root = `octo://loop/workspaces/${WORKSPACE_ID}`;
+    expect(result.localRequests).toBe(0);
+    expect(result.reads.entry.text).toContain("octo://loop/workspaces/");
+    expect(result.reads.taskDirectory.text).toContain(`/tasks/${TASK_ID}/timeline?profile=work`);
+    expect(result.reads.actions.text).toContain("/_actions/rerun");
+    expect(result.reads.range.text).toContain("default!0:0");
+    expect(result.reads.badQuery.isError).toBe(true);
+    expect(result.reads.filtered.text).toContain("Loop fixture task");
+    expect(result.reads.filtered.text).not.toContain("task_id");
+    expect(gateway.requests.some(r => r.path === "/fleet/api/v1/tasks" && r.query.includes("status=todo") && r.query.includes("priority=high"))).toBe(true);
+    expect(result.reads.sorted.text).toContain("projects page 1");
+    expect(result.reads.sorted.text).not.toContain("projects page 2");
+    expect(result.writes.labels.isError, result.writes.labels.text).toBe(false);
+    expect(JSON.parse(result.writes.labels.text)).toMatchObject({ operation: "create", outcome: "confirmed", uri: `${root}/labels` });
+    expect(gateway.requests.filter(r => r.path === "/fleet/api/v1/labels" && r.method === "POST").map(r => r.body)).toEqual([{ name: "Bug" }]);
+    expect(result.reads.directory.isError).toBe(false);
+    expect(result.reads.profileDirectory.isError).toBe(false);
+    expect(result.reads.directory.text).not.toContain("/tasks/new");
+    for (const name of [...COLLECTIONS, "tasks", "tasks/_schema"]) {
+      expect(result.reads.directory.text).toContain(`${root}/${name}`);
+      expect(result.reads.profileDirectory.text).toContain(`${root}/${name}?profile=work`);
+    }
+    expect(result.reads.unknownCollection.isError).toBe(true);
+    expect(result.reads.unknownCollection.text).toContain("octo://_help/loop");
+    for (const name of ["task", "comment", "reply"]) {
+      expect(result.reads[name + "Legacy"].isError, name).toBe(true);
+      expect(result.writes[name + "Legacy"].isError, name).toBe(true);
+      const schema = result.reads[name + "Schema"];
+      expect(schema.isError, schema.text).toBe(false);
+      expect(JSON.parse(schema.text).operations).toContainEqual(expect.objectContaining({
+        tool: "write", action: "create", fields: expect.any(Array), example: expect.any(Object), effects: expect.any(String),
+      }));
+    }
+    expect(result.reads.taskSchema.text).toContain(`${root}/tasks?profile=work`);
+    expect(JSON.parse(result.reads.taskDetailSchema.text).operations).toContainEqual(expect.objectContaining({
+      tool: "write", action: "update", requires: "read", fields: expect.arrayContaining(["suppress_run", "handoff_note"]),
+    }));
+    expect(JSON.parse(result.reads.commentDetailSchema.text).operations).toContainEqual(expect.objectContaining({
+      tool: "write", action: "update", requires: "read", format: "text",
+    }));
+    for (const hint of ["title", "priority", "assignee_octo_uid", "medium"]) {
+      expect(result.reads.taskSchema.text).toContain(hint);
+    }
+    for (const schema of [result.reads.commentSchema, result.reads.replySchema]) {
+      for (const hint of ["content", "attachment_ids"]) expect(schema.text).toContain(hint);
+    }
+    expect(result.reads.memberSchema.isError).toBe(false);
+    expect(JSON.parse(result.reads.memberSchema.text).operations).toEqual([{ tool: "read", action: "list" }]);
+    for (const replies of [result.reads.replies, result.reads.repliesSlash]) {
+      expect(replies.isError, replies.text).toBe(false);
+      expect(replies.text).toContain(TARGET_COMMENT_ID);
+      expect(replies.text).toContain("Comment A line 1");
+      expect(replies.text).not.toContain("Parent comment");
+      expect(replies.text).not.toContain("Earlier comment");
+      expect(replies.text).not.toContain("Nested reply");
+    }
+    for (const name of COLLECTIONS) {
+      if (name !== "labels") expect(result.writes[name].isError, name).toBe(true);
+      for (const read of [result.reads[name], result.reads[name + "Slash"]]) {
+        expect(read.isError, read.text).toBe(false);
+        expect(read.text).toContain(`${name} page 1 row 0`);
+        expect(read.text).toContain(`${name} page 2 row 0`);
+      }
+    }
+    const memberRequests = gateway.requests.filter(request => request.path === `/fleet/api/v1/workspaces/${WORKSPACE_ID}/members`);
+    expect(memberRequests.map(request => Number(new URLSearchParams(request.query).get("page") ?? 1))).toEqual([1, 2, 1, 2]);
     expect(result.reads.tasks.isError).toBe(false);
     expect(result.reads.tasks.text).toContain("Loop fixture task");
     expect(result.reads.task.isError).toBe(false);

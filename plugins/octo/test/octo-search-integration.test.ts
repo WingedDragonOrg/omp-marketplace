@@ -187,7 +187,7 @@ function driveNodeMetadata(id: string): Record<string, unknown> | undefined {
     file_id: id,
     name: id === DRIVE_POSITIVE_ID ? "Launch decision" : "Maintenance update",
     space_id: DRIVE_SPACE_ID,
-    parent_id: "0",
+    parent_id: id === DRIVE_POSITIVE_ID ? "742" : "0",
     type: "blob",
     mime_type: "text/markdown",
   };
@@ -285,6 +285,13 @@ function startGateway() {
         const candidateKeyByQuestion = new Map<string, string>();
         if (candidateBlock?.[1] === "candidates") {
           const questionHeaders = [...system.matchAll(/Question\s+`([^`]+)`:/g)];
+          // OMP emits a Question header only for multi-question prompts.
+          if (questionHeaders.length === 0 && stateKeys.length === 1) {
+            const key = stateKeys[0]!;
+            if (system.includes(`Evaluate only state.candidates[${JSON.stringify(key)}] against state.query.`)) {
+              candidateKeyByQuestion.set(key, key);
+            }
+          }
           for (let index = 0; index < questionHeaders.length; index++) {
             const header = questionHeaders[index]!;
             const questionId = header[1]!;
@@ -481,6 +488,10 @@ function startGateway() {
       }
 
       if (request.method === "GET" && url.pathname === "/v1/bot/drive/browse") {
+        if (identity === "profile-a" && url.searchParams.get("space_id") === DRIVE_SPACE_ID &&
+          url.searchParams.get("parent_id") === "742") {
+          return Response.json({ entries: [{ ...driveNodeMetadata(DRIVE_POSITIVE_ID), id: DRIVE_POSITIVE_ID }] });
+        }
         enumerations.push("drive-browse");
         return Response.json({ error: "Drive traversal is forbidden in search integration" }, { status: 403 });
       }
@@ -611,6 +622,7 @@ const integrationGroups = [
   "loop",
   "drive-grep",
   "drive-find",
+  "drive-folder",
   "drive-metadata",
   "validation",
   "docs-failures",
@@ -985,6 +997,13 @@ try {
   if (isGroup("drive-find")) {
     result.findDriveAll = await invoke("find", { query: "What caused the product launch to be cancelled?", grep_keywords: ["deadline"], path: driveAllRoot }, "find-drive-all", session);
     result.findDriveSpace = await invoke("find", { query: "Which file explains the product launch cancellation?", grep_keywords: ["deadline"], path: driveSpaceRoot }, "find-drive-space", session);
+  }
+  if (isGroup("drive-folder")) {
+    const path = "octo://drive/spaces/${DRIVE_SPACE_ID}/folders/742/?profile=profile-a";
+    result.grepDriveFolder = await invokeWithDetails("grep", { pattern, path, case: true }, "grep-drive-folder", session);
+    result.findDriveFolder = await invokeWithDetails("find", {
+      query: "Which file explains the product launch cancellation?", grep_keywords: ["deadline"], path,
+    }, "find-drive-folder", session);
   }
   if (isGroup("drive-metadata")) {
     result.grepDriveMetadataName = await invokeWithDetails("grep", { pattern: "DriveMetadataMarker", path: driveAllRoot, case: true }, "grep-drive-metadata-name", session);
@@ -1489,6 +1508,18 @@ try {
         expect(gateway.driveReads.some(read => read.id === id && read.kind === "download" && read.identity === "profile-a")).toBe(true);
         expect(gateway.driveReads.some(read => read.id === id && read.kind === "content")).toBe(true);
       }
+    }
+    if (testGroup === "drive-folder") {
+      for (const scoped of [result.grepDriveFolder, result.findDriveFolder]) {
+        expect(scoped.isError, JSON.stringify(scoped)).toBe(false);
+        expect(scoped.details.candidates).toBe(1);
+        expect(scoped.text).toContain(driveUri);
+        expect(visibleMarkdownText(scoped.text)).toContain(POSITIVE_REASON);
+      }
+      expect(result.grepDriveFolder.details.truncated).toBe(true);
+      expect(result.findDriveFolder.details.coverage).toBe("partial");
+      expect(gateway.driveReads.some(read => read.id === DRIVE_NEGATIVE_ID)).toBe(false);
+      expect(gateway.judgePrompts.some(prompt => prompt.user.includes(NEGATIVE_REASON.slice(0, -1)))).toBe(false);
     }
     if (testGroup === "drive-metadata") {
       const positiveUri = `octo://drive/files/${DRIVE_METADATA_POSITIVE_ID}?profile=profile-a`;

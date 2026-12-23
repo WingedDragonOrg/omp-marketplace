@@ -60,6 +60,21 @@ const ASSIGNEE_TYPES: Record<string, true> = {
   expert_team: true,
   member: true,
 };
+
+export function loopTaskGuide(operation: "create" | "update") {
+  return {
+    required: operation === "create" ? ["title"] : [],
+    fields: Object.keys(operation === "create" ? CREATE_FIELDS : UPDATE_FIELDS),
+    status: Object.keys(STATUS_VALUES),
+    priority: Object.keys(PRIORITY_VALUES),
+    assignee_type: Object.keys(ASSIGNEE_TYPES),
+    assignment: "Use assignee_type with assignee_id or, for member, assignee_octo_uid. Assignment may trigger execution.",
+    dates: "YYYY-MM-DD",
+    effects: "Assignment and status changes may trigger execution or notifications.",
+    example: operation === "create" ? { title: "修复登录问题" } : { priority: "medium" },
+  };
+}
+
 const ASSIGNEE_FIELDS = ["assignee_id", "assignee_type", "assignee_octo_uid"] as const;
 const NONPERSISTED_UPDATE_FIELDS: Record<string, true> = {
   handoff_note: true,

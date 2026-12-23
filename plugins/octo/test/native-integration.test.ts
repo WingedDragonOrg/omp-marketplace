@@ -345,7 +345,12 @@ try {
 
   result.octo.list = await invoke("read", { path: "octo://docs/" }, "docs-list");
   result.octo.listWithoutSlash = await invoke("read", { path: "octo://docs" }, "docs-list-no-slash");
-  result.octo.listWrite = await invoke("write", { path: "octo://docs/", content: "not a document" }, "docs-list-write");
+  result.octo.schemas = [];
+  for (const collection of ["octo://docs", "octo://html", "octo://drive/spaces/shared%3Afixture/folders/9007199254740993"]) {
+    const path = collection + "/_schema?profile=offline-schema";
+    result.octo.schemas.push(await invoke("read", { path }, "schema-" + result.octo.schemas.length));
+  }
+  result.octo.schemaWrite = await invoke("write", { path: "octo://docs/_schema", content: JSON.stringify({ title: "Denied", content: "body" }) }, "schema-write");
   result.drive.spaces = await invoke("read", { path: "octo://drive/" }, "drive-spaces");
   result.drive.spaceList = await invoke("read", { path: "octo://drive/spaces" }, "drive-spaces-collection");
   result.drive.spaceListSlash = await invoke("read", { path: "octo://drive/spaces/" }, "drive-spaces-collection-slash");
@@ -576,7 +581,15 @@ try {
     expect(result.octo.list.text).toContain("Document 101");
     expect(result.octo.listWithoutSlash.isError).toBe(false);
     expect(result.octo.listWithoutSlash.text).toContain("Document 101");
-    expect(result.octo.listWrite.isError).toBe(true);
+    for (const schema of result.octo.schemas) {
+      expect(schema.isError).toBe(false);
+      const parsed = JSON.parse(schema.text);
+      expect(parsed.operations).toEqual(expect.arrayContaining([expect.objectContaining({
+        fields: expect.anything(), example: expect.anything(), effects: expect.anything(),
+      })]));
+      expect(schema.text).toContain("?profile=offline-schema");
+    }
+    expect(result.octo.schemaWrite.isError).toBe(true);
     expect(result.drive.spaces.isError).toBe(false);
     expect(result.drive.spaces.text).toContain("Fixture space");
     expect(result.drive.spaceList.isError).toBe(false);

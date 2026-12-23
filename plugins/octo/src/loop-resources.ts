@@ -1,0 +1,223 @@
+import { isRecord } from "./backend.ts";
+import { commitLoopTaskMutation, loopTaskGuide, prepareLoopTaskCreate } from "./loop-task-crud.ts";
+import { request, scopedPath, type ResourceContext, type ResourceMatcher, type ResourceRoute } from "./resource.ts";
+
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const exampleId = "11111111-1111-4111-8111-111111111111";
+const list = { tool: "read", action: "list" };
+const get = { tool: "read", action: "get" };
+const create = { tool: "write", action: "create" };
+const taskGuide = loopTaskGuide("create");
+const childGuide = {
+  ...create, ...taskGuide, fields: taskGuide.fields.filter(field => field !== "parent_task_id"),
+  parent: "parent_task_id is bound to the task in the path.",
+};
+const labelGuide = {
+  ...create, fields: ["name", "color"], required: ["name"], example: { name: "Bug", color: "#cc0000" },
+  effects: "Creates a workspace label. The plugin supports name and color; Fleet validates label fields.",
+};
+const attachGuide = {
+  ...create, fields: ["label_id"], required: ["label_id"], example: { label_id: exampleId },
+  effects: "Attaches an existing workspace label to this task.",
+};
+const projectGuide = {
+  tool: "write", action: "update", required: [], example: { status: "in_progress" },
+  fields: ["title", "description", "icon", "lead_type", "lead_id", "lead_octo_uid", "priority", "status"],
+  priority: ["urgent", "high", "medium", "low", "none"],
+  status: ["planned", "in_progress", "paused", "completed", "cancelled"],
+  lead: "Use lead_type (member or expert) with lead_id (UUID), or member with lead_octo_uid. Clear with lead_type and lead_id both null.",
+  effects: "Updates only supplied fields. Read this project first. Set description or icon to null to clear.",
+};
+const rerun = {
+  tool: "write", action: "rerun", fields: ["execution_id"], required: ["execution_id"], example: { execution_id: exampleId },
+  effects: "Queues a replacement execution from the selected prior execution; may start work and incur usage.",
+};
+const subscribe = {
+  tool: "write", action: "subscribe", fields: ["user_type", "user_id"], required: [], example: {},
+  user_type: ["member", "expert", "expert_team"],
+  effects: "Subscribes the current principal to task notifications, or the specified user_type and user_id (workspace UUID of the actor).",
+};
+const cancel = {
+  tool: "write", action: "cancel", fields: [], required: [], example: {},
+  effects: "Requests cancellation of this task execution only; running work may be interrupted.",
+};
+
+type Body = Record<string, unknown>;
+
+function checkFields(body: Body, guide: { fields: string[]; required: string[] }) {
+  for (const key of Object.keys(body)) {
+    if (!guide.fields.includes(key)) throw new Error(`Unsupported Loop field: ${key}`);
+  }
+  for (const key of guide.required) {
+    if (!Object.hasOwn(body, key)) throw new Error(`Missing Loop field: ${key}`);
+  }
+}
+
+function checkUuid(value: unknown, key: string) {
+  if (typeof value !== "string" || !uuid.test(value)) throw new Error(`Expected a UUID for ${key}`);
+}
+
+function checkProject(body: Body) {
+  checkFields(body, projectGuide);
+  if (!Object.keys(body).length) throw new Error("Supply at least one project field");
+  if ("title" in body && (typeof body.title !== "string" || !body.title.trim())) throw new Error("Invalid project title");
+  for (const key of ["description", "icon"]) {
+    if (key in body && body[key] !== null && typeof body[key] !== "string") throw new Error(`Invalid project ${key}`);
+  }
+  for (const key of ["priority", "status"] as const) {
+    const value = body[key];
+    if (key in body && (typeof value !== "string" || !projectGuide[key].includes(value))) throw new Error(`Invalid project ${key}`);
+  }
+  if (!("lead_type" in body || "lead_id" in body || "lead_octo_uid" in body)) return;
+  if ("lead_octo_uid" in body) {
+    if (body.lead_type !== "member" || "lead_id" in body || typeof body.lead_octo_uid !== "string" ||
+      !body.lead_octo_uid.trim() || body.lead_octo_uid.length > 128) throw new Error(projectGuide.lead);
+  } else if (body.lead_type !== null || body.lead_id !== null) {
+    if (body.lead_type !== "member" && body.lead_type !== "expert") throw new Error(projectGuide.lead);
+    checkUuid(body.lead_id, "lead_id");
+  }
+}
+
+const taskLists = {
+  children: ["child", "task_id"], labels: ["label", "label_id"], timeline: ["timeline", "event_id"],
+  executions: ["execution", "execution_id"], attachments: ["attachment", "attachment_id"], subscribers: ["subscriber", "user_id"],
+} as const;
+
+async function readPages(ctx: ResourceContext, args: string[], workspace: string, idField: string) {
+  const records: Body[] = [];
+  const seen = new Set<string>();
+  let total: number | undefined;
+  let size: number | undefined;
+  for (let page = 1; ; page++) {
+    const { data, _pagination: meta } = await request(ctx, [...args, "--page", String(page), "--page-size", "100"]);
+    if (!Array.isArray(data) || !isRecord(meta) || meta.page !== page ||
+      typeof meta.total !== "number" || !Number.isSafeInteger(meta.total) || meta.total < 0 ||
+      typeof meta.page_size !== "number" || !Number.isSafeInteger(meta.page_size) || meta.page_size < 1 ||
+      (total !== undefined && (meta.total !== total || meta.page_size !== size)) ||
+      data.length !== Math.min(meta.page_size, meta.total - records.length)) {
+      throw new Error("Invalid or changed Loop pagination; no partial list returned");
+    }
+    total = meta.total;
+    size = meta.page_size;
+    for (const row of data) {
+      if (!isRecord(row) || (row.workspace_id !== undefined && row.workspace_id !== workspace)) {
+        throw new Error("Invalid or out-of-workspace Loop record");
+      }
+      // Fleet exposes open records. Only use the collection's own identifier, not related task/actor IDs.
+      const id = row[idField] ?? row.id;
+      if (typeof id === "string") {
+        const key = idField === "user_id" ? `${row.user_type}:${id}` : id;
+        if (seen.has(key)) throw new Error(`Loop pagination returned a duplicate ${idField}`);
+        seen.add(key);
+      }
+      records.push(row);
+    }
+    if (records.length === total) return records;
+  }
+}
+
+function actions(workspace: string, task: string, name?: string, execution?: string): ResourceRoute | undefined {
+  const available = execution ? [cancel] : [rerun, subscribe];
+  if (name === undefined) {
+    return {
+      collection: true, schema: { operations: [list] },
+      localRead: path => available.map(action => ({ ...action, path: scopedPath({ path }, action.action) })),
+    };
+  }
+  const guide = available.find(item => item.action === name);
+  if (!guide) return;
+  return {
+    operation: "action", schema: { operations: [guide] },
+    async write(ctx, body) {
+      checkFields(body, guide);
+      const scope = ["--workspace-id", workspace, "--no-retry"];
+      if (execution) {
+        return (await request(ctx, ["loop", "task", "execution", "cancel", task, execution, ...scope])).data;
+      }
+      if (guide === rerun) {
+        checkUuid(body.execution_id, "execution_id");
+      } else if ("user_type" in body || "user_id" in body) {
+        checkUuid(body.user_id, "user_id");
+        if (typeof body.user_type !== "string" || !subscribe.user_type.includes(body.user_type)) throw new Error("Invalid user_type");
+      }
+      return (await request(ctx, ["loop", "task", guide.action, task, ...scope], body)).data;
+    },
+  };
+}
+
+export const matchLoop: ResourceMatcher = segments => {
+  const [domain, root, ws, group, rawId, item, sub, directory, action] = segments;
+  if (domain !== "loop" || root !== "workspaces" || !ws || !uuid.test(ws)) return;
+  const workspace = ws.toLowerCase();
+  const scope = ["--workspace-id", workspace];
+  if (group === "labels" && segments.length === 4) {
+    return {
+      collection: true, operation: "create", schema: { operations: [list, labelGuide] },
+      async write(ctx, body) {
+        checkFields(body, labelGuide);
+        for (const [key, value] of Object.entries(body)) {
+          if (typeof value !== "string" || !value.trim()) throw new Error(`Invalid label ${key}`);
+        }
+        return (await request(ctx, ["loop", "label", "create", ...scope, "--no-retry"], body)).data;
+      },
+    };
+  }
+  if (!rawId || !uuid.test(rawId)) return;
+  const id = rawId.toLowerCase();
+  if ((group === "projects" || group === "experts") && segments.length === 5) {
+    const kind = group === "projects" ? "project" : "expert";
+    const read = async (ctx: ResourceContext) => {
+      const { data } = await request(ctx, ["loop", kind, "get", id, ...scope]);
+      if (!isRecord(data) || (data.workspace_id !== undefined && data.workspace_id !== workspace) ||
+        (data[`${kind}_id`] ?? data.id) !== id) throw new Error(`Unexpected Loop ${kind} identity or workspace`);
+      return data;
+    };
+    if (group === "experts") return { schema: { operations: [get] }, read };
+    return {
+      operation: "update", schema: { operations: [get, projectGuide] }, read,
+      async write(ctx, body) {
+        checkProject(body);
+        return (await request(ctx, ["loop", "project", "update", id, ...scope, "--no-retry"], body)).data;
+      },
+    };
+  }
+  if (group === "expert-teams" && item === "members" && segments.length === 6) {
+    return {
+      collection: true, schema: { operations: [list] },
+      read: ctx => readPages(ctx, ["loop", "expert-team", "member", "list", id, ...scope], workspace, "expert_id"),
+    };
+  }
+  if (group !== "tasks" || !item) return;
+  if (item === "_actions" && segments.length <= 7) return actions(workspace, id, sub);
+  if (item === "executions" && sub && uuid.test(sub) && directory === "_actions" && segments.length <= 9) {
+    return actions(workspace, id, action, sub.toLowerCase());
+  }
+  if (segments.length !== 6) return;
+  if (item === "usage") {
+    return { schema: { operations: [get] }, read: async ctx => (await request(ctx, ["loop", "task", "usage", id, ...scope])).data };
+  }
+  if (!Object.hasOwn(taskLists, item)) return;
+  const [command, idField] = taskLists[item as keyof typeof taskLists];
+  const read = (ctx: ResourceContext) => readPages(ctx, ["loop", "task", command, "list", id, ...scope], workspace, idField);
+  if (item === "children") {
+    return {
+      collection: true, operation: "create", schema: { operations: [list, childGuide] }, read,
+      async write(ctx, body) {
+        checkFields(body, childGuide);
+        const plan = await prepareLoopTaskCreate(workspace, { ...body, parent_task_id: id }, ctx.pin, ctx.binding, ctx.pin.identity, ctx.signal);
+        return (await commitLoopTaskMutation(plan, ctx.binding, ctx.signal)).data;
+      },
+    };
+  }
+  if (item === "labels") {
+    return {
+      collection: true, operation: "create", schema: { operations: [list, attachGuide] }, read,
+      async write(ctx, body) {
+        checkFields(body, attachGuide);
+        checkUuid(body.label_id, "label_id");
+        return (await request(ctx, ["loop", "task", "label", "add", id, ...scope, "--no-retry"], body)).data;
+      },
+    };
+  }
+  return { collection: true, schema: { operations: [list] }, read };
+};

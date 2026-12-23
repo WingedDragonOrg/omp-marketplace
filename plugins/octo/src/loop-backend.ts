@@ -891,8 +891,7 @@ export async function readLoopWorkspacesWithCredentialPin(
     parseWorkspace,
     (workspace) => requireUuid(workspace.workspace_id, "workspace_id"),
     signal,
-    undefined,
-    state.credentials,
+    { snapshot: state.credentials },
   );
 }
 
@@ -947,54 +946,55 @@ function requirePagination(value: unknown, requestedPage: number): LoopPaginatio
   return Object.freeze({ page, page_size: pageSize, total });
 }
 
+interface LoopPageOptions {
+  readonly snapshot?: LoopCredentialSnapshot;
+  readonly profile?: string;
+  readonly totalCap?: number;
+  readonly untilShortPage?: boolean;
+}
+
 async function readAllPages<T>(
   command: (page: number) => string[],
   parse: (value: unknown) => T,
   keyOf: (value: T) => string,
   signal?: AbortSignal,
-  totalCap?: number,
-  snapshot?: LoopCredentialSnapshot,
-  profile?: string,
+  { snapshot, profile, totalCap, untilShortPage }: LoopPageOptions = {},
 ): Promise<LoopRead<readonly T[]>> {
   const credentials = snapshot ?? await captureCredentialSnapshot(profile, signal);
   const values: T[] = [];
   const seen = new Set<string>();
   let identity: LoopIdentity | undefined;
-  let firstPagination: LoopPagination | undefined;
   let finalPagination: LoopPagination | undefined;
   for (let page = 1; ; page += 1) {
     const { envelope, identity: pageIdentity } = await runLoopCli(command(page), undefined, signal, credentials);
     if (!Array.isArray(envelope.data)) throw new Error("octo-cli returned invalid Loop page data");
-    const pagination = requirePagination(envelope._pagination, page);
-    if (
-      firstPagination &&
-      (pagination.page_size !== firstPagination.page_size || pagination.total !== firstPagination.total)
-    ) {
-      throw new Error("Octo Loop pagination changed while reading; no complete list can be confirmed.");
-    }
-    firstPagination ??= pagination;
-    const expectedPageLength = Math.min(
-      pagination.page_size,
-      Math.max(0, pagination.total - (page - 1) * pagination.page_size),
-    );
-    if (envelope.data.length !== expectedPageLength) {
-      throw new Error(
-        `octo-cli returned ${envelope.data.length} records for Loop page ${page}; expected ${expectedPageLength}, so a complete list cannot be confirmed.`,
-      );
+    if (untilShortPage) {
+      if (envelope.data.length > PAGE_SIZE) throw new Error("octo-cli returned an oversized Loop page");
+    } else {
+      const pagination = requirePagination(envelope._pagination, page);
+      if (
+        finalPagination &&
+        (pagination.page_size !== finalPagination.page_size || pagination.total !== finalPagination.total)
+      ) {
+        throw new Error("Octo Loop pagination changed while reading; no complete list can be confirmed.");
+      }
+      const expectedPageLength = Math.min(pagination.page_size, pagination.total - values.length);
+      if (envelope.data.length !== expectedPageLength) {
+        throw new Error(
+          `octo-cli returned ${envelope.data.length} records for Loop page ${page}; expected ${expectedPageLength}, so a complete list cannot be confirmed.`,
+        );
+      }
+      if (totalCap !== undefined && pagination.total >= totalCap) {
+        throw new Error(
+          `Octo Loop comment pagination reached the CLI's ${totalCap}-record limit; truncation is possible and a complete list cannot be confirmed.`,
+        );
+      }
+      finalPagination = pagination;
     }
     if (identity && !sameLoopIdentity(identity, pageIdentity)) {
       throw new Error("The Octo Loop identity changed during pagination; no partial list was returned.");
     }
-    if (totalCap !== undefined && pagination.total >= totalCap) {
-      throw new Error(
-        `Octo Loop comment pagination reached the CLI's ${totalCap}-record limit; truncation is possible and a complete list cannot be confirmed.`,
-      );
-    }
-    if (pagination.total === 0 && envelope.data.length > 0) {
-      throw new Error("octo-cli returned Loop page data with a zero pagination total");
-    }
     identity ??= pageIdentity;
-    finalPagination = pagination;
     for (const item of envelope.data) {
       const value = parse(item);
       const key = keyOf(value);
@@ -1002,25 +1002,14 @@ async function readAllPages<T>(
       seen.add(key);
       values.push(value);
     }
-    if (values.length > pagination.total) {
-      throw new Error("octo-cli returned more Loop records than its pagination total");
-    }
-
-    const pageCount = pagination.total === 0 ? 1 : Math.ceil(pagination.total / pagination.page_size);
-    if (page >= pageCount) break;
-  }
-  if (!identity || !finalPagination) throw new Error("octo-cli returned no Loop pages");
-  if (values.length !== finalPagination.total) {
-    throw new Error(
-      `Octo Loop pagination returned ${values.length} records but declared ${finalPagination.total}; a complete list cannot be confirmed.`,
-    );
+    if (finalPagination ? values.length === finalPagination.total : envelope.data.length < PAGE_SIZE) break;
   }
   return {
     data: deepFreeze(values),
     identity,
     ...(credentials.profile !== undefined ? { profile: credentials.profile } : {}),
     gateway: credentials.gateway,
-    _pagination: finalPagination,
+    ...(finalPagination ? { _pagination: finalPagination } : {}),
   };
 }
 
@@ -1057,6 +1046,17 @@ function parseComment(value: unknown, taskId: string): LoopComment {
   return deepFreeze(comment) as LoopComment;
 }
 
+export async function listHtmlDocuments(signal?: AbortSignal, profile?: string) {
+  const result = await readAllPages(
+    page => ["html", "list", "--page", String(page), "--page-size", "100"],
+    item => requireRecord(item, "HTML document"),
+    item => requireIdentifier(item.slug, "HTML document reference"),
+    signal,
+    { profile },
+  );
+  return result.data;
+}
+
 export async function readLoopWorkspaces(
   signal?: AbortSignal,
   profile?: string,
@@ -1066,9 +1066,47 @@ export async function readLoopWorkspaces(
     parseWorkspace,
     (workspace) => requireUuid(workspace.workspace_id, "workspace_id"),
     signal,
-    undefined,
-    undefined,
-    profile,
+    { profile },
+  );
+}
+
+export const LOOP_COLLECTIONS = ["members", "labels", "projects", "experts", "expert-teams"] as const;
+
+const collectionCommands = {
+  members: ["workspace", "member"],
+  labels: ["label"],
+  projects: ["project"],
+  experts: ["expert"],
+  "expert-teams": ["expert-team"],
+} as const;
+
+export async function readLoopCollection(
+  workspaceId: string,
+  collection: typeof LOOP_COLLECTIONS[number],
+  signal?: AbortSignal,
+  profile?: string,
+): Promise<LoopRead<readonly Readonly<JsonRecord>[]>> {
+  const workspace = requireUuid(workspaceId, "workspace_id");
+  const command = collectionCommands[collection];
+  const idField = `${command[0].replace("-", "_")}_id`;
+  return readAllPages(
+    (page) => [
+      "loop", ...command, "list", "--workspace-id", workspace,
+      "--page", String(page), "--page-size", String(PAGE_SIZE),
+    ],
+    (value) => {
+      const record = requireRecord(value, `Loop ${collection} record`);
+      if (record.workspace_id !== undefined && requireUuid(record.workspace_id, "workspace_id") !== workspace) {
+        throw new Error(`octo-cli returned Loop ${collection} from a different workspace`);
+      }
+      return record;
+    },
+    (record) => collection === "members"
+      ? requireIdentifier(record.uid ?? record.user_id ?? record.id, "Loop member identifier")
+      : requireUuid(record[idField] ?? record.id, idField),
+    signal,
+    // Fleet forwards Project members as a bare array without X-Total-Count.
+    { profile, untilShortPage: collection === "members" },
   );
 }
 
@@ -1076,19 +1114,19 @@ export async function readLoopTasks(
   workspaceId: string,
   signal?: AbortSignal,
   profile?: string,
+  filters: readonly string[] = [],
 ): Promise<LoopRead<readonly Readonly<JsonRecord>[]>> {
   const selectedWorkspaceId = requireUuid(workspaceId, "workspace_id");
   return readAllPages(
     (page) => [
       "loop", "task", "list", "--workspace-id", selectedWorkspaceId,
+      ...filters,
       "--page", String(page), "--page-size", String(PAGE_SIZE),
     ],
     (value) => parseTask(value, selectedWorkspaceId),
     (task) => requireUuid(task.task_id, "task_id"),
     signal,
-    undefined,
-    undefined,
-    profile,
+    { profile },
   );
 }
 
@@ -1131,9 +1169,7 @@ async function readLoopCommentsWithSnapshot(
     (value) => parseComment(value, selectedTaskId),
     (comment) => requireUuid(comment.comment_id, "comment_id"),
     signal,
-    MAX_COMMENT_RECORDS,
-    snapshot,
-    profile,
+    { totalCap: MAX_COMMENT_RECORDS, snapshot, profile },
   );
 }
 

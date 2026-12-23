@@ -16,7 +16,7 @@
 
 ## 目标与范围
 
-扩展 `plugins/octo`，让 OMP 原生 `grep` 和 `find` 对明确指定的 Octo 集合路径使用相应业务系统的服务端搜索召回候选，不遍历目录。`grep` 在可读取的候选正文上执行原始正则匹配；`find` 使用 OMP 当前配置的 judge 判断候选与自然语言查询的相关性。服务端查询、分页和权限遵循 CLI 契约。搜索只读；不创建、编辑、上传或删除任何资源，不改变身份、权限或共享。
+OMP 原生 `grep` 和 `find` 对 Octo 集合使用业务系统的服务端搜索召回候选。`grep` 在可读取的候选正文上执行原始正则匹配；`find` 使用 OMP 当前配置的 judge 判断相关性。搜索只读；仅指定 Drive 文件夹时浏览目录核验归属。
 
 此设计依赖 `2026-11-10-octo-native-tools-design.md` 的 Docs 路径和 `2026-11-11-octo-loop-comments-design.md` 的 Loop 路径。Drive 的写入、目录管理、分享和上传不在范围；为使搜索结果可访问，本规格仅补足 Drive 文件节点和可读取文本的只读访问。
 
@@ -33,8 +33,9 @@ OMP 的 URI `enumerate`/`readDirectory` 接口拿不到搜索条件，不能单�
 | `octo://loop/workspaces/<workspaceId>` | 指定工作区的 Loop 任务 | `octo-cli loop task search --workspace-id <workspaceId>` |
 | `octo://drive` | 当前身份可访问的 Drive 空间 | `octo-cli drive search --scope all` |
 | `octo://drive/spaces/<spaceId>` | 指定 Drive 空间 | `octo-cli drive search --scope space --space-id <spaceId>` |
+| `octo://drive/spaces/<spaceId>/folders/<folderId>` | 指定文件夹子树 | 空间搜索后以同一身份浏览至多 100 个目录验证归属，排除未确认候选并报告覆盖不完整 |
 
-Loop 的 workspace 必须显式提供完整 UUID；不可从当前目录或其他 workspace 推断。业务搜索不支持指定 Drive 文件夹时，文件夹路径返回明确错误，不扩展为整个空间；其他不支持的 Octo 集合路径也明确报错，不向外部 HTTP 回退。单篇 Docs 文档的 `find` 对可读取正文分段进行语义判断，并报告判断覆盖范围；关键词不决定相关性。单篇资源的 `grep`、Loop 评论和其他现有单资源搜索继续使用原生行为。本地路径及其他 URI 仍使用原生工具，保持 builtin 身份和权限机制。
+Loop 的 workspace 必须显式提供完整 UUID；不可从当前目录或其他 workspace 推断。不支持的集合路径明确报错，不向外部 HTTP 回退。单篇 Docs 文档的 `find` 对可读取正文分段进行语义判断并报告覆盖范围。单篇资源的 `grep`、Loop 评论和其他单资源搜索继续使用原生行为。本地路径及其他 URI 仍使用原生工具，保持 builtin 身份和权限机制。
 
 `find` 拒绝空白查询，不发送服务端或 judge 请求。使用用户 `query` 和 `grep_keywords` 构造各 CLI 支持的关键词查询；服务端提供候选，judge 依据原始自然语言查询作筛选。不同域的关键词匹配、索引覆盖和分页语义不同，不能将服务端排序分数当作 judge 评分。去重以域及资源稳定 ID 为键；跨域不同资源不能因标题相同被合并。
 

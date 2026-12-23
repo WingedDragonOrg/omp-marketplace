@@ -11,7 +11,8 @@ import {
 } from "./loop-backend.ts";
 
 const SAFE_IDENTITY_FIELDS = ["type", "profile", "robot_id", "robot_id_claimed", "bot_kind", "source"] as const;
-const DOCUMENT_OPERATIONS = ["create", "import", "mount"] as const;
+const DOCUMENT_OPERATIONS = ["create", "import"] as const;
+const MOUNTED_DOCUMENT_OPERATIONS = [...DOCUMENT_OPERATIONS, "mount"] as const;
 
 export interface CreateDocumentIdentity {
   readonly type?: string;
@@ -112,6 +113,9 @@ export interface CreateMountedDocumentSuccess extends CreationScope {
 }
 
 export type CreateMountedDocumentResult = CreateMountedDocumentSuccess | CreateMountedDocumentFailure;
+export type CreateStandaloneDocumentResult =
+  | Omit<CreateMountedDocumentSuccess, "mountId">
+  | Omit<CreateMountedDocumentFailure, "mountId">;
 
 export interface CreateDriveFileSuccess extends CreationScope {
   readonly ok: true;
@@ -414,7 +418,7 @@ function documentFailure(
   mountId?: string,
   documentSpaceId?: string,
   forcedStatus?: CreateStepStatus,
-): CreateMountedDocumentResult {
+): CreateMountedDocumentFailure {
   const status = forcedStatus ?? creationStatus(error);
   const diagnostic = `${stage}: ${safeError(error)}`;
   const steps = [
@@ -494,16 +498,21 @@ function uploadedFileFailure(
   };
 }
 
-/** Create an editable Docs document, import its Markdown body, then mount it in Drive. */
-export async function createMountedDocument(
-  spaceId: string,
-  parentId: string,
+interface ImportedDocument {
+  readonly ok: true;
+  readonly documentId: string;
+  readonly documentSpaceId: string;
+  readonly steps: readonly CreateOperationStep[];
+}
+
+async function createAndImportDocument(
+  scope: MutableCreationScope,
+  operations: readonly CreateOperation[],
   title: string,
   markdown: string,
   credential: DriveCredentialBinding,
   signal?: AbortSignal,
-): Promise<CreateMountedDocumentResult> {
-  const scope = creationScope(credential);
+): Promise<ImportedDocument | CreateMountedDocumentFailure> {
   let documentId: string | undefined;
   let documentSpaceId: string | undefined;
   let created: LoopCredentialPinRunResult;
@@ -517,8 +526,7 @@ export async function createMountedDocument(
     const receipt = confirmedData(error);
     documentId = dataString(receipt, "docId");
     documentSpaceId = dataString(receipt, "spaceId");
-    if (documentId) rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
-    return documentFailure(scope, "Document creation failed", error, "create", [], DOCUMENT_OPERATIONS.slice(1), documentId, undefined, documentSpaceId);
+    return documentFailure(scope, "Document creation failed", error, "create", [], operations.slice(1), documentId, undefined, documentSpaceId);
   }
 
   try {
@@ -526,14 +534,13 @@ export async function createMountedDocument(
     documentId = requireString(data.docId, "created document id");
     if (typeof data.spaceId === "string" && data.spaceId.length > 0) documentSpaceId = data.spaceId;
   } catch (error) {
-    if (documentId) rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     return documentFailure(
       scope,
       "Document creation was accepted but its receipt could not be verified",
       error,
       "create",
       [],
-      DOCUMENT_OPERATIONS.slice(1),
+      operations.slice(1),
       documentId,
       undefined,
       documentSpaceId,
@@ -542,22 +549,20 @@ export async function createMountedDocument(
   }
   const createdStep: CreateOperationStep = { operation: "create", status: "confirmed" };
   if (!documentSpaceId) {
-    rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     return partialDocumentResult(
       scope,
       "The document was created, but octo-cli returned no document Space id; later steps were not submitted.",
       [createdStep],
-      DOCUMENT_OPERATIONS.slice(1),
+      operations.slice(1),
       documentId,
     );
   }
   if (created.cleanupFailed) {
-    rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     return partialDocumentResult(
       scope,
       "The document was created, but its private credential snapshot could not be removed; later steps were not submitted.",
       [createdStep],
-      DOCUMENT_OPERATIONS.slice(1),
+      operations.slice(1),
       documentId,
       documentSpaceId,
     );
@@ -582,14 +587,13 @@ export async function createMountedDocument(
     const diagnostic = markdownFileCleanupError
       ? new Error(`${safeError(error)}; temporary Markdown cleanup failed: ${safeError(markdownFileCleanupError)}`, { cause: error })
       : error;
-    rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     return documentFailure(
       scope,
       "Markdown body import failed for the created document",
       diagnostic,
       "import",
       [createdStep],
-      DOCUMENT_OPERATIONS.slice(2),
+      operations.slice(2),
       documentId,
       undefined,
       documentSpaceId,
@@ -598,19 +602,60 @@ export async function createMountedDocument(
 
   const importedStep: CreateOperationStep = { operation: "import", status: "confirmed" };
   if (importResult.cleanupFailed || markdownFileCleanupError) {
-    rememberPendingMount(credential, scope, spaceId, parentId, documentId, "retryable");
     const cleanupDetail = importResult.cleanupFailed
       ? "the private credential snapshot could not be removed"
       : `the temporary Markdown file could not be removed: ${safeError(markdownFileCleanupError)}`;
+    const suffix = operations.includes("mount") ? "; Drive mounting was not submitted." : ".";
     return partialDocumentResult(
       scope,
-      `The document and Markdown import were confirmed, but ${cleanupDetail}; Drive mounting was not submitted.`,
+      `The document and Markdown import were confirmed, but ${cleanupDetail}${suffix}`,
       [createdStep, importedStep],
-      DOCUMENT_OPERATIONS.slice(2),
+      operations.slice(2),
       documentId,
       documentSpaceId,
     );
   }
+  return { ok: true, documentId, documentSpaceId, steps: [createdStep, importedStep] };
+}
+
+export async function createStandaloneDocument(
+  title: string,
+  markdown: string,
+  credential: DriveCredentialBinding,
+  signal?: AbortSignal,
+): Promise<CreateStandaloneDocumentResult> {
+  const scope = creationScope(credential);
+  const imported = await createAndImportDocument(scope, DOCUMENT_OPERATIONS, title, markdown, credential, signal);
+  if (!imported.ok) return imported;
+  const { documentId, documentSpaceId, steps } = imported;
+  const webUrl = browserDocumentUrl(scope.gateway, documentId, documentSpaceId);
+  return {
+    ...scope,
+    ok: true,
+    outcome: "complete",
+    steps,
+    documentId,
+    onlineUrl: nativeDocumentUrl(documentId, scope.profile),
+    ...(webUrl ? { webUrl } : {}),
+  };
+}
+
+/** Create an editable Docs document, import its Markdown body, then mount it in Drive. */
+export async function createMountedDocument(
+  spaceId: string,
+  parentId: string,
+  title: string,
+  markdown: string,
+  credential: DriveCredentialBinding,
+  signal?: AbortSignal,
+): Promise<CreateMountedDocumentResult> {
+  const scope = creationScope(credential);
+  const imported = await createAndImportDocument(scope, MOUNTED_DOCUMENT_OPERATIONS, title, markdown, credential, signal);
+  if (!imported.ok) {
+    if (imported.documentId) rememberPendingMount(credential, scope, spaceId, parentId, imported.documentId, "retryable");
+    return imported;
+  }
+  const { documentId, documentSpaceId, steps } = imported;
 
   let mounted: LoopCredentialPinRunResult;
   let mountId: string | undefined;
@@ -631,7 +676,7 @@ export async function createMountedDocument(
       "Drive mount failed for the created document",
       error,
       "mount",
-      [createdStep, importedStep],
+      steps,
       [],
       documentId,
       mountId,
@@ -642,17 +687,16 @@ export async function createMountedDocument(
   try {
     const receipt = verifiedMountReceipt(mounted.envelope.data, spaceId, parentId, documentId);
     mountId = receipt.mountId;
-    if (receipt.documentSpaceId && documentSpaceId && receipt.documentSpaceId !== documentSpaceId) {
+    if (receipt.documentSpaceId && receipt.documentSpaceId !== documentSpaceId) {
       throw new Error("octo-cli returned a mount for a different Octo document Space");
     }
-    documentSpaceId = receipt.documentSpaceId ?? documentSpaceId;
   } catch (error) {
     return documentFailure(
       scope,
       "Drive mounting was accepted but its receipt could not be verified",
       error,
       "mount",
-      [createdStep, importedStep],
+      steps,
       [],
       documentId,
       undefined,
@@ -670,7 +714,7 @@ export async function createMountedDocument(
   return {
     ok: true,
     outcome: "complete",
-    steps: [createdStep, importedStep, { operation: "mount", status: "confirmed" }],
+    steps: [...steps, { operation: "mount", status: "confirmed" }],
     documentId,
     mountId,
     onlineUrl,
@@ -834,7 +878,18 @@ async function mountExistingDocumentUnlocked(
       "unknown",
     );
   }
+  return submitDocumentMount(spaceId, parentId, documentId, credential, signal);
+}
 
+/** Only for a newly created document or a recovery cleared by the lookup above. */
+export async function submitDocumentMount(
+  spaceId: string,
+  parentId: string,
+  documentId: string,
+  credential: DriveCredentialBinding,
+  signal?: AbortSignal,
+): Promise<MountExistingDocumentResult> {
+  const scope = creationScope(credential);
   let mounted: LoopCredentialPinRunResult;
   rememberPendingMount(credential, scope, spaceId, parentId, documentId);
   try {

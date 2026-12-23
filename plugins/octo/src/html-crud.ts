@@ -5,7 +5,7 @@ import {
   type OctoCliScope,
   type OctoDocument,
 } from "./backend.ts";
-import { mountExistingDocument, type MountExistingDocumentResult } from "./create-document.ts";
+import { submitDocumentMount, type MountExistingDocumentResult } from "./create-document.ts";
 import type { DriveCredentialBinding } from "./drive-crud.ts";
 import {
   assertLoopCredentialPinCurrent,
@@ -510,7 +510,7 @@ export async function createHtmlDocument(
   };
   let mounted: MountExistingDocumentResult;
   try {
-    mounted = await mountExistingDocument(
+    mounted = await submitDocumentMount(
       target.spaceId,
       target.parentId,
       docId,

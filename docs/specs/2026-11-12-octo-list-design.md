@@ -8,11 +8,20 @@
 2. “类似的几个资源都应该支持 list 需求”——补充到其他 Octo 资源。
 3. 对覆盖范围选择“包括（推荐）：Docs 根目录列文档；Loop 根目录列工作区，并保留任务和评论列表；Drive 根目录列空间，空间及文件夹路径列内容”。
 4. “read octo://loop/workspaces/也应该是list workspace, /drive/spaces 同理”——补充集合路径的列表行为。
+5. “是否可以支持一下？ @plugins/octo/ ? 支持更多的操作和协议，以及审视下当前的整体操作协议是否合理”——截图中依次读取工作区下的 `members`、`labels`、`tasks` 和 `tasks/new`。
+6. 对统一使用集合读取列表、写入创建，独立读取操作说明的方案回复“可以，统一一下，不需要考虑兼容性”。
 
 ## 设计与验收
 
-- `read octo://docs/` 或 `octo://docs` 通过 `octo-cli docs list` 逐页返回当前身份可访问的文档，见 `2026-11-10-octo-native-tools-design.md`。列表不接受写入。
-- `read octo://loop/` 或 `octo://loop` 等价于 `octo://loop/workspaces`，返回可访问工作区。`octo://loop/workspaces/`、`octo://loop/workspaces/<workspaceId>/tasks/` 和 `octo://loop/workspaces/<workspaceId>/tasks/<taskId>/comments/` 分别列出工作区、任务和评论，末尾斜杠可省略。沿用 `2026-11-11-octo-loop-comments-design.md` 的权限和完整分页约束。
+- `read octo://docs/` 或 `octo://docs` 通过 `octo-cli docs list` 逐页返回当前身份可访问的文档；`read octo://html/` 列出 HTML 文档。向这两个集合 `write` 含 `title` 和 `content` 的 JSON 分别创建 Markdown 和 HTML 文档，见 `2026-11-10-octo-native-tools-design.md`。
+- `read octo://loop/` 或 `octo://loop` 等价于 `octo://loop/workspaces`，返回可访问工作区。`octo://loop/workspaces/<workspaceId>/tasks`、任务下的 `comments` 和评论下的 `replies` 分别列出任务、评论及指定评论的直接回复；向同一集合写入 JSON 创建对应资源。沿用 `2026-11-11-octo-loop-comments-design.md` 的权限和完整分页约束。
+- `octo://` 返回各域入口。工作区和带尾斜杠的任务路径提供保留 profile 的资源链接。成员按 CLI 约定读到首个短页，其余工作区集合按分页总数读取。工作区 `labels` 创建标签，任务 `labels` 关联标签；`projects/<id>` 先读后改，`experts/<id>` 和 `expert-teams/<id>/members` 可读。
+- 任务 `children` 列出或创建子任务；`timeline`、`executions`、`attachments`、`subscribers`、`usage` 可读。`_actions` 就地列出动作，写入任务的 rerun、subscribe 或执行实例的 cancel 触发动作。
+- Docs 支持元数据改名、成员、正文附件引用、评论和回复、历史版本及指定快照；表格按工作表和矩形范围读取并带版本局部更新。HTML 支持评论、资源、成员、历史版本及对应源码。
+- 列表支持 `fields`、`sort`、`order`、`limit`、`offset`；任务另支持 CLI 的 `status`、`priority`、`assignee_id`、`label_ids`。写入回执含 `operation`、`outcome`、`uri`、`links`。
+- 对 Docs、HTML 集合及实例、Drive 文件夹和文件节点、Loop 各集合及实例读取 `<路径>/_schema`，返回本地 JSON 操作说明，含 `operations` 数组、`fields`、`example` 和 `effects`，链接保留显式 profile。不请求服务端、不证明资源存在或具备权限、不替代读取实例。说明只读。
 - `read octo://drive/`、`octo://drive`、`octo://drive/spaces/` 或 `octo://drive/spaces` 使用 `octo-cli drive space list` 列出当前身份可访问的空间。`read octo://drive/spaces/<spaceId>` 使用 `octo-cli drive browse --space-id <spaceId> --parent-id 0` 列出空间根目录；`read octo://drive/spaces/<spaceId>/folders/<folderId>` 列出指定文件夹。路径段按 URI 规则编码；空间 ID 是不透明字符串，文件夹 ID 是十进制字符串，均不得转换为 JavaScript 数字。末尾斜杠可省略。返回 CLI 的 JSON 业务数据；Drive v1 的列表接口当前返回完整列表，页面对象不表示可翻页的数据切片。
-- 以上列表均为只读，沿用 Octo 原有 profile、环境变量及 task mode 选择；CLI 身份和权限失败原样报告，不更换身份。目录项包含 CLI 返回的原始字段；Drive 文件正文、修改、分享和 `find` 搜索不在此列表改动范围内。
-- 验收需使用真实 OMP 原生 `read` 与真实 `octo-cli`，验证 Docs 跨页、Loop 列表及 Drive 空间和文件夹路径，包括大于 JavaScript 安全整数的文件夹 ID、空列表和只读行为。对无权或不可用的 Drive 空间返回真实 CLI 错误。
+- Drive 空间列表与空间根路径只读。文件夹读取保留 CLI 原始混合列表；写入 JSON 时 `type` 为 `file` 配 `name`、`content` 创建文本文件，`document` 或 `html` 配 `title`、`content` 创建并挂载在线文档。创建到根目录指定 `folders/0`。文件名目的路径仅供 `edit MV`，挂载恢复路径保留。
+- Drive 文件夹另接受 `type:folder` 和 `type:upload`；节点提供 `_actions/download`、`shares`、`copies` 和挂载文档 `versions`。传输限工作区文件，下载不覆盖。传输、创建分享及显式动作请求审批。
+- 集合末尾斜杠可省略。沿用 profile、环境变量及 task mode 选择；CLI 身份和权限失败原样报告，不更换身份。遵循 plan mode、显式 deny 和内部预览校验。
+- 验收使用真实 OMP 和 `octo-cli`，覆盖 Docs 跨页、HTML 列表、Loop 各集合、Drive 空间和文件夹、大于 JavaScript 安全整数的文件夹 ID、空列表、只读路径拒写。对无权或不可用的 Drive 空间返回真实 CLI 错误。验证有无尾斜杠的集合读写、旧创建路径拒绝、工作区链接及本地说明保留显式 profile；创建仅在受控目标上验证，读取列表和说明不触发提交。

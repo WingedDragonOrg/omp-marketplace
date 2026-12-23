@@ -41,6 +41,13 @@ test("real OMP routes native HTML CRUD through octo-cli without approval, preser
       }
       calls.push({ method: request.method, path: url.pathname, authorization, ...(body ? { body } : {}) });
 
+      if (request.method === "GET" && url.pathname === "/docs-html/v1/docs") {
+        const data = Array.from(documents.values(), ({ slug, version }) => ({
+          slug, title: slug, latest: version, updated: "2026-11-23T00:00:00Z",
+        }));
+        const page = Number(url.searchParams.get("page"));
+        return Response.json({ data: data.slice(page - 1, page), pagination: { page, page_size: 1, total: data.length } });
+      }
       if (request.method === "POST" && url.pathname === "/docs-html/v1/docs") {
         if (typeof body?.slug === "string") {
           const current = documents.get(body.slug);
@@ -211,15 +218,19 @@ async function mutationCount() { return (await (await fetch(gateway + "/__stats"
 try {
   const a = await openSession("a");
   const b = await openSession("b");
+  const legacy = await invoke(a, "write", { path: "octo://html/documents/legacy", content: "<p>legacy</p>" }, "crud-html-legacy");
+  const invalid = await invoke(a, "write", { path: "octo://html/", content: "<p>not JSON</p>" }, "crud-html-invalid");
+  const mutationsBeforeCreate = await mutationCount();
   const gateA = makeGate("crud-html-a"), gateB = makeGate("crud-html-b");
-  const createA = invoke(a, "write", { path: "octo://html/documents/alpha", content: "<h1>Alpha v1</h1>" }, "crud-html-a");
-  const createB = invoke(b, "write", { path: "octo://html/documents/beta", content: "<h1>Beta v1</h1>" }, "crud-html-b");
+  const createA = invoke(a, "write", { path: "octo://html/", content: JSON.stringify({ title: "alpha", content: "<h1>Alpha v1</h1>" }) }, "crud-html-a");
+  const createB = invoke(b, "write", { path: "octo://html", content: JSON.stringify({ title: "beta", content: "<h1>Beta v1</h1>" }) }, "crud-html-b");
   await waitForGates([
     { name: "session a HTML create", gate: gateA, call: createA },
     { name: "session b HTML create", gate: gateB, call: createB },
   ]);
   gateA.release.resolve(); gateB.release.resolve();
   const [createdA, createdB] = await Promise.all([createA, createB]);
+  const listing = await invoke(a, "read", { path: "octo://html/" }, "crud-html-list");
   const readA = await invoke(a, "read", { path: "octo://html/alpha" }, "crud-html-read-a");
   const readB = await invoke(b, "read", { path: "octo://html/beta" }, "crud-html-read-b");
   if (readA.isError || readB.isError) {
@@ -241,7 +252,7 @@ try {
   const remotePrompts = [...promptLog];
   const local = await invoke(a, "write", { path: process.env.OCTO_CRUD_LOCAL_FILE, content: "local path remains native" }, "crud-local-write");
   const localContent = await Bun.file(process.env.OCTO_CRUD_LOCAL_FILE).text();
-  console.log(JSON.stringify({ createdA, createdB, readA, readB, identityRace, mutationsAfterRace, latest, updated, verified, local, localContent, remotePrompts, promptLog }));
+  console.log(JSON.stringify({ legacy, invalid, mutationsBeforeCreate, createdA, createdB, listing, readA, readB, identityRace, mutationsAfterRace, latest, updated, verified, local, localContent, remotePrompts, promptLog }));
 } finally {
   for (const session of sessions.reverse()) await session.dispose();
 }
@@ -256,10 +267,14 @@ try {
     expect({ exitCode, stderr }).toMatchObject({ exitCode: 0, stderr: "" });
     const result: unknown = JSON.parse(stdout.trim());
     expect(result).toMatchObject({
+      legacy: { isError: true },
+      invalid: { isError: true },
+      mutationsBeforeCreate: 0,
+      listing: { isError: false },
       createdA: { isError: false },
       createdB: { isError: false },
-      readA: { isError: false },
-      readB: { isError: false },
+      readB: { isError: false, text: expect.stringContaining("Beta v1") },
+      readA: { isError: false, text: expect.stringContaining("Alpha v1") },
       identityRace: { isError: true },
       mutationsAfterRace: 2,
       latest: { isError: false },
@@ -271,8 +286,12 @@ try {
     const record = result as {
       remotePrompts: Array<{ session: string; full: string }>;
       promptLog: Array<{ session: string; full: string }>;
+      listing: { text: string };
       verified: { text: string };
     };
+    expect(record.listing.text).toContain("alpha");
+    expect(record.listing.text).toContain("beta");
+    expect(calls).toContainEqual({ method: "GET", path: "/docs-html/v1/docs", authorization: `Bearer ${tokenA}` });
     expect(record.verified.text).toContain("Alpha v2");
     expect(record.remotePrompts).toEqual([]);
     expect(record.promptLog.length).toBeGreaterThan(0);
