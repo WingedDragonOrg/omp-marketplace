@@ -210,6 +210,10 @@ function startGateway() {
         });
       }
 
+      if (request.method === "GET" && workspaceMatches && url.pathname === `/fleet/api/v1/workspaces/${WORKSPACE_ID}`) {
+        return Response.json({ data: { id: WORKSPACE_ID, slug: "loop-fixture" } });
+      }
+
       if (request.method === "GET" && workspaceMatches && url.pathname === `/fleet/api/v1/workspaces/${WORKSPACE_ID}/members`) {
         const page = Number(url.searchParams.get("page") ?? 1);
         const pageSize = Number(url.searchParams.get("page_size") ?? 50);
@@ -263,7 +267,7 @@ function startGateway() {
         if (!workspaceMatches || taskDetail[1]?.toLowerCase() !== TASK_ID) {
           return Response.json({ error: "task not found in workspace" }, { status: 404 });
         }
-        return Response.json({ data: { task_id: TASK_ID, title: "Loop fixture task", description: "Task detail" } });
+        return Response.json({ data: { task_id: TASK_ID, identifier: "LOOP-42", title: "Loop fixture task", description: "Task detail" } });
       }
 
       const preview = url.pathname.match(/^\/fleet\/api\/v1\/tasks\/([^/]+)\/comments\/_trigger_preview$/);
@@ -443,6 +447,9 @@ test("real OMP reads the Loop workspaces URI through octo-cli", async () => {
   const hostProgram = `
 import * as sdk from ${JSON.stringify(sdkPath)};
 import * as runtime from ${JSON.stringify(runtimeInitPath)};
+import { browserPath } from ${JSON.stringify(resolve(import.meta.dir, "../src/browser-links.ts"))};
+import { octoBrowserTarget } from ${JSON.stringify(resolve(import.meta.dir, "../src/native-tools.ts"))};
+import { captureLoopCredentialPin } from ${JSON.stringify(resolve(import.meta.dir, "../src/loop-backend.ts"))};
 const { AgentRegistry, Settings, SessionManager, createAgentSession } = sdk;
 const cwd = process.env.OCTO_LOOP_CWD;
 const loopbackHosts = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -492,7 +499,16 @@ try {
     ? await tool.execute("loop-workspaces-read", { path: "octo://loop/workspaces" })
     : { isError: true, content: [{ text: "builtin read tool missing" }] };
   const root = await tool.execute("loop-root-read", { path: "octo://loop/" });
+  const binding = { session, manager: session.sessionManager, generation: 1, callId: "browser-link" };
+  const pin = await captureLoopCredentialPin(undefined, binding);
+  const base = "octo://loop/workspaces/${WORKSPACE_ID}/";
+  const [taskPath, projectPath] = await Promise.all(["tasks/${TASK_ID}", "projects/${TASK_ID}"].map(suffix => {
+    const path = base + suffix;
+    return browserPath(octoBrowserTarget(path), { cwd, path, pin, binding });
+  }));
   console.log("OCTO_LOOP_READ_HOST_RESULT " + JSON.stringify({
+    taskPath,
+    projectPath,
     isError: result.isError === true,
     text: (result.content || []).filter(block => typeof block.text === "string").map(block => block.text).join("\\\\n"),
     rootIsError: root.isError === true,
@@ -533,6 +549,8 @@ try {
     const resultLine = stdout.split(/\\r?\\n/).find(line => line.startsWith("OCTO_LOOP_READ_HOST_RESULT "));
     expect(resultLine, stdout).toBeDefined();
     const result = JSON.parse(resultLine!.slice("OCTO_LOOP_READ_HOST_RESULT ".length));
+    expect(result.taskPath).toBe("/fleet/loop-fixture/issues/LOOP-42");
+    expect(result.projectPath).toBe(`/fleet/loop-fixture/projects/${TASK_ID}`);
     expect(result.isError).toBe(false);
     expect(result.text).toContain("Loop fixture workspace");
     expect(result.rootIsError).toBe(false);

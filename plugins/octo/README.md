@@ -13,6 +13,21 @@ omp plugin install octo@winged-dragon-org
 
 在 `/settings` → **Tools** → **Available Tools** 中使用 **Octo** 开关启用或关闭 Octo 支持，默认开启。关闭后，Octo 操作不可用，普通本地文件和其他 URI 不受影响。
 
+### 点击打开
+
+在 OMP 普通终端的 `/settings` 中开启 **Tools → Extensions → Extension Reply Renderers** 和 **Appearance → Display → Mouse Click-to-Focus**，即可点击助手回复和 `read`、`grep`、`find` 等工具结果中的 `octo://` 资源链接，用系统默认浏览器打开。开启鼠标后，选中文字需按住 `Shift` 拖动。只开第一项时，可以按 `Alt+O` 选择回复中的链接；OMP 19 的键盘列表只收录助手回复。
+
+| 链接 | 浏览器打开的位置 |
+| --- | --- |
+| Loop 项目、任务 | 对应的项目或任务详情 |
+| 评论、回复、子任务列表、标签、时间线、执行记录、附件、订阅和用量 | 所属任务详情 |
+| 工作区、任务列表、成员、专家、专家团等 | Loop 首页，沿用网页版当前工作区 |
+| Docs、HTML 列表 | 文档首页 |
+| 文档、评论、版本、附件、成员、工作表和单元格范围 | 所属文档或表格 |
+| Drive 空间、文件夹、文件、分享列表和历史版本 | 对应空间、文件夹、文件预览或挂载文档 |
+
+链接可带原生列表筛选参数和 `?profile=<name>`。浏览器按所选 profile 的网关打开，访问权限由浏览器登录账号决定。网页版不恢复工具的筛选、分页、排序，也不自动定位评论、历史版本或单元格。`_help`、`_schema`、`_actions` 和仅用于写入的路径保留为普通文本。点击或键盘选中后才查询跳转所需的信息。
+
 ### 路径与操作
 
 从 `read octo://` 查看各域入口。列表支持 `?limit=20&offset=40&fields=task_id,title,status&sort=updated_at&order=desc`；任务另支持 `status`、`priority`、`assignee_id`、`label_ids`。先按服务端条件筛选，再在取回的集合上排序、分页、投影。写入回执提供 `operation`、`outcome`、`uri`、`links`。

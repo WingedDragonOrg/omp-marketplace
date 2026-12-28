@@ -37,6 +37,7 @@ import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { DEFAULT_MAX_COLUMN, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { enforcePlanModeWrite } from "@oh-my-pi/pi-coding-agent/tools/plan-mode-guard";
 import { resolveOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
 import { formatGroupedPaths } from "@oh-my-pi/pi-utils";
 
 import {
@@ -89,6 +90,10 @@ import {
   type DriveNodeSnapshot,
 } from "./drive-crud.ts";
 import { isRecord, listDocuments, OctoCliError, readDocument, runOctoCliEnvelope, writeDocument, type OctoDocument } from "./backend.ts";
+import { browserPath, linkOctoResources, type BrowserTarget } from "./browser-links.ts";
+import { loopBrowserTarget } from "./loop-browser-links.ts";
+import { resourceBrowserTarget } from "./resource-browser-links.ts";
+import { installOctoToolLinks } from "./tool-links.ts";
 import { createDriveFile, createMountedDocument, createStandaloneDocument, mountExistingDocument } from "./create-document.ts";
 import { getNativeHelp, type NativeHelpNamespace } from "./native-help.ts";
 import { commentFields, parseCreationBody, resourceSchema, type SchemaResource } from "./native-schema.ts";
@@ -5973,10 +5978,65 @@ function capturedWriteTool(manager: object): WriteTool | undefined {
   return undefined;
 }
 
+export function octoBrowserTarget(url: string): BrowserTarget | undefined {
+  if (!/^octo:\/\//i.test(url) || url.includes("#")) return;
+  let request;
+  let segments: string[];
+  try {
+    request = listRequest(url);
+    segments = request.path.split("?", 1)[0]!.slice(7).replace(/\/$/, "").split("/").map(decodeURIComponent);
+  } catch {
+    // Unlike an explicit read, malformed links in arbitrary text must not interrupt rendering.
+    return;
+  }
+  const parsed = parseProfileUrl(request.path, false);
+  if (parsed.kind === "invalid" || (parsed.profile && process.env.OCTO_CREDENTIAL_MODE === "task")) return;
+  const domain = segments[0]!.toLowerCase();
+  segments[0] = domain;
+  const last = segments.length - 1;
+  if ((domain === "docs" && last === 1) || (domain === "drive" && segments[1] === "files" && (last === 2 || last === 3))) {
+    const split = splitIdSelector(segments[last]!);
+    if ("error" in split) return;
+    if (split.selector) segments[last] = split.id;
+  }
+  if (segments.some(s => !s || s === "." || s === ".." || /[/?#\\\u0000-\u001f\u007f]/.test(s) ||
+      s === "_schema" || s === "_help" || s === "_actions")) return;
+  const target = domain === "loop"
+    ? loopBrowserTarget(segments, request.query)
+    : resourceBrowserTarget(segments, request.query);
+  return target && parsed.profile ? { ...target, profile: parsed.profile } : target;
+}
 
+async function openOctoLink(manager: object, url: string): Promise<void> {
+  const target = octoBrowserTarget(url);
+  if (!target) throw new Error("This Octo link has no browser destination");
+  for (const instance of heldByManager.get(manager) ?? []) {
+    if (!(instance instanceof ReadTool)) continue;
+    const session = toolSessionOfRead(instance);
+    const lease = runtime.beginOperation(session);
+    try {
+      const profile = target.profile ?? configuredOctoProfileForSession(session);
+      const binding = nativeLoopBinding(lease, randomUUID());
+      const pin = await captureLoopCredentialPin(profile, binding, lease.signal);
+      const path = await browserPath(target, { pin, binding, path: url, cwd: session.cwd, signal: lease.signal });
+      runtime.assertCurrent(lease);
+      openPath(new URL(path, pin.gateway).href);
+      return;
+    } finally {
+      lease.release();
+    }
+  }
+  throw new Error("Octo tools are not active for this session");
+}
 
 export function installNativeOctoTools(pi: ExtensionAPI): void {
   InternalUrlRouter.instance().register(octoProtocol);
+  pi.registerLinkScheme("octo");
+  installOctoToolLinks(pi, octoBrowserTarget);
+  pi.registerAssistantTextRenderer(({ text, streaming }) => {
+    if (!streaming) return linkOctoResources(text, octoBrowserTarget);
+  });
+  pi.on("link_activate", (event, context) => openOctoLink(context.sessionManager, event.url));
 
   pi.on("session_start", async (_event, context) => {
     captureSessionTools(pi, context.sessionManager);
