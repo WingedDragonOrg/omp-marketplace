@@ -32,6 +32,7 @@ test("rejects unanchored comments, conflicting anchors, retargeted replies and n
 test("real CLI reads paginated Docs resources, enumerates only live body references and posts path-bound comments", async () => {
   const home = await mkdtemp(join(tmpdir(), "octo-docs-resources-"));
   const writes: unknown[] = [];
+  const commentCursors: (string | null)[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
@@ -46,9 +47,15 @@ test("real CLI reads paginated Docs resources, enumerates only live body referen
         case "": return Response.json({ docId: "d_sample", title: "Before", docType: "doc" });
         case "/comments":
           if (url.searchParams.get("includeResolved") !== "1") break;
-          return Response.json(url.searchParams.get("cursor") === "7" ? { items: [{ id: 5 }], nextCursor: null } : { items: [{ id: 7 }], nextCursor: 7 });
+          commentCursors.push(url.searchParams.get("cursor") === "0" ? null : url.searchParams.get("cursor"));
+          switch (url.searchParams.get("cursor")) {
+            case "7": return Response.json({ items: [{ id: 5 }], nextCursor: 5 });
+            case "5": return Response.json({ items: [{ id: 2 }], nextCursor: null });
+            default: return Response.json({ items: [{ id: 7 }], nextCursor: 7 });
+          }
         case "/comments/7/replies": return Response.json({ items: [{ id: 8, parentId: 7 }], nextCursor: null });
         case "/comments/9/replies": return Response.json({ items: [], nextCursor: 12 });
+        case "/comments/10/replies": return Response.json({ items: [{ id: 12 }], nextCursor: 12 });
         case "/members": return Response.json({ items: [{ uid: "a", principalSpaceId: "s" }] });
         case "/versions":
           if (url.searchParams.get("kind") !== "all") break;
@@ -75,7 +82,10 @@ test("real CLI reads paginated Docs resources, enumerates only live body referen
       for (const s of ["metadata", "comments", "comments/7/replies", "versions", "versions/4", "members", "attachments"]) {
         result[s] = await route(s).read(ctx);
       }
+      result.prefix = await route("comments").read({ ...ctx, query: { offset: 1, limit: 1 } });
+      result.sorted = await route("comments").read({ ...ctx, query: { sort: "id", limit: 1 } });
       try { await route("comments/9/replies").read(ctx); } catch (err) { result.pagination = err.message; }
+      try { await route("comments/10/replies").read({ ...ctx, query: { limit: 2 } }); } catch (err) { result.boundary = err.message; }
       await route("metadata").write(ctx, { title: "--profile" }, result.metadata);
       result.root = await route("comments").write(ctx, { body: "Why?", anchorText: "quote", occurrence: 2, blockPath: "0,2" });
       result.reply = await route("comments/7/replies").write(ctx, { body: "Yes", idempotencyKey: "key-7" });
@@ -83,10 +93,13 @@ test("real CLI reads paginated Docs resources, enumerates only live body referen
     `], { env: { ...env, HOME: home, OCTO_TOKEN: "bf_docs_fixture", OCTO_API_BASE_URL: `http://127.0.0.1:${server.port}` }, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     expect({ code, stderr }).toMatchObject({ code: 0 });
+    expect(commentCursors).toEqual([null, "7", "5", null, "7", null, "7", "5"]);
     expect(JSON.parse(stdout)).toMatchObject({
-      metadata: { title: "Before" }, comments: [{ id: 7 }, { id: 5 }], "comments/7/replies": [{ id: 8, parentId: 7 }],
+      metadata: { title: "Before" }, comments: [{ id: 7 }, { id: 5 }, { id: 2 }], "comments/7/replies": [{ id: 8, parentId: 7 }],
+      prefix: [{ id: 7 }, { id: 5 }], sorted: [{ id: 7 }, { id: 5 }, { id: 2 }],
       versions: [{ docVersionSeq: 4 }], "versions/4": { kind: "document", docVersionSeq: 4 },
       members: [{ uid: "a", principalSpaceId: "s" }], pagination: expect.stringMatching(/cursor/i),
+      boundary: expect.stringMatching(/cursor/i),
       attachments: { coverage: expect.stringMatching(/live/i), items: [{ attachId: "att_a", references: 2 }] },
       root: { id: 102 }, reply: { id: 103 },
     });

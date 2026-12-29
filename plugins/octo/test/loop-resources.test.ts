@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { captureLoopCredentialPin } from "../src/loop-backend.ts";
+import { captureLoopCredentialPin, readLoopCollection, readLoopComments } from "../src/loop-backend.ts";
 import { matchLoop } from "../src/loop-resources.ts";
 
 const workspace = "11111111-1111-4111-8111-111111111111";
@@ -29,6 +29,8 @@ test("Loop actions are discoverable locally, scoped, and never match unsafe or u
 
 test("real octo-cli keeps Loop resource lists complete and all mutations scoped to the path", async () => {
   const writes: unknown[] = [];
+  const pages: number[] = [];
+  const parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   let child: unknown;
   let broken: "total" | "duplicate" | undefined;
   const gateway = Bun.serve({
@@ -55,6 +57,21 @@ test("real octo-cli keeps Loop resource lists complete and all mutations scoped 
       if (path === `tasks/${id}`) return Response.json({ data: child });
       const page = Number(url.searchParams.get("page"));
       if (!page) return Response.json({ data: { path, id } });
+      pages.push(page);
+      const size = Number(url.searchParams.get("page_size"));
+      if (path === `workspaces/${workspace}/members`) {
+        return Response.json(Array.from({ length: page < 3 ? size : 1 }, (_, i) => ({ uid: `Member-${page}-${i}` })));
+      }
+      if (path === `${tasks}/comments`) {
+        const data = [
+          { comment_id: id, parent_id: parent.toUpperCase() },
+          { comment_id: task, parent_id: id },
+          { comment_id: parent, parent_id: null },
+          { comment_id: workspace, parent_id: parent },
+          { comment_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", parent_id: null },
+        ].slice(page - 1, page).map(row => ({ ...row, task_id: task, content: "comment", attachments: [] }));
+        return Response.json({ data, pagination: { page, page_size: 1, total: 5 } });
+      }
       return Response.json({ data: [{ path, id: page === 1 || broken === "duplicate" ? task : id }],
         pagination: { page, page_size: 1, total: page === 2 && broken === "total" ? 3 : 2 } });
     },
@@ -79,6 +96,28 @@ test("real octo-cli keeps Loop resource lists complete and all mutations scoped 
     for (const path of [`projects/${id}`, `experts/${id}`, `${tasks}/usage`]) {
       expect(await read(path)).toEqual({ path, id });
     }
+    pages.length = 0;
+    const children = `${tasks}/children`;
+    const window = { firstPage: 1, pageSize: 100, end: 1 };
+    expect(await route(children)!.read!({ ...ctx(children), pages: window })).toEqual([{ path: children, id: task }]);
+    expect(pages.splice(0)).toEqual([1]);
+    await expect(route(children)!.read!({ ...ctx(children), pages: { ...window, firstPage: 2, end: 101 } }))
+      .rejects.toThrow(/pagination/);
+    expect(pages.splice(0)).toEqual([2]);
+    const members = await readLoopCollection(workspace, "members", undefined, undefined, { firstPage: 2, pageSize: 20, end: 21 });
+    expect(members.data[0]).toMatchObject({ uid: "Member-2-0" });
+    expect(pages.splice(0)).toEqual([2]);
+    const tail = await readLoopCollection(workspace, "members", undefined, undefined, { firstPage: 2, pageSize: 20, end: Infinity });
+    expect(tail.data.at(-1)).toMatchObject({ uid: "Member-3-0" });
+    expect(pages.splice(0)).toEqual([2, 3]);
+    const replies = (end: number) => readLoopComments(workspace, task, undefined, undefined, undefined, { parentId: parent, end });
+    expect((await replies(1)).data.map(row => row.comment_id)).toEqual([id, task, parent]);
+    expect(pages.splice(0)).toEqual([1, 2, 3]);
+    expect((await replies(2)).data.map(row => row.comment_id)).toEqual([id, task, parent, workspace]);
+    expect(pages.splice(0)).toEqual([1, 2, 3, 4]);
+    await expect(readLoopComments(workspace, task, undefined, undefined, { firstPage: 2, pageSize: 20, end: 21 }))
+      .rejects.toThrow(/pagination/);
+    expect(pages.splice(0)).toEqual([2]);
     broken = "total";
     await expect(read(`${tasks}/children`)).rejects.toThrow(/pagination/);
     broken = "duplicate";

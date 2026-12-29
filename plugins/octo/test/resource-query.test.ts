@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { applyListQuery, parseListQuery } from "../src/resource-query.ts";
+import { applyListQuery, parseListQuery, planPages } from "../src/resource-query.ts";
 
 function query(search: string, tasks = false) {
   return parseListQuery(new URLSearchParams(search), tasks);
@@ -17,6 +17,20 @@ test("sorts before paging and projecting; preserves Docs totals and the original
     .toEqual({ items: [{ id: "b", title: "Second" }], total: 45 });
   expect(items.map(item => item.id)).toEqual(["a", "b", "c"]);
   expect(applyListQuery(items, query("offset=3"))).toEqual([]);
+});
+
+test("skipping remote pages and slicing locally gives the same records as slicing the full list", () => {
+  const items = Array.from({ length: 74 }, (_, n) => ({ id: String(n), rank: n % 7 }));
+  for (const search of [
+    "offset=21", "offset=39&limit=3", "offset=37&limit=19", "offset=40&limit=30&fields=id",
+    "offset=72&limit=30", "offset=200&limit=3", "sort=rank&order=desc&limit=2&offset=21",
+  ]) {
+    const original = query(search);
+    const { pages, query: local } = planPages(original, 20);
+    const fetched = pages ? items.slice((pages.firstPage - 1) * pages.pageSize,
+      Math.ceil(pages.end / pages.pageSize) * pages.pageSize) : items;
+    expect(applyListQuery(fetched, local!), search).toEqual(applyListQuery(items, original));
+  }
 });
 
 test("Drive pages sort mixed entries together, keep nulls last and retain lossless IDs", () => {

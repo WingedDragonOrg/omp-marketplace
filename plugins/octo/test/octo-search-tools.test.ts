@@ -1,5 +1,7 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, test } from "bun:test";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { OctoCliError } from "../src/backend.ts";
 import { imCandidate, imContext } from "../src/im-search.ts";
 
 import {
@@ -123,6 +125,18 @@ test("extracts conservative necessary literals across regex structure", () => {
   expect(() => extractRequiredSearchTerms("foo|\\d+")).toThrow();
   expect(extractRequiredSearchTerms("foo|bar")).toEqual(["foo", "bar"]);
   expect(extractRequiredSearchTerms("(?:foo|bar)")).toEqual(["foo", "bar"]);
+});
+
+test("recalls complete numbered identifiers only for literal alternatives", () => {
+  expect(extractRequiredSearchTerms("OCTO-(1859|1885|1890|1877)")).toEqual([
+    "OCTO-1859", "OCTO-1885", "OCTO-1890", "OCTO-1877",
+  ]);
+  expect(extractRequiredSearchTerms("dev2-007")).toEqual(["dev2-007"]);
+  for (const pattern of ["^(?:AB-1|AB-2)$", "\\bAB-(?:1|2)\\b", "\\A(AB-(1|2))\\z", "AB-1|AB-2"]) {
+    expect(extractRequiredSearchTerms(pattern)).toEqual(["AB-1", "AB-2"]);
+  }
+  expect(extractRequiredSearchTerms("AB-(1|2)?")).toEqual(["AB"]);
+  expect(extractRequiredSearchTerms("AB-(1|\\d+)")).toEqual(["AB"]);
 });
 
 test("refuses regex forms whose necessary search terms cannot be proven", () => {
@@ -553,8 +567,8 @@ test("falls back from non-text Drive content to node metadata but never around p
 
   expect(readPaths).toEqual([
     "octo://drive/files/201/content",
-    "octo://drive/files/201",
     "octo://drive/files/202/content",
+    "octo://drive/files/201",
   ]);
   expect(output.details?.read).toBe(0);
   expect(output.details?.metadataRead).toBe(1);
@@ -763,4 +777,174 @@ test("IM context requires the exact anchor and rejects neighboring hits from oth
   expect(() => imContext({ anchor: neighbor }, target)).toThrow(/anchor/);
   expect(() => imContext({ anchor, before: [{ ...neighbor, channel_type: 1 }] }, target)).toThrow(/conversation/);
   expect(() => imContext({ anchor, after: [{ ...neighbor, channel_id: "other" }] }, target)).toThrow(/conversation/);
+});
+
+function docsPage(count: number) {
+  return {
+    candidates: Array.from({ length: count }, (_, index) => ({
+      uri: `octo://docs/${index}`, type: "doc", contentAvailability: "content-addressable" as const,
+    })),
+    warnings: [], assertCurrent: async () => {},
+  };
+}
+
+function verifiedLine(index: number) {
+  return { content: [], details: { displayContent: { text: `target ${index}`, startLine: 1 } } };
+}
+
+for (const kind of ["grep", "find"] as const) {
+  const params = { path: "octo://docs", pattern: "target", query: "target", grep_keywords: [] };
+  test(`${kind} bounds concurrent reads and preserves candidate order across streamed pages and final tail`, async () => {
+    const deps = searchDependencies();
+    let active = 0;
+    let peak = 0;
+    const reads: number[] = [];
+    const judged: [string, string][] = [];
+    deps.searchCandidates = async ({ onPage, maxCandidates }) => {
+      expect(maxCandidates).toBe(100);
+      await onPage!(docsPage(5));
+      if (kind === "find") expect(judged[4]).toEqual(["c004", "target 4"]);
+      return docsPage(6);
+    };
+    deps.readCandidate = async (_uri, _call, index) => {
+      reads.push(index);
+      peak = Math.max(peak, ++active);
+      await nextTurn();
+      if (index === 0) await nextTurn();
+      active--;
+      return verifiedLine(index);
+    };
+    deps.createFindJudge = () => ({
+      judge: async ({ state }: { state: { candidates: Record<string, string> } }) => {
+        judged.push(...Object.entries(state.candidates));
+        return { answers: Object.fromEntries(Object.keys(state.candidates).map(key => [key, { type: "noul", noul: 1 }])) };
+      },
+    }) as never;
+    const execute = createOctoSearchExecutor(kind, {}, () => ({}), deps);
+    const { details } = await execute(kind, { ...params, skip: 1 });
+    expect(peak).toBe(4);
+    expect(reads).toEqual([0, 1, 2, 3, 4, 5]);
+    if (kind === "grep") {
+      expect(details.files).toEqual(reads.slice(1).map(i => `octo://docs/${i}`));
+      expect(details.matchesByFile).toMatchObject(reads.slice(1).map(i => ({ matches: [{ line: `target ${i}` }] })));
+    } else {
+      expect(judged).toEqual(reads.map(i => [`c00${i}`, `target ${i}`]));
+      expect(details.hits).toMatchObject(reads.map(i => ({ uri: `octo://docs/${i}` })));
+    }
+  });
+
+  test(`${kind} retains verified hits when the next index page times out but fails closed on identity changes`, async () => {
+    for (const changed of [false, true]) {
+      const deps = searchDependencies();
+      const timer = new AbortController();
+      deps.timeoutSignal = () => timer.signal;
+      deps.searchCandidates = async ({ onPage, signal }) => {
+        await onPage!({ ...docsPage(1), assertCurrent: async () => {
+          if (changed && timer.signal.aborted) throw new Error("identity changed");
+        } });
+        timer.abort(new DOMException("deadline", "TimeoutError"));
+        throw signal!.reason;
+      };
+      deps.readCandidate = async () => verifiedLine(0);
+      deps.createFindJudge = () => ({ judge: async () => ({ answers: { c000: { type: "noul", noul: 1 } } }) }) as never;
+      const execute = createOctoSearchExecutor(kind, {}, () => ({}), deps);
+      const output = await execute(kind, params);
+      if (changed) {
+        expect(output.isError).toBe(true);
+        expect(output.content[0].text).toContain("identity changed");
+        expect(output.content[0].text).not.toContain("target 0");
+      } else {
+        expect(output.isError).not.toBe(true);
+        expect(output.details).toMatchObject({ timedOut: true, coverage: "partial", read: 1, candidates: 1 });
+        expect(output.content[0].text).toContain("target 0");
+        expect(output.content[0].text).toContain("未完成");
+      }
+    }
+  });
+
+  test(`${kind} drains started reads on caller cancellation without starting more work`, async () => {
+    const deps = searchDependencies();
+    const caller = new AbortController();
+    const begin = deps.beginOperation;
+    let finished = 0;
+    let started = 0;
+    let atRelease = -1;
+    deps.beginOperation = id => ({ ...begin(id), signal: caller.signal, release: () => { atRelease = finished; } });
+    deps.searchCandidates = async () => docsPage(7);
+    deps.readCandidate = async (_uri, _call, index, signal) => {
+      if (++started === 4) caller.abort();
+      await nextTurn();
+      finished++;
+      signal.throwIfAborted();
+      return verifiedLine(index);
+    };
+    const execute = createOctoSearchExecutor(kind, {}, () => ({}), deps);
+    const output = await execute(kind, params, caller.signal);
+    expect(output.isError).toBe(true);
+    expect(output.details).toMatchObject({ cancelled: true, timedOut: false });
+    expect(started).toBe(4);
+    expect(atRelease).toBe(4);
+  });
+}
+
+test("grep keeps a confirmed sibling when another candidate in the same batch stalls", async () => {
+  const deps = searchDependencies();
+  const timer = new AbortController();
+  deps.timeoutSignal = () => timer.signal;
+  const stalled = Promise.withResolvers<void>();
+  const reads: number[] = [];
+  let bodyReturned = false;
+  let validated = 0;
+  deps.searchCandidates = async () => ({
+    ...docsPage(6),
+    assertCurrent: async () => {
+      // Allow the first body and its native grep result to pass the pin checks.
+      if (bodyReturned && ++validated === 2) setImmediate(stalled.resolve);
+    },
+  });
+  deps.readCandidate = async (_uri, _call, index, signal) => {
+    reads.push(index);
+    if (index === 0) {
+      await nextTurn();
+      bodyReturned = true;
+      return verifiedLine(index);
+    }
+    await stalled.promise;
+    timer.abort(new DOMException("deadline", "TimeoutError"));
+    throw signal.reason;
+  };
+  const execute = createOctoSearchExecutor("grep", {}, () => ({}), deps);
+  const output = await execute("stall", { path: "octo://docs", pattern: "target" });
+  expect(reads).toEqual([0, 1, 2, 3]);
+  expect(output.details).toMatchObject({
+    files: ["octo://docs/0"], read: 1, processed: 1, candidates: 6, timedOut: true, truncated: true,
+  });
+});
+
+test("wrapped deadline allows verified results only if neither credentials nor cleanup failed", async () => {
+  for (const failure of ["timeout", "credentials", "cleanup"]) {
+    const deps = searchDependencies();
+    const timer = new AbortController();
+    deps.timeoutSignal = () => timer.signal;
+    deps.readCandidate = async () => verifiedLine(0);
+    deps.searchCandidates = async ({ onPage }) => {
+      await onPage!(docsPage(1));
+      timer.abort(new DOMException("deadline", "TimeoutError"));
+      if (failure === "cleanup") {
+        throw new OctoCliError("deadline; Temporary credential snapshot cleanup also failed: denied", "rejected", undefined, "AbortError");
+      }
+      const message = failure === "credentials" ? "identity changed" : "deadline";
+      throw new OctoCliError(`${message}; the pinned request was not started.`, "rejected", undefined,
+        failure === "credentials" ? "CredentialSnapshotError" : "AbortError");
+    };
+    const execute = createOctoSearchExecutor("grep", {}, () => ({}), deps);
+    const output = await execute("wrapped", { path: "octo://docs", pattern: "target" });
+    if (failure === "timeout") {
+      expect(output.details).toMatchObject({ files: ["octo://docs/0"], timedOut: true });
+    } else {
+      expect(output.isError).toBe(true);
+      expect(output.content[0].text).toContain(failure === "cleanup" ? "cleanup also failed" : "identity changed");
+      expect(output.content[0].text).not.toContain("target 0");
+    }
+  }
 });

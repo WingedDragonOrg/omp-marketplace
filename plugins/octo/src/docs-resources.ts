@@ -1,4 +1,5 @@
 import { isRecord } from "./backend.ts";
+import { listEnd } from "./resource-query.ts";
 import { request, type ResourceContext, type ResourceMatcher, type ResourceRoute } from "./resource.ts";
 
 const get = { tool: "read", action: "get" };
@@ -20,6 +21,7 @@ function requireText(value: unknown, field: string): asserts value is string {
 }
 
 async function listPages(ctx: ResourceContext, args: string[]) {
+  const end = listEnd(ctx.query);
   const result: unknown[] = [];
   const seen = new Set<number>();
   for (;;) {
@@ -31,6 +33,7 @@ async function listPages(ctx: ResourceContext, args: string[]) {
     if (typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor <= 0 || seen.has(cursor)) {
       throw new Error("Invalid or repeated Docs pagination cursor");
     }
+    if (result.length >= end) return result;
     if (!seen.size) args.push("--cursor", String(cursor));
     else args[args.length - 1] = String(cursor);
     seen.add(cursor);

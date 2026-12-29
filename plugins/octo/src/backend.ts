@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
+import type { PageWindow } from "./resource-query.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -509,32 +510,58 @@ function snapshot(
 ): OctoDocument {
   return immutable({ id, type, text, version, scope, backend });
 }
-export async function listDocuments(
+
+export async function* documentPages(
   signal?: AbortSignal,
   profile?: string,
-): Promise<{ total: number; items: unknown[] }> {
-  const items: unknown[] = [];
-  let page = 1;
-  let total: number;
+  pages?: PageWindow,
+): AsyncGenerator<{ total: number; items: unknown[] }> {
+  let page = pages?.firstPage ?? 1;
+  let pageSize = pages?.pageSize ?? 100;
+  let expectedTotal: number | undefined;
+  const end = pages?.end ?? Infinity;
   const environment = cliEnvironment(profile);
-  do {
+  for (;;) {
     const result = requireRecord(await runOctoCli(
-      ["docs", "list", "--page", String(page), "--pageSize", "100"],
+      ["docs", "list", "--page", String(page), "--pageSize", String(pageSize)],
       undefined,
       signal,
       environment,
     ), "document list");
-    if (typeof result.total !== "number" || !Number.isInteger(result.total) || result.total < 0 || !Array.isArray(result.items)) {
+    const { total, items } = result;
+    if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0 || !Array.isArray(items) ||
+      (expectedTotal !== undefined && total !== expectedTotal) ||
+      (result.page !== undefined && result.page !== page)) {
       throw new Error("octo-cli returned invalid document list pagination");
     }
-    total = result.total;
-    if (result.items.length === 0 && items.length < total) throw new Error("Octo document listing ended before all pages were read");
-    items.push(...result.items);
+    expectedTotal = total;
+    const start = (page - 1) * pageSize;
+    if (!items.length && start < total) throw new Error("Octo document listing ended before all pages were read");
+    // Docs may omit the page size. Only the first page can establish a different stride.
+    const size = result.pageSize ?? result.page_size ?? (page === 1 && items.length < total ? items.length : pageSize);
+    if (typeof size !== "number" || !Number.isInteger(size) || size < 1 || size > 100 ||
+      (page !== 1 && size !== pageSize) || items.length !== Math.max(0, Math.min(size, total - start))) {
+      throw new Error("octo-cli returned invalid document list pagination");
+    }
+    yield { total, items };
+    if (start + items.length >= Math.min(total, end)) return;
+    pageSize = size;
     page++;
-  } while (items.length < total);
-  return { total, items };
+  }
 }
 
+export async function listDocuments(
+  signal?: AbortSignal,
+  profile?: string,
+  pages?: PageWindow,
+): Promise<{ total: number; items: unknown[] }> {
+  let listing: { total: number; items: unknown[] } | undefined;
+  for await (const page of documentPages(signal, profile, pages)) {
+    if (listing) listing.items.push(...page.items);
+    else listing = page;
+  }
+  return listing!;
+}
 
 export function parseReadDocumentEnvelopes(
   id: string,

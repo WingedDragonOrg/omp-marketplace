@@ -82,19 +82,22 @@ const taskLists = {
   children: ["child", "task_id"], labels: ["label", "label_id"], timeline: ["timeline", "event_id"],
   executions: ["execution", "execution_id"], attachments: ["attachment", "attachment_id"], subscribers: ["subscriber", "user_id"],
 } as const;
+const pageSize = 100;
 
 async function readPages(ctx: ResourceContext, args: string[], workspace: string, idField: string) {
   const records: Body[] = [];
   const seen = new Set<string>();
   let total: number | undefined;
-  let size: number | undefined;
-  for (let page = 1; ; page++) {
-    const { data, _pagination: meta } = await request(ctx, [...args, "--page", String(page), "--page-size", "100"]);
+  const { firstPage = 1, pageSize: requestedSize = pageSize, end = Infinity } = ctx.pages ?? {};
+  const skipped = (firstPage - 1) * requestedSize;
+  let size = requestedSize;
+  for (let page = firstPage; ; page++) {
+    const { data, _pagination: meta } = await request(ctx, [...args, "--page", String(page), "--page-size", String(requestedSize)]);
     if (!Array.isArray(data) || !isRecord(meta) || meta.page !== page ||
       typeof meta.total !== "number" || !Number.isSafeInteger(meta.total) || meta.total < 0 ||
       typeof meta.page_size !== "number" || !Number.isSafeInteger(meta.page_size) || meta.page_size < 1 ||
-      (total !== undefined && (meta.total !== total || meta.page_size !== size)) ||
-      data.length !== Math.min(meta.page_size, meta.total - records.length)) {
+      (page > 1 && meta.page_size !== size) || (total !== undefined && meta.total !== total) ||
+      data.length !== Math.min(meta.page_size, Math.max(0, meta.total - skipped - records.length))) {
       throw new Error("Invalid or changed Loop pagination; no partial list returned");
     }
     total = meta.total;
@@ -112,7 +115,7 @@ async function readPages(ctx: ResourceContext, args: string[], workspace: string
       }
       records.push(row);
     }
-    if (records.length === total) return records;
+    if (skipped + records.length >= Math.min(total, end)) return records;
   }
 }
 
@@ -183,7 +186,7 @@ export const matchLoop: ResourceMatcher = segments => {
   }
   if (group === "expert-teams" && item === "members" && segments.length === 6) {
     return {
-      collection: true, schema: { operations: [list] },
+      collection: true, pageSize, schema: { operations: [list] },
       read: ctx => readPages(ctx, ["loop", "expert-team", "member", "list", id, ...scope], workspace, "expert_id"),
     };
   }
@@ -201,7 +204,7 @@ export const matchLoop: ResourceMatcher = segments => {
   const read = (ctx: ResourceContext) => readPages(ctx, ["loop", "task", command, "list", id, ...scope], workspace, idField);
   if (item === "children") {
     return {
-      collection: true, operation: "create", schema: { operations: [list, childGuide] }, read,
+      collection: true, pageSize, operation: "create", schema: { operations: [list, childGuide] }, read,
       async write(ctx, body) {
         checkFields(body, childGuide);
         const plan = await prepareLoopTaskCreate(workspace, { ...body, parent_task_id: id }, ctx.pin, ctx.binding, ctx.pin.identity, ctx.signal);
@@ -211,7 +214,7 @@ export const matchLoop: ResourceMatcher = segments => {
   }
   if (item === "labels") {
     return {
-      collection: true, operation: "create", schema: { operations: [list, attachGuide] }, read,
+      collection: true, pageSize, operation: "create", schema: { operations: [list, attachGuide] }, read,
       async write(ctx, body) {
         checkFields(body, attachGuide);
         checkUuid(body.label_id, "label_id");
@@ -219,5 +222,5 @@ export const matchLoop: ResourceMatcher = segments => {
       },
     };
   }
-  return { collection: true, schema: { operations: [list] }, read };
+  return { collection: true, pageSize, schema: { operations: [list] }, read };
 };

@@ -20,6 +20,8 @@ export interface SearchOctoCandidatesOptions {
   readonly profile?: string;
   readonly binding: LoopCredentialPinBinding;
   readonly signal?: AbortSignal;
+  readonly maxCandidates?: number;
+  readonly onPage?: (page: SearchOctoCandidatesResult) => Promise<void>;
 }
 
 export interface OctoSearchCandidate {
@@ -272,8 +274,7 @@ class SearchCredentialCleanupError extends Error {
 
 
 function isIdentityFailure(error: unknown): boolean {
-  return error instanceof SearchCredentialCleanupError ||
-    error instanceof LoopCredentialPinConfirmedResponseError ||
+  return error instanceof LoopCredentialPinConfirmedResponseError ||
     (error instanceof OctoCliError && (error.name === "CredentialSnapshotError" || error.errorType === "CredentialSnapshotError"));
 }
 function assertTaskModeAllowsSearch(kind: SearchOctoCandidatesOptions["kind"]): void {
@@ -286,29 +287,15 @@ function assertTaskModeAllowsSearch(kind: SearchOctoCandidatesOptions["kind"]): 
   );
 }
 
-
-function addCandidate(
-  item: unknown,
-  convert: (value: unknown) => OctoSearchCandidate,
-  candidates: Map<string, OctoSearchCandidate>,
-  warnings: Set<string>,
-  context: string,
-): void {
-  try {
-    const candidate = convert(item);
-    if (!candidates.has(candidate.uri)) candidates.set(candidate.uri, candidate);
-  } catch (error) {
-    warnings.add(`${context}: one candidate was omitted because its resource identity or scope was invalid (${responseErrorKind(error)}).`);
-  }
-}
-
-
 function ensureCompleteSearchWarning(kind: SearchOctoCandidatesOptions["kind"]): string {
   const domain = kind === "loop" ? "Loop task" : kind === "docs" ? "Docs" : kind === "im" ? "IM" : "Drive";
   return `${domain} search returns indexed server-side candidates, not a complete scan; matching resources may be omitted.`;
 }
 
 function validateOptions(options: SearchOctoCandidatesOptions): { terms: string[]; workspaceId?: string; spaceId?: string } {
+  if (options.maxCandidates !== undefined && (!Number.isSafeInteger(options.maxCandidates) || options.maxCandidates < 1)) {
+    throw new Error("Octo search maxCandidates must be a positive safe integer.");
+  }
   if (!Array.isArray(options.terms)) throw new Error("Octo search terms must be an array of strings.");
   const terms: string[] = [];
   const seenTerms = new Set<string>();
@@ -355,6 +342,7 @@ async function runPage(
   binding: LoopCredentialPinBinding,
   signal?: AbortSignal,
 ): Promise<OctoCliEnvelope> {
+  throwIfAborted(signal);
   const result = await runLoopCliWithCredentialPin(args, undefined, pin, binding, signal);
   if (result.cleanupFailed) throw new SearchCredentialCleanupError();
   await assertLoopCredentialPinCurrent(pin, binding, signal);
@@ -366,7 +354,10 @@ async function handlePageFailure(
   signal: AbortSignal | undefined,
   assertCurrent: (signal?: AbortSignal) => Promise<void>,
 ): Promise<void> {
-  throwIfAborted(signal);
+  if (error instanceof SearchCredentialCleanupError) throw error;
+  if (error instanceof Error && error.message.includes("Temporary credential snapshot cleanup also failed:")) {
+    throw new SearchCredentialCleanupError();
+  }
   if (error instanceof OctoCliError && (
     ["auth_error", "permission", "credential_mode_restricted"].includes(error.errorType?.toLowerCase() ?? "") ||
     error.message.includes("OCTO_CREDENTIAL_MODE=task only allows Loop commands")
@@ -374,6 +365,7 @@ async function handlePageFailure(
   if (isIdentityFailure(error)) {
     throw new Error("The Octo identity, gateway, or credential snapshot changed during search; results were withheld.");
   }
+  throwIfAborted(signal);
   await assertCurrent(signal);
 }
 
@@ -407,21 +399,18 @@ function driveArgs(term: string, spaceId: string | undefined, page: number): str
 
 // Search supports only all/space. Breadcrumbs are names, not IDs, and indexed
 // parent IDs can be stale. Intersect hits with live, verified directory edges.
-async function restrictToDriveFolder(
+async function* browseDriveFolder(
   spaceId: string,
   folderId: string,
-  candidates: Map<string, OctoSearchCandidate>,
+  verified: Set<string>,
   warnings: Set<string>,
   options: SearchOctoCandidatesOptions,
   pin: LoopCredentialPin,
   assertCurrent: SearchOctoCandidatesResult["assertCurrent"],
-): Promise<void> {
-  if (!candidates.size) return;
+): AsyncGenerator<void> {
   const folders = new Set([folderId]);
-  const verified = new Set<string>();
   const invalid = "Drive browse returned invalid directory entries; coverage is incomplete.";
   for (const parentId of folders) {
-    if (verified.size === candidates.size) break;
     let envelope: OctoCliEnvelope;
     try {
       envelope = await runPage(
@@ -453,15 +442,12 @@ async function restrictToDriveFolder(
         warnings.add(invalid);
         continue;
       }
-      const uri = scopedUri(`octo://drive/files/${entry.id}`, options.profile);
-      if (candidates.has(uri)) verified.add(uri);
+      verified.add(scopedUri(`octo://drive/files/${entry.id}`, options.profile));
       if (entry.type !== "folder") continue;
       if (folders.size < MAX_FOLDER_BROWSES) folders.add(entry.id);
       else warnings.add(`Drive browse reached the ${MAX_FOLDER_BROWSES}-folder limit; coverage is incomplete.`);
     }
-  }
-  for (const uri of candidates.keys()) {
-    if (!verified.has(uri)) candidates.delete(uri);
+    yield;
   }
 }
 
@@ -489,18 +475,75 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
     if (pin.identity.bot_kind === "app_bot") throw new Error("App Bot credentials cannot search IM; use a User Bot or user API key.");
     if (pin.identity.bot_kind === "user_key") warnings.add("user_key 仅可搜索；只能读取索引预览，非完整消息原文，覆盖不完整。");
   }
+  const around = async (message: ImSearchMessage): Promise<string> => {
+    const uri = imMessageUri(message.channel, message.messageId, options.profile);
+    if (candidates.get(uri)?.im !== message) throw new Error("IM context requires a candidate from this search");
+    const args = ["message", "search", "around", ...imChannelArgs(message.channel), `--anchor-message-id=${message.messageId}`, "--page-size=3"];
+    const envelope = await runPage(args, pin, options.binding, options.signal);
+    return imContext(envelope.data, message);
+  };
+  const result = (rows: OctoSearchCandidate[]): SearchOctoCandidatesResult => ({
+    candidates: rows,
+    warnings: [...warnings],
+    assertCurrent,
+    ...(options.kind === "im" ? { around } : {}),
+  });
+  const canContinue = (): boolean => {
+    throwIfAborted(options.signal);
+    if (candidates.size !== options.maxCandidates) return true;
+    warnings.add(`${options.kind} search reached the ${options.maxCandidates}-candidate limit; coverage is incomplete.`);
+    return false;
+  };
+
+  // Resume one traversal across index pages, only until the next hit is verified.
+  const verified = options.folderId === undefined ? undefined : new Set<string>();
+  let folders = verified && browseDriveFolder(scope.spaceId!, options.folderId!, verified, warnings, options, pin, assertCurrent);
+  const acceptPage = async (
+    items: unknown[],
+    convert: (value: unknown) => OctoSearchCandidate,
+    context: string,
+  ): Promise<void> => {
+    const added: OctoSearchCandidate[] | undefined = options.onPage ? [] : undefined;
+    for (const item of items) {
+      if (!canContinue()) break;
+      if (options.kind === "im" && !options.channel && isRecord(item) && item.result_type === "file") continue;
+      let candidate: OctoSearchCandidate;
+      try {
+        candidate = convert(item);
+      } catch (error) {
+        warnings.add(`${context}: one candidate was omitted because its resource identity or scope was invalid (${responseErrorKind(error)}).`);
+        continue;
+      }
+      if (candidates.has(candidate.uri)) continue;
+      if (verified) {
+        while (folders && !verified.has(candidate.uri)) {
+          if ((await folders.next()).done) folders = undefined;
+        }
+        if (!verified.has(candidate.uri)) continue;
+      }
+      candidates.set(candidate.uri, candidate);
+      added?.push(candidate);
+    }
+    if (added?.length && options.onPage) {
+      throwIfAborted(options.signal);
+      await options.onPage(result(added));
+      throwIfAborted(options.signal);
+    }
+  };
+
   if (options.kind === "docs" || options.kind === "im") {
     const domain = options.kind === "im" ? "IM" : "Docs";
     const convert = options.kind === "im"
       ? (item: unknown) => imCandidate(item, options.channel, options.profile)
       : (item: unknown) => docsCandidate(item, options.profile);
-    for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
+    cursorTerms: for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
       const term = scope.terms[termIndex]!;
       let cursor: string | undefined;
       let returned = 0;
       let expectedTotal: number | undefined;
       const seenCursors = new Set<string>();
       for (let pageNumber = 1; pageNumber <= MAX_PAGES_PER_TERM; pageNumber++) {
+        if (!canContinue()) break cursorTerms;
         let page: SearchPage;
         try {
           const args = cursorArgs(options.kind, options.channel, term, cursor);
@@ -520,10 +563,7 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
           warnings.add(`${domain} search term ${termIndex + 1} reports truncated results at page ${pageNumber}; coverage is incomplete.`);
         }
         returned += page.items.length;
-        for (const item of page.items) {
-          if (options.kind === "im" && !options.channel && isRecord(item) && item.result_type === "file") continue;
-          addCandidate(item, convert, candidates, warnings, `${domain} search term ${termIndex + 1}`);
-        }
+        await acceptPage(page.items, convert, `${domain} search term ${termIndex + 1}`);
         if (page.cursor === undefined || options.kind === "im" && page.hasMore === false) {
           if (expectedTotal !== undefined && returned < expectedTotal) {
             warnings.add(`${domain} search term ${termIndex + 1} returned ${returned} of ${expectedTotal} declared candidates without a next cursor; coverage is incomplete.`);
@@ -547,12 +587,14 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
     }
   } else if (options.kind === "loop") {
     const workspaceId = scope.workspaceId!;
-    for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
+    const convert = (item: unknown) => loopCandidate(item, workspaceId, options.profile);
+    loopTerms: for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
       const term = scope.terms[termIndex]!;
       let returned = 0;
       let firstTotal: number | undefined;
       let firstPageSize: number | undefined;
       for (let pageNumber = 1; pageNumber <= MAX_PAGES_PER_TERM; pageNumber++) {
+        if (!canContinue()) break loopTerms;
         let page: SearchPage;
         try {
           const envelope = await runPage(loopArgs(term, workspaceId, pageNumber), pin, options.binding, options.signal);
@@ -580,9 +622,7 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
           warnings.add(`Loop search term ${termIndex + 1} reports truncated results at page ${pageNumber}; coverage is incomplete.`);
         }
         returned += page.items.length;
-        for (const item of page.items) {
-          addCandidate(item, (value) => loopCandidate(value, workspaceId, options.profile), candidates, warnings, `Loop search term ${termIndex + 1}`);
-        }
+        await acceptPage(page.items, convert, `Loop search term ${termIndex + 1}`);
         const pageCount = page.total === 0 ? 1 : Math.ceil(page.total / page.pageSize);
         if (pageNumber >= pageCount) {
           if (returned !== page.total) {
@@ -601,10 +641,12 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
     }
   } else {
     const spaceId = scope.spaceId;
-    for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
+    const convert = (item: unknown) => driveCandidate(item, options.profile, spaceId);
+    driveTerms: for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
       const term = scope.terms[termIndex]!;
       let returned = 0;
       for (let pageNumber = 0; pageNumber < MAX_PAGES_PER_TERM; pageNumber++) {
+        if (!canContinue()) break driveTerms;
         let page: SearchPage;
         try {
           const envelope = await runPage(driveArgs(term, spaceId, pageNumber), pin, options.binding, options.signal);
@@ -619,9 +661,7 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
         }
         if (page.truncated === true) warnings.add(`Drive search term ${termIndex + 1} reports truncated index results at page ${pageNumber}; coverage is incomplete.`);
         returned += page.items.length;
-        for (const item of page.items) {
-          addCandidate(item, (value) => driveCandidate(value, options.profile, spaceId), candidates, warnings, `Drive search term ${termIndex + 1}`);
-        }
+        await acceptPage(page.items, convert, `Drive search term ${termIndex + 1}`);
         const explicitMore = page.hasMore;
         const effectivePageSize = page.pageSize && page.pageSize > 0 ? page.pageSize : PAGE_SIZE;
         const totalHasMore = page.total !== undefined && returned < page.total;
@@ -642,25 +682,9 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
         }
       }
     }
-    if (options.folderId !== undefined) {
-      await restrictToDriveFolder(spaceId!, options.folderId, candidates, warnings, options, pin, assertCurrent);
-    }
   }
 
   throwIfAborted(options.signal);
   await assertCurrent(options.signal);
-  return {
-    candidates: [...candidates.values()],
-    warnings: [...warnings],
-    assertCurrent,
-    ...(options.kind === "im" ? {
-      around: async (message: ImSearchMessage) => {
-        const uri = imMessageUri(message.channel, message.messageId, options.profile);
-        if (candidates.get(uri)?.im !== message) throw new Error("IM context requires a candidate from this search");
-        const args = ["message", "search", "around", ...imChannelArgs(message.channel), `--anchor-message-id=${message.messageId}`, "--page-size=3"];
-        const envelope = await runPage(args, pin, options.binding, options.signal);
-        return imContext(envelope.data, message);
-      },
-    } : {}),
-  };
+  return result([...candidates.values()]);
 }

@@ -10,6 +10,31 @@ export interface ListQuery {
   order?: "asc" | "desc";
 }
 
+export interface PageWindow {
+  firstPage: number;
+  pageSize: number;
+  /** Exclusive end in the full, server-ordered collection. */
+  end: number;
+}
+
+export function listEnd(query?: ListQuery): number {
+  return query?.limit !== undefined && !query.sort ? (query.offset ?? 0) + query.limit : Infinity;
+}
+
+export function planPages(query: ListQuery | undefined, maxSize?: number): { pages?: PageWindow; query?: ListQuery } {
+  if (!maxSize || !query || query.sort || (!query.limit && !query.offset)) return { query };
+  const offset = query.offset ?? 0;
+  const limit = query.limit ?? maxSize;
+  let pageSize = Math.min(limit, maxSize);
+  // Prefer the smallest single page covering the window; otherwise use full pages.
+  while (pageSize < maxSize && offset % pageSize + limit > pageSize) pageSize++;
+  const firstPage = Math.floor(offset / pageSize) + 1;
+  return {
+    pages: { firstPage, pageSize, end: listEnd(query) },
+    query: firstPage === 1 ? query : { ...query, offset: offset % pageSize },
+  };
+}
+
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const LIST_KEYS = ["items", "entries", "spaces", "members", "data", "blobs", "docs", "files", "invites", "shares"];
 const TASK_VALUES = loopTaskGuide("create");

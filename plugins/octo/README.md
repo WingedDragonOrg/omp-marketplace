@@ -30,7 +30,7 @@ omp plugin install octo@winged-dragon-org
 
 ### 路径与操作
 
-从 `read octo://` 查看各域入口。列表支持 `?limit=20&offset=40&fields=task_id,title,status&sort=updated_at&order=desc`；任务另支持 `status`、`priority`、`assignee_id`、`label_ids`。先按服务端条件筛选，再在取回的集合上排序、分页、投影。写入回执提供 `operation`、`outcome`、`uri`、`links`。
+从 `read octo://` 查看各域入口。快速查看任务用 `.../tasks?limit=3&fields=task_id,title,status`，向后翻页加 `&offset=3`。任务还可按 `status`、`priority`、`assignee_id`、`label_ids` 在服务端筛选。未指定排序时，分页接口只读取所需页；加 `&sort=updated_at&order=desc` 做全局排序时先读完整列表，再截取和选取字段。写入回执提供 `operation`、`outcome`、`uri`、`links`。
 
 `read` 集合列出资源，`write` 可创建的集合新增一项（正文为 JSON），已有资源则先 `read` 实例再更新。集合路径末尾的 `/` 可省略。
 
@@ -78,7 +78,9 @@ omp plugin install octo@winged-dragon-org
 
 在线表格从 `octo://docs/<docId>/sheets` 选择工作表，读取 `.../sheets/default/ranges/A1:F20` 后向同一路径写 `{"cells":{"default!0:0":{"v":"示例"},"default!19:5":null}}`。键为工作表 ID 和绝对零基行列；`null` 删除指定单元格，未列出的单元格保持不变。
 
-`grep` 和 `find` 可搜索 `octo://docs/`、`octo://loop/workspaces/<workspaceId>`、`octo://drive/`、`octo://drive/spaces/<spaceId>`、`.../folders/<folderId>`，以及 `octo://im/` 或单个会话的消息集合。先通过服务端索引召回候选；文件夹搜索再核对候选是否在子树内，最多浏览 100 个目录。`grep` 正则需含可召回的必要文字；`find` 使用当前会话的 judge 判断相关性。索引可能遗漏结果，零命中不代表资源不存在；截断和覆盖不完整会在结果中报告。
+`grep` 和 `find` 可搜索 `octo://docs/`、`octo://loop/workspaces/<workspaceId>`、`octo://drive/`、`octo://drive/spaces/<spaceId>`、`.../folders/<folderId>`，以及 `octo://im/` 或单个会话的消息集合。先通过服务端索引召回候选；文件夹搜索再核对候选是否在子树内，最多浏览 100 个目录。
+
+`grep` 正则需含必要文字。查多个任务时可用 `OCTO-(1859|1885)`，按 `OCTO-1859`、`OCTO-1885` 分别查询，再对读取的内容执行原正则。`find` 使用当前会话的 judge 判断相关性。每次集合搜索最多处理 100 个去重候选。`grep` 限时 30 秒，`find` 限时 20 秒；超时返回已核实的命中和进度，并标明覆盖不完整。索引可能遗漏结果，零命中不代表资源不存在。
 
 单篇文档可用 `find` 对正文进行语义判断，也可直接使用 `grep`；长文档分段判断，读取或判断不完整时会报告覆盖情况。Loop 评论可直接使用 `grep`。`glob octo://docs/*` 列出可读取的普通文档和 HTML 文档；也可用 `octo://docs/*?profile=<name>` 指定身份。表格和白板不包含在 glob 结果中。
 

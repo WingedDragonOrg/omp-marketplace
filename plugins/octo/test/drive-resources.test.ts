@@ -105,6 +105,8 @@ test("real CLI scopes shares, follows mounted histories and transfers a pinned b
         copy: await route("copies").write(ctx, { parent_id: "${id}", name: "--help" }),
         folder: await put({ type: "folder", name: "--dry-run" }),
         docs: await route("versions", "2").read(ctx),
+        prefix: await route("versions", "2").read({ ...ctx, query: { limit: 1 } }),
+        sorted: await route("versions", "2").read({ ...ctx, query: { sort: "docVersionSeq", limit: 1 } }),
         html: await route("versions", "3").read(ctx),
         blob: await route("versions").read(ctx).catch(e => e.message),
         upload: await put({ type: "upload", path: "source.bin", name: "--help" }),
@@ -121,6 +123,9 @@ test("real CLI scopes shares, follows mounted histories and transfers a pinned b
     expect(result.link.share_url).toContain("/drive/s/current");
     expect(result.copy.id).toBe("10");
     expect(result.docs).toEqual([{ docVersionSeq: 9 }, { docVersionSeq: 8 }]);
+    expect(result.prefix).toEqual([{ docVersionSeq: 9 }]);
+    expect(result.sorted).toEqual(result.docs);
+    expect(seen.filter(request => request === "GET /v1/bot/docs/ref-2/versions")).toHaveLength(5);
     expect(result.html).toEqual([{ n: 5 }]);
     expect(result.blob).toMatch(/blob.*version/i);
     expect(JSON.parse(posts.get("/v1/bot/drive/shares")!)).toMatchObject({ permission: "view", expires_in_seconds: 600 });

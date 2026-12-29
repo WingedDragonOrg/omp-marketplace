@@ -1,5 +1,6 @@
 import { isRecord, OctoCliError } from "./backend.ts";
 import { imChannel, imMessageUri, validImId, validMessageId, type ImChannel } from "./im-channels.ts";
+import { planPages } from "./resource-query.ts";
 import { request, scopedPath, type ResourceContext, type ResourceMatcher, type ResourceRoute } from "./resource.ts";
 
 type Row = Record<string, unknown>;
@@ -54,13 +55,14 @@ function threadInfo(item: unknown, group: string, selected?: string, short?: str
 async function threads(ctx: ResourceContext, group: string) {
   const items = [];
   const selected = ctx.pin.profile;
-  const target = ctx.query?.limit && !ctx.query.sort ? (ctx.query.offset ?? 0) + ctx.query.limit : Infinity;
-  for (let page = 1; ; page++) {
-    const { data } = await request(ctx, ["thread", "list", group, "--page-index", String(page), "--page-size", "100"]);
+  const { firstPage = 1, pageSize = 100, end = Infinity } = ctx.pages ?? {};
+  const skipped = (firstPage - 1) * pageSize;
+  for (let page = firstPage; ; page++) {
+    const { data } = await request(ctx, ["thread", "list", group, "--page-index", String(page), "--page-size", String(pageSize)]);
     if (!isRecord(data) || typeof data.count !== "number") throw new Error("Expected paged IM thread list");
     const batch = rows(data.list);
     for (const item of batch) items.push(threadInfo(item, group, selected));
-    if (items.length >= data.count || items.length >= target) return items;
+    if (skipped + items.length >= Math.min(data.count, end)) return items;
     if (!batch.length) throw new Error("Incomplete IM thread list");
   }
 }
@@ -230,7 +232,7 @@ export const matchIm: ResourceMatcher = segments => {
     if (!isRecord(data) || data.group_no !== id) throw new Error("Unexpected IM group");
     return { ...data, uri: ctx.path, links: groupLinks(ctx.path) };
   } };
-  if (segments.length === 4 && resource === "threads") return collection(ctx => threads(ctx, id));
+  if (segments.length === 4 && resource === "threads") return { ...collection(ctx => threads(ctx, id)), pageSize: 100 };
   if (resource === "members") {
     if (segments.length === 4) return collection(ctx => members(ctx, id));
     if (segments.length === 5 && validImId(child)) return { schema: { operations: [get] }, read: ctx => members(ctx, id, child) };
@@ -238,6 +240,7 @@ export const matchIm: ResourceMatcher = segments => {
 };
 
 export async function imGlob(ctx: ResourceContext & { route: ResourceRoute }, limit: number) {
-  const items = rows(await ctx.route.read!({ ...ctx, query: { taskArgs: [], fields: ["uri"], limit: limit + 1 } }));
+  const plan = planPages({ taskArgs: [], fields: ["uri"], limit: limit + 1 }, ctx.route.pageSize);
+  const items = rows(await ctx.route.read!({ ...ctx, ...plan }));
   return { files: items.slice(0, limit).map(item => String(item.uri)), truncated: items.length > limit };
 }

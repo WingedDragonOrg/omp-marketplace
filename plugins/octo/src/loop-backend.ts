@@ -13,6 +13,7 @@ import {
   type OctoCliEnvelope,
   type OctoCliEnvironment,
 } from "./backend.ts";
+import type { PageWindow } from "./resource-query.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -824,7 +825,7 @@ export async function assertLoopCredentialPinCurrent(
       `${errorText(error)}; the pinned request was not started.`,
       "rejected",
       undefined,
-      "CredentialSnapshotError",
+      signal?.aborted && error === signal.reason ? "AbortError" : "CredentialSnapshotError",
     );
   }
 }
@@ -951,34 +952,40 @@ interface LoopPageOptions {
   readonly profile?: string;
   readonly totalCap?: number;
   readonly untilShortPage?: boolean;
+  readonly pages?: PageWindow;
+  readonly pageSize?: number;
+  readonly done?: (seen: ReadonlySet<string>) => boolean;
 }
 
 async function readAllPages<T>(
-  command: (page: number) => string[],
+  command: (page: number, size: number) => string[],
   parse: (value: unknown) => T,
   keyOf: (value: T) => string,
   signal?: AbortSignal,
-  { snapshot, profile, totalCap, untilShortPage }: LoopPageOptions = {},
+  { snapshot, profile, totalCap, untilShortPage, pages, pageSize = PAGE_SIZE, done }: LoopPageOptions = {},
 ): Promise<LoopRead<readonly T[]>> {
   const credentials = snapshot ?? await captureCredentialSnapshot(profile, signal);
   const values: T[] = [];
   const seen = new Set<string>();
   let identity: LoopIdentity | undefined;
   let finalPagination: LoopPagination | undefined;
-  for (let page = 1; ; page += 1) {
-    const { envelope, identity: pageIdentity } = await runLoopCli(command(page), undefined, signal, credentials);
+  const { firstPage = 1, pageSize: requestedSize = pageSize, end = Infinity } = pages ?? {};
+  const skipped = (firstPage - 1) * requestedSize;
+  for (let page = firstPage; ; page += 1) {
+    const size = finalPagination?.page_size ?? requestedSize;
+    const { envelope, identity: pageIdentity } = await runLoopCli(command(page, requestedSize), undefined, signal, credentials);
     if (!Array.isArray(envelope.data)) throw new Error("octo-cli returned invalid Loop page data");
     if (untilShortPage) {
-      if (envelope.data.length > PAGE_SIZE) throw new Error("octo-cli returned an oversized Loop page");
+      if (envelope.data.length > size) throw new Error("octo-cli returned an oversized Loop page");
     } else {
       const pagination = requirePagination(envelope._pagination, page);
       if (
-        finalPagination &&
-        (pagination.page_size !== finalPagination.page_size || pagination.total !== finalPagination.total)
+        (page > 1 && pagination.page_size !== size) ||
+        (finalPagination && pagination.total !== finalPagination.total)
       ) {
         throw new Error("Octo Loop pagination changed while reading; no complete list can be confirmed.");
       }
-      const expectedPageLength = Math.min(pagination.page_size, pagination.total - values.length);
+      const expectedPageLength = Math.min(pagination.page_size, Math.max(0, pagination.total - skipped - values.length));
       if (envelope.data.length !== expectedPageLength) {
         throw new Error(
           `octo-cli returned ${envelope.data.length} records for Loop page ${page}; expected ${expectedPageLength}, so a complete list cannot be confirmed.`,
@@ -1002,7 +1009,9 @@ async function readAllPages<T>(
       seen.add(key);
       values.push(value);
     }
-    if (finalPagination ? values.length === finalPagination.total : envelope.data.length < PAGE_SIZE) break;
+    const position = skipped + values.length;
+    if (finalPagination ? position >= finalPagination.total : envelope.data.length < size) break;
+    if (position >= end || done?.(seen)) break;
   }
   return {
     data: deepFreeze(values),
@@ -1046,13 +1055,13 @@ function parseComment(value: unknown, taskId: string): LoopComment {
   return deepFreeze(comment) as LoopComment;
 }
 
-export async function listHtmlDocuments(signal?: AbortSignal, profile?: string) {
+export async function listHtmlDocuments(signal?: AbortSignal, profile?: string, pages?: PageWindow) {
   const result = await readAllPages(
-    page => ["html", "list", "--page", String(page), "--page-size", "100"],
+    (page, size) => ["html", "list", "--page", String(page), "--page-size", String(size)],
     item => requireRecord(item, "HTML document"),
     item => requireIdentifier(item.slug, "HTML document reference"),
     signal,
-    { profile },
+    { profile, pages, pageSize: 100 },
   );
   return result.data;
 }
@@ -1060,13 +1069,14 @@ export async function listHtmlDocuments(signal?: AbortSignal, profile?: string) 
 export async function readLoopWorkspaces(
   signal?: AbortSignal,
   profile?: string,
+  pages?: PageWindow,
 ): Promise<LoopRead<readonly Readonly<JsonRecord>[]>> {
   return readAllPages(
-    (page) => ["loop", "workspace", "list", "--page", String(page), "--page-size", String(PAGE_SIZE)],
+    (page, size) => ["loop", "workspace", "list", "--page", String(page), "--page-size", String(size)],
     parseWorkspace,
     (workspace) => requireUuid(workspace.workspace_id, "workspace_id"),
     signal,
-    { profile },
+    { profile, pages },
   );
 }
 
@@ -1085,14 +1095,15 @@ export async function readLoopCollection(
   collection: typeof LOOP_COLLECTIONS[number],
   signal?: AbortSignal,
   profile?: string,
+  pages?: PageWindow,
 ): Promise<LoopRead<readonly Readonly<JsonRecord>[]>> {
   const workspace = requireUuid(workspaceId, "workspace_id");
   const command = collectionCommands[collection];
   const idField = `${command[0].replace("-", "_")}_id`;
   return readAllPages(
-    (page) => [
+    (page, size) => [
       "loop", ...command, "list", "--workspace-id", workspace,
-      "--page", String(page), "--page-size", String(PAGE_SIZE),
+      "--page", String(page), "--page-size", String(size),
     ],
     (value) => {
       const record = requireRecord(value, `Loop ${collection} record`);
@@ -1106,7 +1117,7 @@ export async function readLoopCollection(
       : requireUuid(record[idField] ?? record.id, idField),
     signal,
     // Fleet forwards Project members as a bare array without X-Total-Count.
-    { profile, untilShortPage: collection === "members" },
+    { profile, pages, untilShortPage: collection === "members" },
   );
 }
 
@@ -1115,18 +1126,19 @@ export async function readLoopTasks(
   signal?: AbortSignal,
   profile?: string,
   filters: readonly string[] = [],
+  pages?: PageWindow,
 ): Promise<LoopRead<readonly Readonly<JsonRecord>[]>> {
   const selectedWorkspaceId = requireUuid(workspaceId, "workspace_id");
   return readAllPages(
-    (page) => [
+    (page, size) => [
       "loop", "task", "list", "--workspace-id", selectedWorkspaceId,
       ...filters,
-      "--page", String(page), "--page-size", String(PAGE_SIZE),
+      "--page", String(page), "--page-size", String(size),
     ],
     (value) => parseTask(value, selectedWorkspaceId),
     (task) => requireUuid(task.task_id, "task_id"),
     signal,
-    { profile },
+    { profile, pages },
   );
 }
 
@@ -1152,24 +1164,43 @@ export async function readLoopTask(
     gateway: result.gateway,
   };
 }
+
+interface ReplyWindow {
+  readonly parentId: string;
+  readonly end: number;
+}
+
 async function readLoopCommentsWithSnapshot(
   workspaceId: string,
   taskId: string,
   signal?: AbortSignal,
   snapshot?: LoopCredentialSnapshot,
   profile?: string,
+  pages?: PageWindow,
+  replies?: ReplyWindow,
 ): Promise<LoopRead<readonly LoopComment[]>> {
   const selectedWorkspaceId = requireUuid(workspaceId, "workspace_id");
   const selectedTaskId = requireUuid(taskId, "task_id");
+  const parent = replies?.parentId.toLowerCase();
+  let replyCount = 0;
   return readAllPages(
-    (page) => [
+    (page, size) => [
       "loop", "task", "comment", "list", selectedTaskId, "--workspace-id", selectedWorkspaceId,
-      "--page", String(page), "--page-size", String(PAGE_SIZE),
+      "--page", String(page), "--page-size", String(size),
     ],
-    (value) => parseComment(value, selectedTaskId),
+    (value) => {
+      const comment = parseComment(value, selectedTaskId);
+      if (parent && comment.parent_id?.toLowerCase() === parent) replyCount++;
+      return comment;
+    },
     (comment) => requireUuid(comment.comment_id, "comment_id"),
     signal,
-    { totalCap: MAX_COMMENT_RECORDS, snapshot, profile },
+    {
+      totalCap: MAX_COMMENT_RECORDS, snapshot, profile,
+      // Replies can precede the parent, and raw comment offsets do not count direct replies.
+      pages: replies ? undefined : pages,
+      done: replies && parent ? seen => replyCount >= replies.end && seen.has(parent) : undefined,
+    },
   );
 }
 
@@ -1178,8 +1209,10 @@ export function readLoopComments(
   taskId: string,
   signal?: AbortSignal,
   profile?: string,
+  pages?: PageWindow,
+  replies?: ReplyWindow,
 ): Promise<LoopRead<readonly LoopComment[]>> {
-  return readLoopCommentsWithSnapshot(workspaceId, taskId, signal, undefined, profile);
+  return readLoopCommentsWithSnapshot(workspaceId, taskId, signal, undefined, profile, pages, replies);
 }
 
 async function readLoopCommentWithSnapshot(

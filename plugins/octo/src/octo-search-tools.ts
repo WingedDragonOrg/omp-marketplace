@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { NoulQuestion } from "@oh-my-pi/pi-ai";
+import type { Judge, NoulQuestion } from "@oh-my-pi/pi-ai";
 import { GrepOutputMode, grep as nativeGrep } from "@oh-my-pi/pi-natives";
 import { expandDelimitedPathEntries } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import {
@@ -13,13 +13,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/judgment";
 import { DEFAULT_MAX_COLUMN, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
-import { isRecord } from "./backend.ts";
+import { isRecord, OctoCliError } from "./backend.ts";
 import { imChannel, imMessageUri, validMessageId, type ImChannel } from "./im-channels.ts";
 import {
   isDriveParentId,
   searchOctoCandidates,
   type OctoSearchCandidate,
   type SearchOctoCandidatesOptions,
+  type SearchOctoCandidatesResult,
 } from "./octo-search-backend.ts";
 import {
   assertLoopCredentialPinCurrent,
@@ -33,10 +34,11 @@ type SearchToolKind = "grep" | "find";
 const SEARCH_TIMEOUT_MS = 20_000;
 const GREP_TIMEOUT_MS = 30_000;
 const MAX_CANDIDATES = 100;
+const READ_CONCURRENCY = 4;
 const GREP_FILE_LIMIT = 20;
 const GREP_MATCHES_PER_FILE = 20;
 const FIND_BODY_LIMIT = 4_000;
-const FIND_BATCH_SIZE = 4;
+const FIND_BATCH_SIZE = READ_CONCURRENCY;
 const FIND_THRESHOLD = 0.5;
 
 export type SearchScope = {
@@ -82,7 +84,8 @@ export type SearchDependencies = {
     imMessageSeq?: number,
   ) => Promise<unknown>;
   searchCandidates?: typeof searchOctoCandidates;
-  createFindJudge?: (session: ToolSession) => Pick<ReturnType<typeof resolveJudge>, "judge">;
+  timeoutSignal?: (milliseconds: number) => AbortSignal;
+  createFindJudge?: (session: ToolSession) => Pick<Judge, "judge">;
   pinDocumentSearch?: (profile: string | undefined, operation: OctoSearchOperation, signal: AbortSignal) => Promise<(signal?: AbortSignal) => Promise<void>>;
 };
 
@@ -377,6 +380,7 @@ async function bindCandidateUris(
       throw new OctoSearchIdentityError(`Octo resource '${key}' was already bound to a different session identity; refusing to replace it`);
     }
     await previous.assertCurrent(signal);
+    signal.throwIfAborted();
     await assertCurrent(signal);
   }
   const assertPinnedCurrent = async (currentSignal?: AbortSignal): Promise<void> => {
@@ -781,6 +785,7 @@ async function grepSegments(
   caseSensitive: boolean,
   segments: TextSegment[],
   scratch: string,
+  candidateIndex: number,
   signal: AbortSignal,
 ): Promise<{ rows: MatchRow[]; incomplete: boolean; boundaryLimited: boolean }> {
   const rows: MatchRow[] = [];
@@ -792,8 +797,9 @@ async function grepSegments(
   for (let index = 0; index < segments.length; index++) {
     if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Octo grep was cancelled");
     const segment = segments[index]!;
-    const file = path.join(scratch, `body-${index}.txt`);
+    const file = path.join(scratch, `body-${candidateIndex}-${index}.txt`);
     await writeFile(file, segment.text, { encoding: "utf8", signal });
+    signal.throwIfAborted();
     const matches = await nativeGrep({
       pattern,
       path: file,
@@ -1043,11 +1049,37 @@ function literalTermsForBranch(source: string): { terms: string[]; covered: bool
   return { terms, covered };
 }
 
+// Only expand a literal numeric suffix. Never combine independent regex groups.
+function numberedTerms(branch: string, depth = 0): string[] | undefined {
+  if (depth > GREP_MAX_GROUP_DEPTH) return;
+  const source = branch.replace(/^(?:\^|\\[Ab])+|(?:\$|\\[zb])+$/g, "");
+  const match = /^([\p{L}][\p{L}\p{N}_]*)(?:\\?-)(?:(\d+)|\((?:\?:)?(\d+(?:\|\d+)*)\))$/u.exec(source);
+  if (match) {
+    const suffixes = (match[2] ?? match[3]!).split("|");
+    if (suffixes.length <= MAX_CANDIDATES) return suffixes.map(number => `${match[1]}-${number}`);
+    return;
+  }
+  if (!source.startsWith("(") || findGroupEnd(source, 0) !== source.length - 1) return;
+  const inner = source.slice(source.startsWith("(?:") ? 3 : 1, -1);
+  const terms: string[] = [];
+  for (const part of splitAlternatives(inner)) {
+    const nested = numberedTerms(part, depth + 1);
+    if (!nested) return;
+    terms.push(...nested);
+  }
+  return terms;
+}
+
 /** Extract candidate-recall literals; reject a regex branch with no guaranteed literal. */
 export function extractRequiredSearchTerms(pattern: string): string[] {
   if (typeof pattern !== "string" || pattern.trim().length === 0) throw new Error("Pattern must not be empty");
   const terms: string[] = [];
   for (const branch of splitAlternatives(pattern)) {
+    const identifiers = numberedTerms(branch);
+    if (identifiers) {
+      terms.push(...identifiers);
+      continue;
+    }
     const branchResult = literalTermsForBranch(branch);
     if (!branchResult.covered) {
       throw new Error("Octo grep requires a regex with a necessary literal keyword; this pattern cannot be safely indexed");
@@ -1074,19 +1106,86 @@ function makeFindJudge(session: ToolSession) {
   });
 }
 
-function readOperationSignal(operation: OctoSearchOperation, timeoutMs: number): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return AbortSignal.any([operation.signal, timeout]);
+function isInterrupted(error: unknown, signal?: AbortSignal): boolean {
+  if (!signal?.aborted) return false;
+  if (error === signal.reason) return true;
+  // A CLI abort can carry a second, independent snapshot cleanup failure.
+  if (error instanceof OctoCliError && error.message.includes("Temporary credential snapshot cleanup also failed:")) return false;
+  return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
 async function assertSearchCurrent(
   backend: { assertCurrent: (signal?: AbortSignal) => Promise<void> },
   operation: OctoSearchOperation,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<void> {
-  const activeSignal = signal?.aborted ? undefined : signal;
-  await backend.assertCurrent(activeSignal);
-  await operation.assertCurrent(activeSignal);
+  signal.throwIfAborted();
+  await backend.assertCurrent(signal);
+  signal.throwIfAborted();
+  await operation.assertCurrent(signal);
+  signal.throwIfAborted();
+}
+
+/** Drain each batch before advancing the index or releasing the operation's credential pin. */
+async function consumeCandidates<T>(
+  deps: SearchDependencies,
+  scope: SearchScope,
+  terms: string[],
+  operation: OctoSearchOperation,
+  signal: AbortSignal,
+  visit: (candidate: OctoSearchCandidate, index: number, backend: SearchOctoCandidatesResult) => Promise<T | undefined>,
+  commit: (batch: T[], backend: SearchOctoCandidatesResult) => Promise<void>,
+) {
+  let current: SearchOctoCandidatesResult | undefined;
+  let count = 0;
+  let processed = 0;
+  const warnings = new Set<string>();
+  async function consume(page: SearchOctoCandidatesResult, offset = 0) {
+    current = page;
+    const base = count;
+    count += page.candidates.length - offset;
+    for (const warning of page.warnings) warnings.add(warning);
+    const visitAt = async (index: number) => {
+      signal.throwIfAborted();
+      const candidate = candidateForScope(page.candidates[offset + index - base]!, scope);
+      return visit(candidate, index, page);
+    };
+    const end = Math.min(count, MAX_CANDIDATES);
+    for (let start = base; start < end; start += READ_CONCURRENCY) {
+      signal.throwIfAborted();
+      const work = [];
+      for (let index = start; index < Math.min(end, start + READ_CONCURRENCY); index++) {
+        work.push(visitAt(index));
+      }
+      const batch: T[] = [];
+      for (const outcome of await Promise.allSettled(work)) {
+        if (outcome.status === "rejected") {
+          if (!isInterrupted(outcome.reason, signal)) throw outcome.reason;
+          continue;
+        }
+        processed++;
+        if (outcome.value !== undefined) batch.push(outcome.value);
+      }
+      if (batch.length) await commit(batch, page);
+      signal.throwIfAborted();
+    }
+  }
+  try {
+    signal.throwIfAborted();
+    const search = await (deps.searchCandidates ?? searchOctoCandidates)({
+      ...scope, terms, binding: operation.binding, signal, maxCandidates: MAX_CANDIDATES,
+      onPage: page => consume(page),
+    });
+    await consume(search, count);
+    await assertSearchCurrent(search, operation, signal);
+  } catch (error) {
+    if (operation.signal.aborted || !isInterrupted(error, signal)) throw error;
+    // A deadline can interrupt recall after earlier pages have already yielded evidence.
+    // Revalidate those pins without the expired deadline before returning any of it.
+    if (current) await assertSearchCurrent(current, operation, operation.signal);
+    else await operation.assertCurrent(operation.signal);
+  }
+  return { count, processed, timedOut: signal.aborted, warnings: [...warnings], current };
 }
 const GREP_SYNTAX_ESCAPES = new Set("dDsSwWbBnrt");
 const GREP_SYNTAX_META = new Set("^$\\.*+?()[]{}|/");
@@ -1216,6 +1315,7 @@ async function readCandidate(
   operation: OctoSearchOperation,
   imMessageSeq?: number,
 ): Promise<unknown> {
+  signal.throwIfAborted();
   if (typeof deps.readCandidate !== "function") {
     throw new Error("The host-authorized native read path is unavailable; refusing to read an Octo candidate directly");
   }
@@ -1346,23 +1446,7 @@ async function runFind(
     return result("`grep_keywords` must be an array of strings", { query, coverage: "none", candidates: 0 }, true);
   }
   const terms = searchTerms(query, params.grep_keywords as string[]);
-  const search = await (deps.searchCandidates ?? searchOctoCandidates)({
-    kind: scope.kind,
-    terms,
-    ...(scope.channel ? { channel: scope.channel } : {}),
-    ...(scope.workspaceId !== undefined ? { workspaceId: scope.workspaceId } : {}),
-    ...(scope.spaceId !== undefined ? { spaceId: scope.spaceId } : {}),
-    ...(scope.folderId !== undefined ? { folderId: scope.folderId } : {}),
-    ...(scope.profile !== undefined ? { profile: scope.profile } : {}),
-    binding: operation.binding,
-    signal,
-  });
-  const backend = {
-    ...search,
-    candidates: search.candidates.map(candidate => candidateForScope(candidate, scope)),
-  };
-  await assertSearchCurrent(backend, operation, signal);
-  const warnings = ["服务端索引仅召回候选，并非全量目录语义搜索；零命中不代表整个集合不存在相关内容。", ...backend.warnings];
+  const warnings = ["服务端索引仅召回候选，并非全量目录语义搜索；零命中不代表整个集合不存在相关内容。"];
   let candidatesRead = 0;
   let metadataRead = 0;
   let metadataEvidenceCount = 0;
@@ -1370,10 +1454,6 @@ async function runFind(
   let unanswered = 0;
   let readFailures = 0;
   let matched = 0;
-  let timedOut = false;
-  let processedCandidates = 0;
-  const eligible = backend.candidates.slice(0, MAX_CANDIDATES);
-  if (backend.candidates.length > eligible.length) warnings.push(`处理上限：${eligible.length}/${backend.candidates.length} 个索引候选，未读取部分保持未判断。`);
   type FindJudgeInput = {
     candidate: OctoSearchCandidate;
     text: string;
@@ -1381,21 +1461,20 @@ async function runFind(
     truncated: boolean;
     evidenceSource: "body" | "drive-node-metadata" | "im-preview";
   };
-  const judgeInputs: FindJudgeInput[] = [];
-  for (let index = 0; index < eligible.length; index++) {
-    if (signal.aborted) { timedOut ||= !operation.signal.aborted; break; }
-    const candidate = eligible[index]!;
-    processedCandidates++;
+  const hits: Array<FindJudgeInput & { score: number }> = [];
+  let judge: Pick<Judge, "judge"> | undefined;
+  let nextKey = 0;
+  const backend = await consumeCandidates<FindJudgeInput>(deps, scope, terms, operation, signal, async (candidate, index, backend) => {
     if (!candidateMatchesScope(candidate, scope)) {
       readFailures++;
       warnings.push("搜索索引返回了范围外或无法规范化的 URI；该候选已拒绝读取。");
-      continue;
+      return;
     }
     const readPath = candidateReadPath(candidate, scope);
     if (!readPath) {
       readFailures++;
       warnings.push(`候选 '${candidate.uri}' 没有可读取正文或节点元数据；索引片段未用于语义判断。`);
-      continue;
+      return;
     }
     await assertSearchCurrent(backend, operation, signal);
     await bindCandidateUris(deps.manager, deps.session, operation.binding.generation, scope.profile, candidate, backend.assertCurrent, signal);
@@ -1405,26 +1484,16 @@ async function runFind(
     try {
       read = await readCandidate(deps, readPath, toolCallId, index, signal, operation, candidate.im?.messageSeq);
     } catch (error) {
-      if (error instanceof OctoSearchIdentityError) throw error;
-      if (signal.aborted) {
-        readFailures++;
-        timedOut ||= !operation.signal.aborted;
-        break;
-      }
+      if (signal.aborted || error instanceof OctoSearchIdentityError) throw error;
       if (scope.kind === "drive" && !metadataOnly && isUnrenderableDriveContentFailure(error)) {
         contentFailure = error;
       } else {
         readFailures++;
         warnings.push(`读取候选 '${candidate.uri}' 失败：${errorMessage(error)}`);
-        continue;
+        return;
       }
     }
     await assertSearchCurrent(backend, operation, signal);
-    if (signal.aborted) {
-      readFailures++;
-      timedOut ||= !operation.signal.aborted;
-      break;
-    }
     if (metadataOnly) {
       const evidence = driveMetadataEvidence(read, candidate, scope);
       if (!evidence) {
@@ -1433,12 +1502,11 @@ async function runFind(
         warnings.push(detail
           ? `候选 '${candidate.uri}' 的 Drive 节点元数据无法验证：${detail}`
           : `候选 '${candidate.uri}' 未取得可验证的 Drive 节点元数据。`);
-        continue;
+        return;
       }
       metadataRead++;
       metadataEvidenceCount++;
-      judgeInputs.push({ candidate, text: evidence, truncated: false, evidenceSource: "drive-node-metadata" });
-      continue;
+      return { candidate, text: evidence, truncated: false, evidenceSource: "drive-node-metadata" };
     }
     const body = bodyFromReadResult(read, candidate, scope);
     if (!body) {
@@ -1447,20 +1515,17 @@ async function runFind(
       if (nonTextFailure) {
         const reason = driveReadFailureText(nonTextFailure);
         warnings.push(`候选 '${candidate.uri}' 的正文无法以文本呈现${reason ? `：${reason}` : ""}；仅使用 Drive 节点元数据判断。`);
-        if (signal.aborted) { timedOut ||= !operation.signal.aborted; break; }
         await assertSearchCurrent(backend, operation, signal);
         let metadataResult: unknown;
         try {
           metadataResult = await readCandidate(deps, candidate.uri, toolCallId, index + MAX_CANDIDATES, signal, operation);
         } catch (error) {
-          if (error instanceof OctoSearchIdentityError) throw error;
-          if (signal.aborted) { timedOut ||= !operation.signal.aborted; break; }
+          if (signal.aborted || error instanceof OctoSearchIdentityError) throw error;
           readFailures++;
           warnings.push(`读取候选 '${candidate.uri}' 的 Drive 节点元数据失败：${errorMessage(error)}`);
-          continue;
+          return;
         }
         await assertSearchCurrent(backend, operation, signal);
-        if (signal.aborted) { timedOut ||= !operation.signal.aborted; break; }
         const evidence = driveMetadataEvidence(metadataResult, candidate, scope);
         if (!evidence) {
           readFailures++;
@@ -1468,25 +1533,24 @@ async function runFind(
           warnings.push(detail
             ? `候选 '${candidate.uri}' 的 Drive 节点元数据无法验证：${detail}`
             : `候选 '${candidate.uri}' 未取得可验证的 Drive 节点元数据。`);
-          continue;
+          return;
         }
         metadataRead++;
         metadataEvidenceCount++;
-        judgeInputs.push({ candidate, text: evidence, truncated: false, evidenceSource: "drive-node-metadata" });
-        continue;
+        return { candidate, text: evidence, truncated: false, evidenceSource: "drive-node-metadata" };
       }
       readFailures++;
       const detail = driveReadFailureText(read);
       warnings.push(detail
         ? `候选 '${candidate.uri}' 正文读取失败：${detail}`
         : `候选 '${candidate.uri}' 未取得可验证的正文；标题和索引片段未用于语义判断。`);
-      continue;
+      return;
     }
     candidatesRead++;
     if (!body.text.trim()) {
       readFailures++;
       warnings.push(`候选 '${candidate.uri}' 没有可验证的完整正文行；未提交给语义判断。`);
-      continue;
+      return;
     }
     const truncated = body.text.length > FIND_BODY_LIMIT || !body.complete;
     if (body.preview) warnings.push("仅判断已授权读取的 IM 索引预览，非完整消息原文。");
@@ -1497,21 +1561,13 @@ async function runFind(
       const context = await backend.around(candidate.im);
       await assertSearchCurrent(backend, operation, signal);
       const judgeText = `Target (${body.preview ? "index preview" : "message"}) | ${candidate.im.sender} · ${candidate.im.sentAt}: ${text}\nNearby index previews:\n${context}`;
-      judgeInputs.push({ candidate, text, judgeText, truncated, evidenceSource: body.preview ? "im-preview" : "body" });
-      continue;
+      return { candidate, text, judgeText, truncated, evidenceSource: body.preview ? "im-preview" : "body" };
     }
-    judgeInputs.push({ candidate, text, truncated, evidenceSource: "body" });
-  }
-
-  const hits: Array<FindJudgeInput & { score: number }> = [];
-  const judge = judgeInputs.length > 0 && !signal.aborted
-    ? deps.createFindJudge?.(deps.session) ?? makeFindJudge(deps.session)
-    : undefined;
-  for (let start = 0; start < judgeInputs.length; start += FIND_BATCH_SIZE) {
-    if (signal.aborted) { timedOut ||= !operation.signal.aborted; break; }
-    if (!judge) break;
-    const batch = judgeInputs.slice(start, start + FIND_BATCH_SIZE);
-    const keyed = batch.map((entry, index) => ({ ...entry, key: `c${String(start + index).padStart(3, "0")}` }));
+    return { candidate, text, truncated, evidenceSource: "body" };
+  }, async (batch, backend) => {
+    signal.throwIfAborted();
+    judge ??= deps.createFindJudge?.(deps.session) ?? makeFindJudge(deps.session);
+    const keyed = batch.map(entry => ({ ...entry, key: `c${String(nextKey++).padStart(3, "0")}` }));
     const request = scope.kind === "im"
       ? createJudgeRequest(`Judge the target message, using nearby messages only to interpret it. Query: ${query}`,
         keyed.map(entry => ({ key: entry.key, text: entry.judgeText! })))
@@ -1521,13 +1577,12 @@ async function runFind(
     try {
       judgedResult = await judge.judge(request, { signal });
     } catch (error) {
-      if (signal.aborted) { timedOut ||= !operation.signal.aborted; break; }
+      if (signal.aborted || error instanceof OctoSearchIdentityError) throw error;
       await assertSearchCurrent(backend, operation, signal);
       unanswered += batch.length;
       warnings.push(`Judge 请求失败：${errorMessage(error)}；该批候选保持未判断。`);
-      continue;
+      return;
     }
-    if (signal.aborted) { timedOut ||= !operation.signal.aborted; break; }
     await assertSearchCurrent(backend, operation, signal);
     for (const entry of keyed) {
       const answer = judgedResult.answers[entry.key];
@@ -1548,22 +1603,23 @@ async function runFind(
         });
       }
     }
-  }
-  const unjudgedCandidates = backend.candidates.length - judged;
+  });
+  const { count, processed, timedOut } = backend;
+  warnings.push(...backend.warnings);
+  if (count > MAX_CANDIDATES) warnings.push(`处理上限：${MAX_CANDIDATES}/${count} 个索引候选，未读取部分保持未判断。`);
+  const unjudgedCandidates = count - judged;
   if (unanswered > 0) warnings.push(`${unanswered} 个候选未得到有效 judge 答案，未作为不相关候选处理。`);
   if (unjudgedCandidates > 0) warnings.push(`${unjudgedCandidates} 个候选未获得有效 judge 确认（含未读取、不可读或未回答候选），未作为不相关候选处理。`);
-  if (processedCandidates < eligible.length) warnings.push(`已处理 ${processedCandidates}/${eligible.length} 个候选；其余候选未读取或未判断。`);
+  if (processed < Math.min(count, MAX_CANDIDATES)) warnings.push(`已处理 ${processed}/${count} 个候选；其余候选未读取或未判断。`);
   if (timedOut) warnings.push(`搜索在 ${SEARCH_TIMEOUT_MS / 1000} 秒预算内未完成；已停止后续读取和判断，未判断候选不计为负例。`);
-  if (signal.aborted && operation.signal.aborted) warnings.push("搜索被调用方取消；已停止后续工作并报告已完成范围。");
   if (readFailures > 0) warnings.push(`${readFailures} 个候选正文或节点元数据读取失败或不可验证。`);
   if (metadataEvidenceCount > 0) {
     warnings.push(`${metadataEvidenceCount} 个 Drive 候选仅以实际读取的节点元数据提交 judge（非正文；未生成正文行号）。`);
   }
-  if (backend.candidates.length === 0) warnings.push("服务端返回零候选；索引覆盖不完整，不能据此断言集合中不存在匹配。");
-  await assertSearchCurrent(backend, operation, signal);
+  if (!timedOut && count === 0) warnings.push("服务端返回零候选；索引覆盖不完整，不能据此断言集合中不存在匹配。");
 
   const readLabel = scope.kind === "im" ? "已读取消息或预览" : "已读取正文";
-  const lines = [`Octo find: ${query}`, `索引候选 ${backend.candidates.length} · ${readLabel} ${candidatesRead} · 已读取节点元数据 ${metadataRead} · 已判断 ${judged} · 未判断 ${unjudgedCandidates}（judge 未答 ${unanswered}）· 相关 ${matched} · 阈值 ${FIND_THRESHOLD.toFixed(2)}`];
+  const lines = [`Octo find: ${query}`, `索引候选 ${count} · ${readLabel} ${candidatesRead} · 已读取节点元数据 ${metadataRead} · 已判断 ${judged} · 未判断 ${unjudgedCandidates}（judge 未答 ${unanswered}）· 相关 ${matched} · 阈值 ${FIND_THRESHOLD.toFixed(2)}`];
   for (const hit of hits) {
     const excerpt = hit.text.replace(/\s+/g, " ").trim().slice(0, 600);
     const evidence = hit.evidenceSource === "drive-node-metadata"
@@ -1575,7 +1631,9 @@ async function runFind(
   lines.push("", ...new Set(warnings).values());
   return result(lines.join("\n"), {
     query,
-    candidates: backend.candidates.length,
+    candidates: count,
+    processed,
+    timedOut,
     read: candidatesRead,
     metadataRead,
     judged,
@@ -1624,51 +1682,30 @@ async function runGrep(
     if (signal.aborted) throw error;
     return result(`Invalid native grep pattern: ${errorMessage(error)}`, { coverage: "none", pattern }, true);
   }
-  const search = await (deps.searchCandidates ?? searchOctoCandidates)({
-    kind: scope.kind,
-    terms,
-    ...(scope.channel ? { channel: scope.channel } : {}),
-    ...(scope.workspaceId !== undefined ? { workspaceId: scope.workspaceId } : {}),
-    ...(scope.spaceId !== undefined ? { spaceId: scope.spaceId } : {}),
-    ...(scope.folderId !== undefined ? { folderId: scope.folderId } : {}),
-    ...(scope.profile !== undefined ? { profile: scope.profile } : {}),
-    binding: operation.binding,
-    signal,
-  });
-  const backend = {
-    ...search,
-    candidates: search.candidates.map(candidate => candidateForScope(candidate, scope)),
-  };
-  await assertSearchCurrent(backend, operation, signal);
-  const warnings = ["服务端索引仅召回关键词候选，并非全量正则搜索；零命中不代表整个集合不存在匹配。", ...backend.warnings];
-  const matchesByResource = new Map<string, { candidate: OctoSearchCandidate; readPath: string; rows: MatchRow[]; preview: boolean }>();
+  const warnings = ["服务端索引仅召回关键词候选，并非全量正则搜索；零命中不代表整个集合不存在匹配。"];
+  type GrepHit = { candidate: OctoSearchCandidate; readPath: string; rows: MatchRow[]; preview: boolean };
+  const matchesByResource = new Map<string, GrepHit>();
   let candidatesRead = 0;
   let readFailures = 0;
   let incompleteMatches = false;
-  let timedOut = false;
-  let processedCandidates = 0;
-  const eligible = backend.candidates.slice(0, MAX_CANDIDATES);
-  if (backend.candidates.length > eligible.length) warnings.push(`处理上限：${eligible.length}/${backend.candidates.length} 个索引候选，后续正文未读取。`);
+  let backend;
   let scratch: string | undefined;
-  let processingFailed = false;
   let processingFailure: unknown;
   let cleanupFailure: unknown;
   try {
     scratch = await mkdtemp(path.join(tmpdir(), "omp-octo-grep-"));
-    for (let index = 0; index < eligible.length; index++) {
-      if (signal.aborted) { timedOut ||= !operation.signal.aborted; break; }
-      const candidate = eligible[index]!;
-      processedCandidates++;
+    const directory = scratch;
+    backend = await consumeCandidates<GrepHit>(deps, scope, terms, operation, signal, async (candidate, index, backend) => {
       if (!candidateMatchesScope(candidate, scope)) {
         readFailures++;
         warnings.push("搜索索引返回了范围外或无法规范化的 URI；该候选已拒绝读取。");
-        continue;
+        return;
       }
       const readPath = candidateReadPath(candidate, scope);
       if (!readPath) {
         readFailures++;
         warnings.push(`候选 '${candidate.uri}' 没有可读取正文；索引片段未用于匹配。`);
-        continue;
+        return;
       }
       await assertSearchCurrent(backend, operation, signal);
       await bindCandidateUris(deps.manager, deps.session, operation.binding.generation, scope.profile, candidate, backend.assertCurrent, signal);
@@ -1676,27 +1713,17 @@ async function runGrep(
       try {
         read = await readCandidate(deps, readPath, toolCallId, index, signal, operation, candidate.im?.messageSeq);
       } catch (error) {
-        if (error instanceof OctoSearchIdentityError) throw error;
-        if (signal.aborted) {
-          readFailures++;
-          timedOut ||= !operation.signal.aborted;
-          break;
-        }
+        if (signal.aborted || error instanceof OctoSearchIdentityError) throw error;
         readFailures++;
         warnings.push(`读取候选 '${candidate.uri}' 失败：${errorMessage(error)}`);
-        continue;
+        return;
       }
       await assertSearchCurrent(backend, operation, signal);
-      if (signal.aborted) {
-        readFailures++;
-        timedOut ||= !operation.signal.aborted;
-        break;
-      }
       const body = bodyFromReadResult(read, candidate, scope);
       if (!body) {
         readFailures++;
         warnings.push(`候选 '${candidate.uri}' 未取得可验证的正文；索引片段未用于匹配。`);
-        continue;
+        return;
       }
       candidatesRead++;
       if (!body.complete) {
@@ -1706,23 +1733,14 @@ async function runGrep(
       }
       let nativeMatches: Awaited<ReturnType<typeof grepSegments>>;
       try {
-        nativeMatches = await grepSegments(pattern, params.case !== false, body.segments, scratch, signal);
+        nativeMatches = await grepSegments(pattern, params.case !== false, body.segments, directory, index, signal);
       } catch (error) {
-        if (signal.aborted) {
-          readFailures++;
-          timedOut ||= !operation.signal.aborted;
-          break;
-        }
+        if (signal.aborted) throw error;
         readFailures++;
         warnings.push(`匹配候选 '${candidate.uri}' 失败：${errorMessage(error)}`);
-        continue;
+        return;
       }
       await assertSearchCurrent(backend, operation, signal);
-      if (signal.aborted) {
-        readFailures++;
-        timedOut ||= !operation.signal.aborted;
-        break;
-      }
       incompleteMatches ||= nativeMatches.incomplete;
       if (nativeMatches.boundaryLimited) {
         warnings.push(`候选 '${candidate.uri}' 的正文分段边界无法验证；未报告依赖文件或行边界的正则命中。`);
@@ -1731,11 +1749,11 @@ async function runGrep(
       }
       const rows = nativeMatches.rows.slice(0, GREP_MATCHES_PER_FILE);
       if (rows.some(row => row.truncated)) warnings.push(`候选 '${candidate.uri}' 存在超长匹配行，输出按 native grep 列宽截断。`);
-      const identity = normalizeOctoResourceIdentity(candidate.uri)!;
-      if (rows.length > 0) matchesByResource.set(identity, { candidate, readPath, rows, preview: body.preview });
-    }
+      if (rows.length) return { candidate, readPath, rows, preview: body.preview };
+    }, async batch => {
+      for (const hit of batch) matchesByResource.set(normalizeOctoResourceIdentity(hit.candidate.uri)!, hit);
+    });
   } catch (error) {
-    processingFailed = true;
     processingFailure = error;
   } finally {
     if (scratch) {
@@ -1746,7 +1764,7 @@ async function runGrep(
       }
     }
   }
-  if (processingFailed) {
+  if (!backend) {
     if (cleanupFailure) {
       throw new Error(`${errorMessage(processingFailure)}；另外，本地候选正文临时目录清理失败，敏感文本可能仍留在 ${scratch ?? "未知目录"}：${errorMessage(cleanupFailure)}`);
     }
@@ -1756,20 +1774,23 @@ async function runGrep(
     throw new Error(`本地候选正文临时目录清理失败，敏感文本可能仍留在 ${scratch ?? "未知目录"}：${errorMessage(cleanupFailure)}`);
   }
 
+  if (backend.current) await assertSearchCurrent(backend.current, operation, operation.signal);
+  else operation.signal.throwIfAborted();
+  const { count, processed, timedOut } = backend;
+  warnings.push(...backend.warnings);
+  if (count > MAX_CANDIDATES) warnings.push(`处理上限：${MAX_CANDIDATES}/${count} 个索引候选，后续正文未读取。`);
   const hitFiles = [...matchesByResource.values()];
   const page = hitFiles.slice(skip, skip + GREP_FILE_LIMIT);
   const skipped = Math.min(skip, hitFiles.length);
   if (skip > 0) warnings.push(`grep skip=${skip} 按正文命中的资源分页；本次已跳过 ${skipped} 个匹配资源。`);
   if (hitFiles.length > page.length + skipped) warnings.push(`本页显示 ${page.length} 个资源；仍有后续正文命中资源。`);
   if (timedOut) warnings.push(`搜索在 ${GREP_TIMEOUT_MS / 1000} 秒预算内未完成；已停止后续读取和匹配。`);
-  if (signal.aborted && operation.signal.aborted) warnings.push("搜索被调用方取消；已停止后续工作并报告已完成范围。");
   if (readFailures > 0) warnings.push(`${readFailures} 个候选正文读取或验证失败。`);
-  if (backend.candidates.length === 0) warnings.push("服务端返回零候选；索引覆盖不完整，不能据此断言集合中不存在匹配。");
-  if (processedCandidates < eligible.length) warnings.push(`已处理 ${processedCandidates}/${eligible.length} 个候选；其余候选未读取或未匹配。`);
-  await assertSearchCurrent(backend, operation, signal);
+  if (!timedOut && count === 0) warnings.push("服务端返回零候选；索引覆盖不完整，不能据此断言集合中不存在匹配。");
+  if (processed < Math.min(count, MAX_CANDIDATES)) warnings.push(`已处理 ${processed}/${count} 个候选；其余候选未读取或未匹配。`);
 
   const subject = scope.kind === "im" ? "消息或预览" : "正文";
-  const lines = [`Octo grep /${pattern}/`, `索引候选 ${backend.candidates.length} · 已读取${subject} ${candidatesRead} · ${subject}命中资源 ${hitFiles.length} · 本页 ${page.length}`];
+  const lines = [`Octo grep /${pattern}/`, `索引候选 ${count} · 已读取${subject} ${candidatesRead} · ${subject}命中资源 ${hitFiles.length} · 本页 ${page.length}`];
   for (const entry of page) {
     const im = entry.candidate.im;
     lines.push(`\n${entry.candidate.uri}${im ? `  ${im.sender} · ${im.sentAt}${entry.preview ? " (索引预览)" : ""}` : ""}`);
@@ -1784,12 +1805,15 @@ async function runGrep(
   return result(lines.join("\n"), {
     pattern,
     terms,
-    candidates: backend.candidates.length,
+    candidates: count,
+    processed,
+    timedOut,
+    ...(timedOut ? { coverage: "partial" } : {}),
     read: candidatesRead,
     matchingResources: hitFiles.length,
     matches: page.reduce((total, entry) => total + entry.rows.length, 0),
     skip,
-    truncated: timedOut || processedCandidates < eligible.length || incompleteMatches || readFailures > 0 || backend.warnings.length > 0 || backend.candidates.length > MAX_CANDIDATES || hitFiles.length > page.length + skipped,
+    truncated: timedOut || processed < count || incompleteMatches || readFailures > 0 || backend.warnings.length > 0 || hitFiles.length > page.length + skipped,
     files: page.map(entry => entry.candidate.uri),
     fileMatches: page.map(entry => ({ path: entry.candidate.uri, count: entry.rows.length })),
     matchesByFile: page.map(entry => ({
@@ -1837,7 +1861,8 @@ async function executeOctoSearch(
     let signal: AbortSignal | undefined;
     try {
       operation = deps.beginOperation(toolCallId, callSignal);
-      signal = readOperationSignal(operation, timeoutMs);
+      const deadline = deps.timeoutSignal?.(timeoutMs) ?? AbortSignal.timeout(timeoutMs);
+      signal = AbortSignal.any([operation.signal, deadline]);
       await operation.assertCurrent(signal);
       return document
         ? await runDocumentFind(toolCallId, paramsValue, scope, deps, operation, signal)
@@ -1845,8 +1870,8 @@ async function executeOctoSearch(
           ? await runFind(toolCallId, paramsValue, scope, deps, operation, signal)
           : await runGrep(toolCallId, paramsValue, scope, deps, operation, signal);
     } catch (error) {
-      if (callSignal?.aborted || signal?.aborted) {
-        const cancelledByCaller = operation?.signal.aborted ?? callSignal?.aborted ?? false;
+      if (isInterrupted(error, signal) || isInterrupted(error, callSignal)) {
+        const cancelledByCaller = !!(operation?.signal.aborted || callSignal?.aborted);
         const message = cancelledByCaller
           ? `Octo ${kind} was cancelled; no background search continues. The result is incomplete.`
           : `Octo ${kind} exceeded its ${timeoutMs / 1000}-second budget; no background search continues. The result is incomplete.`;

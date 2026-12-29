@@ -39,7 +39,7 @@ Drive 文件支持创建、读取、重命名和移动，不支持正文编辑�
 
 `octo://_help` 提供完整说明，`octo://<domain>/_help` 分别提供 docs、html、drive、loop、im 的专项说明。帮助只读、本地生成且不接受 profile。`/_schema` 仍提供具体资源的字段、示例和副作用。六个内置工具分别说明适用的 Octo 资源和操作边界，保留宿主原有动态说明；会话关闭或禁用 Octo 时不展示插件引导。
 
-`read octo://docs/`（也接受 `octo://docs`）通过 `octo-cli docs list` 逐页读取当前身份可访问的文档列表，以 JSON 返回 `total` 和 `items`。`read octo://html/` 列出 HTML 文档。分页失败或无法取完时返回错误，不返回伪装成完整的部分结果。
+`read octo://docs/`（也接受 `octo://docs`）通过 `octo-cli docs list` 逐页读取当前身份可访问的文档列表，以 JSON 返回全局 `total` 和请求范围内的 `items`。`read octo://html/` 列出 HTML 文档。未排序时按 `offset`、`limit` 请求所需页，排序时先取全量。分页失败或无法取得请求范围时返回错误，不返回伪装成完整的部分结果。
 
 ## IM 消息
 

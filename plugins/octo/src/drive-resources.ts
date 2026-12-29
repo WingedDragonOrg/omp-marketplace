@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { pipeline } from "node:stream/promises";
 import { isRecord } from "./backend.ts";
 import { readDriveNode } from "./drive-crud.ts";
+import { listEnd } from "./resource-query.ts";
 import { request, type ResourceContext, type ResourceMatcher, type ResourceRoute } from "./resource.ts";
 
 function driveId(value: unknown, allowRoot = false): value is string {
@@ -44,6 +45,7 @@ async function versions(ctx: ResourceContext, id: string) {
     if (!Array.isArray(data)) throw new Error("Invalid HTML versions response");
     return data;
   }
+  const end = listEnd(ctx.query);
   const items: unknown[] = [];
   const cursors = new Set<number>();
   const args = ["docs", "versions", "list", ref, "--kind=all"];
@@ -56,6 +58,7 @@ async function versions(ctx: ResourceContext, id: string) {
     if (typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor < 0 || cursors.has(cursor)) {
       throw new Error("Invalid or repeated Docs versions cursor");
     }
+    if (items.length >= end) return items;
     cursors.add(cursor);
     args[5] = `--cursor=${cursor}`;
   }

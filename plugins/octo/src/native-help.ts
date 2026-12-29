@@ -12,9 +12,9 @@ export const octoToolHints = {
 const common = `# Octo · \`octo://_help\`
 
 从 \`read octo://\` 选择资源。按域查阅 \`octo://<域>/_help\`，下方列出全部说明。\`read\` 集合列出资源，\`write\` 可写集合时把 JSON 对象作为 content 字符串传入。更新前先读同一身份下的实例，操作说明不产生编辑快照。
-- \`read <路径>/_schema\` 查看操作、字段、示例及副作用。列表可加 \`?limit=20&offset=0&fields=id,name&sort=name&order=asc\`，字段名以实际结果为准。
+- \`read <路径>/_schema\` 查看操作、字段、示例及副作用。快速查看列表用 \`?limit=20&offset=0&fields=id,name\`，字段名以实际结果为准。加 \`sort=name&order=asc\` 时先排序再截取；全局排序需要读取全部记录。
 - 资源路径末尾可加 \`?profile=<name>\`，优先于 Settings → Tools → Available Tools 中的 Octo profile；已有查询参数时用 \`&profile=\`。default 沿用 CLI 环境凭据。任务凭据只用于 Loop，不接受显式 profile。帮助是本地只读内容，不带 profile。
-- \`grep\` 用含必要字面量的正则检索；\`find\` 用 query 和 grep_keywords 召回候选，再由当前会话的 judge 判断。索引可能遗漏结果，零命中不代表不存在。
+- \`grep\` 用含必要字面量的正则检索；\`find\` 用 query 和 grep_keywords 召回候选，再由当前会话的 judge 判断。每次最多处理 100 个去重候选。超时会标明已完成范围，索引零命中不代表不存在。
 - 仅执行用户授权的变更。传输本地文件、创建分享和显式动作需审批；遵循 plan mode 和显式 deny。检查回执的 outcome、uri 和 links；结果未知时先核实，不要重复提交。`;
 
 const guides = {
@@ -56,9 +56,9 @@ const guides = {
 
   loop: `## Octo Loop · \`octo://loop/_help\`
 
-- 读 \`octo://loop/workspaces\` 列出工作区，读 \`octo://loop/workspaces/<workspaceId>/\` 获取操作目录。对工作区路径用 \`grep\`、\`find\` 检索任务；单条评论可直接 \`grep\`。工作区、任务和评论 ID 使用完整 UUID。
+- 读 \`octo://loop/workspaces\` 列出工作区，读 \`octo://loop/workspaces/<workspaceId>/\` 获取操作目录。对工作区路径用 \`grep\`、\`find\` 检索任务；查多个编号用 \`grep\` 正则 \`OCTO-(1859|1885)\`，按完整编号查询。单条评论可直接 \`grep\`。资源路径使用完整 UUID。
 - 工作区下读 \`members\`、\`labels\`、\`projects\`、\`experts\`、\`expert-teams\`、\`experts/<id>\`、\`expert-teams/<id>/members\`。先读 \`projects/<id>\` 再写需要更新的字段。向工作区 labels 写 \`{"name":"Bug"}\` 创建标签，向任务 labels 写 \`{"label_id":"<UUID>"}\` 关联标签。
-- 读 \`.../tasks\` 列出任务，可用 status、priority、assignee_id、label_ids 筛选。向该集合写 \`{"title":"修复登录问题"}\` 创建任务。读 \`.../tasks/<taskId>\` 获取详情后，写部分 JSON 更新或 hashline \`edit\` 任务 JSON。指派成员使用 \`assignee_type: "member"\` 和 \`assignee_octo_uid\`，保留 uid 大小写。状态和指派可能触发执行或通知。
+- 读 \`.../tasks?limit=3\` 快速查看前三条，可用 status、priority、assignee_id、label_ids 筛选，offset 翻页。向任务集合写 \`{"title":"修复登录问题"}\` 创建任务。读 \`.../tasks/<taskId>\` 获取详情后，写部分 JSON 更新或 hashline \`edit\` 任务 JSON。指派成员使用 \`assignee_type: "member"\` 和 \`assignee_octo_uid\`，保留 uid 大小写。状态和指派可能触发执行或通知。
 - 读 \`.../tasks/<taskId>/\` 发现 children、labels、timeline、executions、attachments、subscribers、usage。向 children 写任务 JSON 创建子任务。读任务的 \`/_actions\` 查看 rerun、subscribe，读 \`executions/<id>/_actions\` 查看 cancel；写具体动作路径需审批。
 - 读写任务下的 \`comments\` 或 \`comments/<commentId>/replies\`（直接回复）。发布示例 \`{"content":"正文","attachment_ids":[],"suppress_expert_ids":[]}\`。附件上传下载用 \`octo-cli loop attachment upload/download\`。评论可能通知或触发专家，缺少权威触发信息时不提交。
 - 先读 \`.../comments/<commentId>\`，再用 \`write\` 直接替换正文文本或单独用 hashline \`edit\` 编辑。`,

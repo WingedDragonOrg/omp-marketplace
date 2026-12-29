@@ -15,6 +15,7 @@ const context = "waiting for validation";
 test("native IM tools discover readable URIs, search with context, and edit only an unchanged message", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "octo-im-host-"));
   const syncs: Record<string, unknown>[] = [];
+  const threadWindows: { start: number; size: number }[] = [];
   const globIdentities: string[] = [];
   let uncertainSends = 0;
   const sends: unknown[] = [];
@@ -38,8 +39,14 @@ test("native IM tools discover readable URIs, search with context, and edit only
         case "/v1/bot/groups/engineering": return Response.json({ group_no: "engineering", name: "Engineering" });
         case "/v1/bot/groups/engineering/members": return Response.json([{ uid: peer, name: "Alice" }]);
         case "/v1/bot/groups/engineering/threads": {
-          const list = [{ group_no: "engineering", short_id: "plans", name: "Plans", channel_id: thread, channel_type: 5 }];
-          return Response.json(url.search ? { list, count: 1 } : list);
+          const size = Number(url.searchParams.get("page_size"));
+          const start = (Number(url.searchParams.get("page_index")) - 1) * size;
+          threadWindows.push({ start, size });
+          const count = 114;
+          const list = Array.from({ length: Math.min(size, count - start) }, (_, i) => ({
+            group_no: "engineering", short_id: start + i === 0 ? "plans" : `topic${start + i}`,
+          }));
+          return Response.json({ list, count });
         }
         case "/v1/bot/messages/sync": {
           syncs.push(body);
@@ -141,6 +148,7 @@ try {
   output.group = await read("${group}");
   output.members = await glob("${group}/members");
   output.threads = await glob("${group}/threads");
+  output.threadPage = await read("${group}/threads?limit=2&offset=102&fields=uri");
   output.recent = await glob("${messages}");
   output.history = await read("${messages}?limit=1");
   output.grep = await run("grep", { path: "${messages}", pattern: "release\\\\s+decision" });
@@ -197,6 +205,9 @@ try {
     expect(result.group.text).toContain(messages);
     expect(result.members.text).toContain(peer);
     expect(result.threads.text).toContain(`octo://im/threads/${thread}`);
+    expect(result.threadPage.text).toContain("octo://im/threads/engineering____topic102");
+    expect(result.threadPage.text).toContain("octo://im/threads/engineering____topic103");
+    expect(threadWindows).toEqual([{ start: 0, size: 2 }, { start: 102, size: 2 }]);
     expect(result.recent.text).toContain(message);
     expect(result.history.text).toContain(text);
     expect(result.grep.text).toContain(message);

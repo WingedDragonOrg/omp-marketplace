@@ -89,7 +89,7 @@ import {
   type DriveMutationResult,
   type DriveNodeSnapshot,
 } from "./drive-crud.ts";
-import { isRecord, listDocuments, OctoCliError, readDocument, runOctoCliEnvelope, writeDocument, type OctoDocument } from "./backend.ts";
+import { documentPages, isRecord, listDocuments, OctoCliError, readDocument, runOctoCliEnvelope, writeDocument, type OctoDocument } from "./backend.ts";
 import { browserPath, linkOctoResources, type BrowserTarget } from "./browser-links.ts";
 import { loopBrowserTarget } from "./loop-browser-links.ts";
 import { resourceBrowserTarget } from "./resource-browser-links.ts";
@@ -97,7 +97,7 @@ import { installOctoToolLinks } from "./tool-links.ts";
 import { createDriveFile, createMountedDocument, createStandaloneDocument, mountExistingDocument } from "./create-document.ts";
 import { getNativeHelp, isNativeHelpNamespace, octoToolHints, type NativeHelpNamespace } from "./native-help.ts";
 import { commentFields, parseCreationBody, resourceSchema, type SchemaResource } from "./native-schema.ts";
-import { applyListQuery, type ListQuery } from "./resource-query.ts";
+import { applyListQuery, listEnd, planPages, type ListQuery } from "./resource-query.ts";
 import { linksFor, listRequest, localDirectory, receipt, resourceTarget, type ResourceTarget } from "./resource-router.ts";
 import type { ResourceContext } from "./resource.ts";
 import { imGlob } from "./im-resources.ts";
@@ -934,17 +934,13 @@ function docsCollection(path: string) {
   return parsed.kind === "ok" ? { profile: parsed.profile, canonicalPath: `octo://docs/${profileSuffix(parsed.profile)}` } : undefined;
 }
 // Directory traversal exposes only types that readDocument can materialize; the raw read listing remains unchanged.
-function readableDocumentIds(items: readonly unknown[]): string[] {
-  const ids: string[] = [];
-  const seen = new Set<string>();
+function readableDocumentIds(items: readonly unknown[], ids = new Set<string>()): Set<string> {
   for (const item of items) {
     if (!isRecord(item) || (item.docType !== "doc" && item.docType !== "html") || typeof item.docId !== "string") {
       continue;
     }
     const id = item.docId;
-    if (!id || decodeDocumentId(encodeURIComponent(id)) !== id || seen.has(id)) continue;
-    seen.add(id);
-    ids.push(id);
+    if (id && decodeDocumentId(encodeURIComponent(id)) === id) ids.add(id);
   }
   return ids;
 }
@@ -2289,9 +2285,10 @@ async function resolveLoopResource(
   searchRead?: OctoSearchReadRequest,
   query?: ListQuery,
 ): Promise<InternalResource> {
+  const { pages, query: local } = planPages(query, route.kind === "reply" ? undefined : 20);
   function json(data: unknown): InternalResource {
     runtime.assertCurrent(lease);
-    const content = JSON.stringify(query ? applyListQuery(data, query) : data, null, 2);
+    const content = JSON.stringify(local ? applyListQuery(data, local) : data, null, 2);
     return { url: route.canonicalPath, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
   }
   if (query && !["workspaces", "collection", "tasks", "comments", "reply"].includes(route.kind)) {
@@ -2299,7 +2296,7 @@ async function resolveLoopResource(
   }
   switch (route.kind) {
     case "workspaces":
-      return json((await readLoopWorkspaces(lease.signal, route.profile)).data.map(workspace => ({
+      return json((await readLoopWorkspaces(lease.signal, route.profile, pages)).data.map(workspace => ({
         ...workspace, uri: `octo://loop/workspaces/${workspace.workspace_id}/${profileSuffix(route.profile)}`,
       })));
     case "workspace": {
@@ -2312,9 +2309,9 @@ async function resolveLoopResource(
       });
     }
     case "collection":
-      return json((await readLoopCollection(route.workspaceId, route.collection, lease.signal, route.profile)).data);
+      return json((await readLoopCollection(route.workspaceId, route.collection, lease.signal, route.profile, pages)).data);
     case "tasks":
-      return json((await readLoopTasks(route.workspaceId, lease.signal, route.profile, query?.taskArgs)).data.map(task => ({
+      return json((await readLoopTasks(route.workspaceId, lease.signal, route.profile, query?.taskArgs, pages)).data.map(task => ({
         ...task, uri: `octo://loop/workspaces/${route.workspaceId}/tasks/${task.task_id}${profileSuffix(route.profile)}`,
       })));
     case "task": {
@@ -2339,7 +2336,7 @@ async function resolveLoopResource(
       };
     }
     case "comments":
-      return json((await readLoopComments(route.workspaceId, route.taskId, lease.signal, route.profile)).data);
+      return json((await readLoopComments(route.workspaceId, route.taskId, lease.signal, route.profile, pages)).data);
     case "comment": {
       const snapshot = await readLoopComment(
         route.workspaceId,
@@ -2364,8 +2361,9 @@ async function resolveLoopResource(
       };
     }
     case "reply": {
-      const { data } = await readLoopComments(route.workspaceId, route.taskId, lease.signal, route.profile);
       const parent = route.parentCommentId.toLowerCase();
+      const { data } = await readLoopComments(route.workspaceId, route.taskId, lease.signal, route.profile, undefined,
+        { parentId: parent, end: listEnd(query) });
       if (!data.some(comment => comment.comment_id.toLowerCase() === parent)) {
         throw new Error(`Loop parent comment '${parent}' not found in task '${route.taskId}'`);
       }
@@ -2384,6 +2382,7 @@ async function readResource(
 ): Promise<InternalResource> {
   const { route, profile, path } = target;
   if (query && !route.collection) throw new Error("List parameters require a collection");
+  const plan = planPages(query, route.pageSize);
   let data: unknown;
   if (route.localRead) {
     data = route.localRead(path);
@@ -2393,7 +2392,7 @@ async function readResource(
     const binding = call?.searchRead?.binding ?? nativeLoopBinding(lease, callId);
     const pin = await captureLoopCredentialPin(profile, binding, lease.signal);
     data = await route.read({
-      path, pin, binding, cwd: session.cwd, signal: lease.signal, query, imMessageSeq: call?.searchRead?.imMessageSeq,
+      path, pin, binding, cwd: session.cwd, signal: lease.signal, ...plan, imMessageSeq: call?.searchRead?.imMessageSeq,
     });
     runtime.assertCurrent(lease);
     if (route.messageView) {
@@ -2411,7 +2410,7 @@ async function readResource(
     }
     if (!call?.searchRead && route.operation === "update") state.resources.set(path, { pin, binding, data });
   }
-  const content = JSON.stringify(query ? applyListQuery(data, query) : data, null, 2);
+  const content = JSON.stringify(plan.query ? applyListQuery(data, plan.query) : data, null, 2);
   return { url: path, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
 }
 
@@ -2538,9 +2537,10 @@ const octoProtocol: ProtocolHandler = {
             isDirectory: true,
           };
         }
-        const listing = await listDocuments(lease.signal, docsRoot.profile);
+        const plan = planPages(query, 100);
+        const listing = await listDocuments(lease.signal, docsRoot.profile, plan.pages);
         runtime.assertCurrent(lease);
-        const content = JSON.stringify(query ? applyListQuery(listing, query) : listing, null, 2);
+        const content = JSON.stringify(plan.query ? applyListQuery(listing, plan.query) : listing, null, 2);
         return {
           url: `octo://docs/${profileSuffix(docsRoot.profile)}`,
           content,
@@ -2553,8 +2553,9 @@ const octoProtocol: ProtocolHandler = {
       if (html.kind === "invalid") throw new Error(html.message);
       if (html.kind === "html") {
         if (html.route.kind === "collection") {
-          const listing = await listHtmlDocuments(lease.signal, html.route.profile);
-          const content = JSON.stringify(query ? applyListQuery(listing, query) : listing, null, 2);
+          const plan = planPages(query, 100);
+          const listing = await listHtmlDocuments(lease.signal, html.route.profile, plan.pages);
+          const content = JSON.stringify(plan.query ? applyListQuery(listing, plan.query) : listing, null, 2);
           runtime.assertCurrent(lease);
           return { url: html.route.canonicalPath, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
         }
@@ -2674,7 +2675,7 @@ const octoProtocol: ProtocolHandler = {
         const profile = parsed.profile ?? profileContext.getStore();
         const listing = await listDocuments(lease.signal, profile);
         runtime.assertCurrent(lease);
-        return readableDocumentIds(listing.items).map(name => ({ name, fileType: ShellFsFileType.File }));
+        return Array.from(readableDocumentIds(listing.items), name => ({ name, fileType: ShellFsFileType.File }));
       } finally {
         lease.release();
       }
@@ -5393,22 +5394,25 @@ const patchedGlobExecute: typeof GlobTool.prototype.execute = function (
       const lease = runtime.beginOperation(session, signal);
       try {
         const profile = docsRoot.profile ?? profileContext.getStore();
-        const listing = await listDocuments(lease.signal, profile);
-        runtime.assertCurrent(lease);
-        const matches = readableDocumentIds(listing.items);
         const requestedLimit = params.limit ?? 200;
         if (!Number.isFinite(requestedLimit) || requestedLimit <= 0) {
           throw new Error("Limit must be a positive number");
         }
         const limit = Math.min(200, Math.max(1, Math.floor(requestedLimit)));
-        const truncated = matches.length > limit;
+        const matches = new Set<string>();
+        for await (const page of documentPages(lease.signal, profile)) {
+          runtime.assertCurrent(lease);
+          readableDocumentIds(page.items, matches);
+          if (matches.size > limit) break;
+        }
+        const truncated = matches.size > limit;
         const resultProfile = docsRoot.profile;
-        const files = matches.slice(0, limit).map(id =>
+        const files = [...matches].slice(0, limit).map(id =>
           `octo://docs/${encodeURIComponent(id)}${profileSuffix(resultProfile)}`,
         );
         const notes: string[] = [];
         if (requestedLimit > 200) notes.push(`Requested limit ${requestedLimit} clamped to the max of 200`);
-        if (truncated) notes.push(`Result limit reached; ${matches.length} readable documents matched`);
+        if (truncated) notes.push("Result limit reached; additional readable documents matched");
         const output = files.length ? formatGroupedPaths(files) : "No files found matching pattern";
         const details = {
           scopePath: `octo://docs${profileSuffix(resultProfile)}`,

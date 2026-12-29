@@ -201,6 +201,9 @@ test("real octo-cli task CRUD is pinned, partial, scoped, and never retries an u
 
     const createPin = await captureLoopCredentialPin(undefined, createBinding);
     expect(JSON.stringify(createPin)).not.toContain(TASK_TOKEN);
+    const deadline = AbortSignal.abort(new DOMException("Search deadline", "TimeoutError"));
+    await expect(assertLoopCredentialPinCurrent(createPin, createBinding, deadline))
+      .rejects.toMatchObject({ name: "AbortError", certainty: "rejected" });
     const otherSessionBinding = binding(manager, {}, "create-call");
     await expect(assertLoopCredentialPinCurrent(createPin, otherSessionBinding)).rejects.toThrow("different manager, session, generation, or call");
     const otherCallBinding = binding(manager, sessionA, "different-call");

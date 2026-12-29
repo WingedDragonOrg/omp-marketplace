@@ -22,6 +22,7 @@ interface BackendOutput {
     contentAvailability: string;
   }>;
   readonly warnings: string[];
+  readonly pages: string[][];
   readonly postSearchAssertionError?: string;
   readonly error?: { name: string; message: string; errorType?: string; certainty?: string; diagnostics?: string };
 }
@@ -61,24 +62,43 @@ async function searchInChild(
   env: Record<string, string | undefined>,
   options: Record<string, unknown>,
   changeTokenAfterSearch = false,
+  pageAction?: "reject" | "abort",
 ): Promise<BackendOutput> {
   const backendPath = resolve(import.meta.dir, "../src/octo-search-backend.ts");
   const source = `
 import { searchOctoCandidates } from ${JSON.stringify(backendPath)};
 const options = ${JSON.stringify(options)};
 const binding = { manager: {}, session: {}, generation: 1, callId: "search-test-call" };
+const pages = [];
+const controller = new AbortController();
+const action = ${JSON.stringify(pageAction)};
+const stop = new Error("controlled page stop");
+let firstPage;
 try {
-  const result = await searchOctoCandidates({ ...options, binding });
+  const result = await searchOctoCandidates({
+    ...options, binding, signal: controller.signal,
+    async onPage(page) {
+      await Promise.resolve();
+      firstPage ??= page;
+      pages.push(page.candidates.map(candidate => candidate.uri));
+      if (action === "reject") throw stop;
+      if (action === "abort") controller.abort(stop);
+    },
+  });
+  if (firstPage && (firstPage.assertCurrent !== result.assertCurrent || firstPage.around !== result.around)) {
+    throw new Error("search context changed across pages");
+  }
   let postSearchAssertionError;
   if (${JSON.stringify(changeTokenAfterSearch)}) {
     process.env.OCTO_TOKEN = "bf_replaced_fixture";
     try { await result.assertCurrent(new AbortController().signal); }
     catch (error) { postSearchAssertionError = error instanceof Error ? error.message : String(error); }
   }
-  console.log("OCTO_SEARCH_RESULT " + JSON.stringify({ candidates: result.candidates, warnings: result.warnings, postSearchAssertionError }));
+  console.log("OCTO_SEARCH_RESULT " + JSON.stringify({ pages, candidates: result.candidates, warnings: result.warnings, postSearchAssertionError }));
 } catch (error) {
   const detail = error instanceof Error ? error as Error & { errorType?: string; certainty?: string; diagnostics?: string } : undefined;
-  console.log("OCTO_SEARCH_RESULT " + JSON.stringify({ candidates: [], warnings: [], error: detail ? { name: detail.name, message: detail.message, errorType: detail.errorType, certainty: detail.certainty, diagnostics: detail.diagnostics } : { name: "Error", message: String(error) } }));
+  if (action && error !== stop) throw error;
+  console.log("OCTO_SEARCH_RESULT " + JSON.stringify({ pages, candidates: [], warnings: [], error: detail ? { name: detail.name, message: detail.message, errorType: detail.errorType, certainty: detail.certainty, diagnostics: detail.diagnostics } : { name: "Error", message: String(error) } }));
 }
 `;
   const child = Bun.spawn([process.execPath, "-e", source], { env, stdout: "pipe", stderr: "pipe" });
@@ -159,6 +179,13 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
         if (!workspaceId) return Response.json({ error: "missing workspace" }, { status: 400 });
         if (term === "loop-unauthorized") return Response.json({ error: { type: "auth_error", message: "controlled Loop 401" } }, { status: 401 });
         if (term === "loop-forbidden") return Response.json({ error: { type: "permission", message: "controlled Loop 403" } }, { status: 403 });
+        if (term === "bounded") {
+          const task = (n: number) => ({ task_id: `aaaaaaaa-aaaa-4aaa-8aaa-00000000000${n}`, workspace_id: workspaceId });
+          return Response.json({
+            data: page === 1 ? [task(1), { ...task(2), workspace_id: "other" }] : [task(1), task(page)],
+            pagination: { page, page_size: 2, total: 6 },
+          });
+        }
         if (term === "unstable") {
           return Response.json({
             data: [{ task_id: page === 1 ? "bbbbbbbb-bbbb-4bbb-8bbb-000000000001" : "bbbbbbbb-bbbb-4bbb-8bbb-000000000002", workspace_id: workspaceId, title: `Unstable page ${page}` }],
@@ -192,8 +219,12 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
         const query = String(value(body, "q") ?? "");
         const page = Number(value(body, "page_index", "pageIndex") ?? 0);
         const scope = String(value(body, "scope") ?? "all");
-        if (query === "drive-folder") {
+        if (query === "drive-folder" || query === "drive-bounded") {
           const hit = (file_id: string, type = "blob") => ({ file_id, type, space_id: "space-a", path: ["duplicate name"], parent_id: "7" });
+          if (query === "drive-bounded") {
+            const items = page === 0 ? [hit("10"), hit("12")] : [hit("12"), hit("9007199254740993123"), hit("8", "folder")];
+            return Response.json({ items, page_index: page, has_more: page < 2 });
+          }
           const items = page === 0
             ? [hit("9"), hit("10"), hit("11"), hit("7", "folder")]
             : [hit("9007199254740993123"), hit("12", "doc"), hit("8", "folder")];
@@ -255,6 +286,7 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
       "octo://docs/d_docs_1?profile=other",
       "octo://docs/d_docs_2?profile=other",
     ]);
+    expect(docs.pages).toEqual(docs.candidates.map(row => [row.uri]));
     expect(docs.candidates[0]).toMatchObject({ type: "doc", excerpt: "indexed excerpt one", excerptSource: "index", contentAvailability: "not-fetched" });
     expect(docs.postSearchAssertionError).toMatch(/changed|different|CredentialSnapshot/i);
     const docsRequests = requests.filter((entry) =>
@@ -264,6 +296,16 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
     expect(docsRequests).toHaveLength(4);
     expect(docsRequests.filter((entry) => (value(entry.body, "cursor") ?? entry.query.get("cursor")) === "page-two")).toHaveLength(2);
     expect(docsRequests.every((entry) => entry.authorization === "Bearer bf_other_fixture")).toBe(true);
+    for (const action of [undefined, "reject", "abort"] as const) {
+      const before = requests.length;
+      const bounded = await searchInChild(env, {
+        kind: "docs", terms: ["bounded", "unauthorized"], profile: "other", maxCandidates: action ? 2 : 1,
+      }, false, action);
+      expect(bounded.pages).toEqual([[docs.candidates[0]!.uri]]);
+      expect(requests.slice(before).filter(entry => entry.path === "/v1/bot/docs/search")).toHaveLength(1);
+      if (action) expect(bounded.error?.message).toBe("controlled page stop");
+      else expect(bounded.warnings.join(" ")).toMatch(/limit.*incomplete/i);
+    }
 
     const workspaceId = "00000000-0000-4000-8000-000000000001";
     const loop = await searchInChild(env, { kind: "loop", terms: ["loop"], workspaceId, profile: "other" });
@@ -273,6 +315,11 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
       `octo://loop/workspaces/${workspaceId}/tasks/aaaaaaaa-aaaa-4aaa-8aaa-000000000002?profile=other`,
     ]);
     expect(requests.filter((entry) => entry.path === "/fleet/api/v1/tasks/_search").map((entry) => entry.query.get("page"))).toEqual(["1", "2"]);
+    const boundedLoop = await searchInChild(env, { kind: "loop", terms: ["bounded"], workspaceId, profile: "other", maxCandidates: 2 });
+    expect(boundedLoop.pages).toEqual(loop.candidates.map(row => [row.uri]));
+    expect(boundedLoop.candidates.map(row => row.uri)).toEqual(loop.candidates.map(row => row.uri));
+    expect(requests.filter(entry => entry.query.get("q") === "bounded").map(entry => entry.query.get("page"))).toEqual(["1", "2"]);
+    expect(boundedLoop.warnings.join(" ")).toMatch(/limit.*incomplete/i);
 
     const driveAll = await searchInChild(env, { kind: "drive", terms: ["drive-all"], profile: "other" });
     expect(driveAll.error).toBeUndefined();
@@ -322,9 +369,18 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
     const folderRequests = requests.filter(entry => entry.body?.q === "drive-folder");
     expect(folderRequests.map(entry => entry.body?.scope)).toEqual(["space", "space"]);
     expect(folderRequests.every(entry => entry.body?.space_id === "space-a")).toBe(true);
+    const beforeFolder = requests.length;
+    const boundedFolder = await searchInChild(env, { ...folderOptions, terms: ["drive-bounded"], folderId: "7", maxCandidates: 2 });
+    expect(boundedFolder.pages).toEqual([[folder.candidates[1]!.uri], [folder.candidates[0]!.uri]]);
+    expect(boundedFolder.candidates.map(row => row.uri)).toEqual(boundedFolder.pages.flat());
+    expect(boundedFolder.warnings.join(" ")).toMatch(/limit.*incomplete/i);
+    const folderCalls = requests.slice(beforeFolder);
+    expect(folderCalls.filter(entry => entry.body?.q === "drive-bounded").map(entry => entry.body?.page_index)).toEqual([0, 1]);
+    expect(folderCalls.filter(entry => entry.path.endsWith("/browse")).map(entry => entry.query.get("parent_id"))).toEqual(["7", "8"]);
     const denied = await searchInChild(env, { ...folderOptions, folderId: "403" });
     expect(denied.error?.errorType).toBe("permission");
     expect(denied.candidates).toEqual([]);
+    expect(denied.pages).toEqual([]);
 
     const driveFailure = await searchInChild(env, { kind: "drive", terms: ["drive-failure"], profile: "other" });
     expect(driveFailure.error).toBeUndefined();
@@ -363,10 +419,12 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
     const unstableLoop = await searchInChild(env, { kind: "loop", terms: ["unstable"], workspaceId, profile: "other" });
     expect(unstableLoop.error).toBeUndefined();
     expect(unstableLoop.candidates).toHaveLength(1);
+    expect(unstableLoop.pages).toEqual([[unstableLoop.candidates[0]!.uri]]);
     expect(unstableLoop.warnings.some((warning) => /changed pagination metadata/i.test(warning))).toBe(true);
 
     const changedDuringSearch = await searchInChild(env, { kind: "docs", terms: ["rotate"], profile: "other" });
     expect(changedDuringSearch.error?.message).toMatch(/identity|credential|gateway|changed/i);
+    expect(changedDuringSearch.pages).toEqual([]);
     expect(requests.filter((entry) => entry.path === "/v1/bot/docs/search" && value(entry.body, "keyword", "q") === "rotate")).toHaveLength(1);
 
     const taskEnv: Record<string, string | undefined> = { ...env, OCTO_CREDENTIAL_MODE: "task", OCTO_TASK_TOKEN: "bf_task_fixture" };
@@ -433,14 +491,21 @@ test("IM search follows mixed cursors, enforces channel identity and rejects app
       `octo://im/threads/g____t/messages/${hit.message_id}`, `octo://im/users/g____t/messages/${hit.message_id}`,
     ]);
     expect(global.warnings.join(" ")).toContain("user_key");
+    expect(global.pages).toEqual([global.candidates.map(row => row.uri)]);
     expect(requests[1]?.cursor).toBe("second");
     const channel = { channel_id: hit.channel_id, channel_type: hit.channel_type };
     const scoped = await searchInChild({ ...env, OCTO_TOKEN: "bf_search_fixture" }, { ...options, channel });
     expect(scoped.candidates.map(row => row.uri)).toEqual([`octo://im/threads/g____t/messages/${hit.message_id}`]);
     expect(requests[2]).toMatchObject(channel);
+    expect(scoped.pages).toEqual([[scoped.candidates[0]!.uri]]);
     const blocked = await searchInChild({ ...env, OCTO_TOKEN: "app_search_fixture" }, options);
     expect(blocked.error?.message).toMatch(/app_bot|app bot/i);
     expect(requests).toHaveLength(3);
+    const bounded = await searchInChild(env, { ...options, terms: ["release", "unused"], maxCandidates: 1 });
+    expect(bounded.pages).toEqual([[global.candidates[0]!.uri]]);
+    expect(bounded.candidates.map(row => row.uri)).toEqual(bounded.pages.flat());
+    expect(bounded.warnings.join(" ")).toMatch(/limit.*incomplete/i);
+    expect(requests).toHaveLength(5);
   } finally {
     server.stop(true);
     await rm(home, { recursive: true, force: true });

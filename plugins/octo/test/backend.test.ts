@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
-import { readDocument, writeDocument } from "../src/backend.ts";
+import { documentPages, listDocuments, readDocument, writeDocument } from "../src/backend.ts";
 
 const fixtureEnv = [
   "OMP_OCTO_BACKEND_FIXTURE_STATE",
@@ -49,6 +49,8 @@ async function requestBody() {
 
 if (hasSequence("config", "show")) {
   respond({ api_base_url: "https://octo-fixture.invalid", api_base_url_source: "profile" });
+} else if (hasSequence("docs", "list")) {
+  respond(state.pages[args[args.indexOf("--page") + 1]]);
 } else if (hasSequence("docs", "get")) {
   respond(state.metadata);
 } else if (hasSequence("docs", "content", "get")) {
@@ -125,6 +127,56 @@ afterEach(() => {
 });
 
 describe("Octo document backend", () => {
+  test("reads only the requested whole pages and retains the global document count", async () => {
+    const fixture = installFixture({ pages: {
+      3: { total: 11, items: [4, 5] },
+      4: { total: 11, items: [6, 7] },
+      7: { total: 11, items: [] },
+    } });
+    expect(await listDocuments(undefined, "work", { firstPage: 3, pageSize: 2, end: 7 }))
+      .toEqual({ total: 11, items: [4, 5, 6, 7] });
+    expect(fixture.calls().map(args => ["--page", "--pageSize", "--profile"].map(flag => flagValue(args, flag))))
+      .toEqual([["3", "2", "work"], ["4", "2", "work"]]);
+    expect(await listDocuments(undefined, undefined, { firstPage: 7, pageSize: 2, end: 13 }))
+      .toEqual({ total: 11, items: [] });
+  });
+
+  test("streams documents on demand and follows the server's first page size", async () => {
+    const fixture = installFixture({ pages: {
+      1: { total: 5, page_size: 2, items: [0, 1] },
+      2: { total: 5, page_size: 2, items: [2, 3] },
+    } });
+    for await (const page of documentPages()) {
+      expect(page).toEqual({ total: 5, items: [0, 1] });
+      break;
+    }
+    expect(fixture.calls().map(args => flagValue(args, "--page"))).toEqual(["1"]);
+    expect(await listDocuments(undefined, undefined, { firstPage: 1, pageSize: 3, end: 3 }))
+      .toEqual({ total: 5, items: [0, 1, 2, 3] });
+    expect(flagValue(fixture.calls().at(-1)!, "--pageSize")).toBe("2");
+  });
+
+  test("rejects shifted and prematurely empty document pages even for bounded reads", async () => {
+    installFixture({ pages: {
+      1: { total: 12, pageSize: 2, items: [0, 1] },
+      2: { total: 12, pageSize: 3, items: [3, 4, 5] },
+      3: { total: 12, items: [] },
+    } });
+    for (const firstPage of [1, 2]) {
+      await expect(listDocuments(undefined, undefined, { firstPage, pageSize: 2, end: 4 })).rejects.toThrow(/pagination/);
+    }
+    await expect(listDocuments(undefined, undefined, { firstPage: 3, pageSize: 2, end: 5 }))
+      .rejects.toThrow(/ended before/);
+  });
+
+  test("does not present a changed document count as a complete window", async () => {
+    installFixture({ pages: {
+      1: { total: 4, items: [0, 1] },
+      2: { total: 2, items: [] },
+    } });
+    await expect(listDocuments(undefined, undefined, { firstPage: 1, pageSize: 2, end: 4 })).rejects.toThrow(/pagination/);
+  });
+
   test("reads ordinary documents as Markdown with their base-version snapshot", async () => {
     const fixture = installFixture({
       metadata: { docId: "d_guide", docType: "doc", title: "Guide" },

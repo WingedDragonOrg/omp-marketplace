@@ -1,17 +1,19 @@
 import type { DriveCredentialBinding } from "./drive-crud.ts";
 import { runLoopCliWithCredentialPin } from "./loop-backend.ts";
-import type { ListQuery } from "./resource-query.ts";
+import type { ListQuery, PageWindow } from "./resource-query.ts";
 
 export interface ResourceContext extends DriveCredentialBinding {
   readonly signal?: AbortSignal;
   readonly cwd: string;
   readonly path: string;
   readonly query?: ListQuery;
+  readonly pages?: PageWindow;
   readonly imMessageSeq?: number;
 }
 
 export interface ResourceRoute {
   readonly collection?: boolean;
+  readonly pageSize?: number;
   readonly schema: Record<string, unknown>;
   readonly read?: (ctx: ResourceContext) => Promise<unknown>;
   readonly messageView?: (data: unknown) => { text: string; editable: boolean; partial?: boolean };
