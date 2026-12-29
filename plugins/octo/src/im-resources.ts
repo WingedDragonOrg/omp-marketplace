@@ -1,5 +1,8 @@
 import { isRecord, OctoCliError } from "./backend.ts";
 import { imChannel, imMessageUri, validImId, validMessageId, type ImChannel } from "./im-channels.ts";
+import { imWindow } from "./im-search.ts";
+import { chatKey, downloadFile, sendFile } from "./im-transfer.ts";
+import { sameLoopIdentity } from "./loop-backend.ts";
 import { planPages } from "./resource-query.ts";
 import { request, scopedPath, type ResourceContext, type ResourceMatcher, type ResourceRoute } from "./resource.ts";
 
@@ -77,7 +80,37 @@ function payloadOf(row: Row): Row {
   const value: unknown = typeof row.payload === "string"
     ? JSON.parse(Buffer.from(row.payload, "base64").toString("utf8")) : row.payload;
   if (!isRecord(value)) throw new Error("Expected an IM message payload object");
+  if (value.type === 8 && value.url !== undefined) {
+    const key = chatKey(value.url);
+    const url = key ? `file/preview/${key}` : undefined;
+    if (url !== value.url) return { ...value, url };
+  }
   return value;
+}
+
+// A sync-verified position is a hint only. Retaining the pin would also retain its credential snapshot.
+type Position = { identity: ResourceContext["pin"]["identity"]; gateway: string; seq: number };
+type Positions = { manager: object; generation: number; entries: Map<string, Position> };
+const positionsKey = Symbol.for("oh-my-pi.octo.im.positions.v1");
+const shared = globalThis as typeof globalThis & { [positionsKey]?: WeakMap<object, Positions> };
+const positions = shared[positionsKey] ??= new WeakMap<object, Positions>();
+
+function positionsFor({ binding }: ResourceContext) {
+  const { manager, session, generation } = binding;
+  const previous = positions.get(session);
+  if (previous?.manager === manager && previous.generation === generation) return previous.entries;
+  const entries = new Map<string, Position>();
+  positions.set(session, { manager, generation, entries });
+  return entries;
+}
+
+function sameChannel(row: Row, channel: ImChannel) {
+  if (row.channel_type !== channel.channel_type) return false;
+  if (row.channel_id === channel.channel_id) return true;
+  // DM sync can return the internal peer pair rather than the public peer ID.
+  if (channel.channel_type !== 1 || typeof row.channel_id !== "string") return false;
+  const pair = row.channel_id.split("@");
+  return pair.length === 2 && pair.every(validImId) && pair.includes(channel.channel_id);
 }
 
 async function history(ctx: ResourceContext, channel: ImChannel, id?: string) {
@@ -85,7 +118,11 @@ async function history(ctx: ResourceContext, channel: ImChannel, id?: string) {
   const uriOnly = ctx.query?.fields?.length === 1 && ctx.query.fields[0] === "uri" && !ctx.query.sort;
   const items = [];
   const target = id ? Infinity : (ctx.query?.offset ?? 0) + (ctx.query?.limit ?? 50);
-  const exact = id ? ctx.imMessageSeq : undefined;
+  const key = id && imMessageUri(channel, id, selected);
+  const entries = key ? positionsFor(ctx) : undefined;
+  const known = key ? entries?.get(key) : undefined;
+  const exact = id ? ctx.imMessageSeq ?? (known && known.gateway === ctx.pin.gateway &&
+    sameLoopIdentity(known.identity, ctx.pin.identity) ? known.seq : undefined) : undefined;
   let start = exact ?? 0;
   for (;;) {
     const limit = exact === undefined ? Math.min(200, target - items.length) : 1;
@@ -104,7 +141,7 @@ async function history(ctx: ResourceContext, channel: ImChannel, id?: string) {
         throw new Error("Invalid IM history sequence or repeated page");
       }
       oldest = Math.min(oldest, seq);
-      if (row.channel_type !== channel.channel_type || (channel.channel_type !== 1 && row.channel_id !== channel.channel_id)) {
+      if (!sameChannel(row, channel)) {
         throw new Error("Unexpected IM history channel");
       }
     }
@@ -113,8 +150,13 @@ async function history(ctx: ResourceContext, channel: ImChannel, id?: string) {
       if (row.is_deleted) continue;
       const mid = messageId(row);
       if (id && mid !== id) continue;
-      // DM sync may return an internal pair ID, but subsequent commands address the peer.
-      if (id) return { ...row, ...channel, message_id: mid, payload: payloadOf(row) };
+      if (id && entries && key) {
+        const payload = payloadOf(row);
+        entries.delete(key);
+        if (entries.size >= 2048) entries.delete(entries.keys().next().value!);
+        entries.set(key, { identity: ctx.pin.identity, gateway: ctx.pin.gateway, seq: row.message_seq as number });
+        return { ...row, ...channel, message_id: mid, payload };
+      }
       const uri = imMessageUri(channel, mid, selected);
       items.push(uriOnly ? { uri } : { ...row, ...channel, message_id: mid, payload: payloadOf(row), uri });
     }
@@ -141,7 +183,8 @@ function messageView(data: unknown) {
   if (data.partial && typeof data.snippet === "string") return { text: data.snippet, editable: false, partial: true };
   const payload = payloadOf(data);
   if (payload.type === 1 && typeof payload.content === "string") return { text: payload.content, editable: true };
-  return { text: JSON.stringify(payload, null, 2), editable: payload.type !== 1 && Number.isInteger(payload.type) };
+  const editable = payload.type !== 1 && Number.isInteger(payload.type) && (payload.type !== 8 || !!payload.url);
+  return { text: JSON.stringify(payload, null, 2), editable };
 }
 
 function sendPayload(body: Row) {
@@ -154,23 +197,33 @@ function sendPayload(body: Row) {
   return payload;
 }
 
+async function send(ctx: ResourceContext, channel: ImChannel, payload: Row) {
+  const { data } = await request(ctx, ["message", "send"], { ...channel, payload });
+  const receipt = isRecord(data) ? data : undefined;
+  const id = receipt?.message_idstr || receipt?.message_id;
+  if (!validMessageId(id)) {
+    throw new OctoCliError("IM send returned no exact message ID; check the conversation before retrying", "unknown");
+  }
+  return { ...receipt, message_id: id, uri: imMessageUri(channel, id, ctx.pin.profile) };
+}
+
 function messages(channel: ImChannel): ResourceRoute {
   return {
     collection: true, operation: "create",
-    schema: { operations: [{ ...list, description: "Newest messages first, default 50. Use limit and offset for older messages." }, {
-      tool: "write", action: "create", format: "json", fields: { content: "Text", payload: "Raw IM object with integer type" },
-      example: { content: "Hello" }, effects: "Send exactly one of content or payload to this channel. May notify recipients.",
-    }] },
+    schema: { operations: [
+      { ...list, description: "Newest first, default 50. Use limit and offset for older messages." },
+      { tool: "glob", action: "list", description: "Append /* to list recent message URIs." },
+      { tool: "grep", action: "search", description: "Search this channel's indexed messages by pattern." },
+      { tool: "find", action: "search", description: "Search this channel with a question and grep_keywords." },
+      { tool: "write", action: "send-file", description: "Append /_actions/send-file to upload and send a workspace file.", example: { path: "report.pdf" } },
+      {
+        tool: "write", action: "create", format: "json", fields: { content: "Text", payload: "Raw IM object with integer type" },
+        example: { content: "Hello" }, effects: "Send exactly one of content or payload to this channel. May notify recipients.",
+      },
+    ] },
     read: ctx => history(ctx, channel),
     async write(ctx, body) {
-      const payload = sendPayload(body);
-      const { data } = await request(ctx, ["message", "send"], { ...channel, payload });
-      const receipt = isRecord(data) ? data : undefined;
-      const id = receipt?.message_idstr || receipt?.message_id;
-      if (!validMessageId(id)) {
-        throw new OctoCliError("IM send returned no exact message ID; check the conversation before retrying", "unknown");
-      }
-      return { ...receipt, message_id: id, uri: imMessageUri(channel, id, ctx.pin.profile) };
+      return send(ctx, channel, sendPayload(body));
     },
   };
 }
@@ -178,8 +231,13 @@ function messages(channel: ImChannel): ResourceRoute {
 function message(channel: ImChannel, id: string): ResourceRoute {
   return {
     operation: "update", messageView,
-    schema: { operations: [get, { tool: "edit", action: "hashline", requires: "read",
-      effects: "Edit your own message as text or same-type JSON. User-key previews are read-only." }] },
+    schema: { operations: [
+      get,
+      { tool: "read", action: "context", description: "Append /context for read-only index snippets and message URIs." },
+      { tool: "write", action: "download", description: "For file messages append /_actions/download to save a new workspace file.", example: { path: "copy.pdf" } },
+      { tool: "edit", action: "hashline", requires: "read",
+        effects: "Edit your own message as text or same-type JSON. User-key previews are read-only. Read again to verify visible content." },
+    ] },
     read: ctx => ctx.pin.identity.bot_kind === "user_key" ? preview(ctx, channel, id) : history(ctx, channel, id),
     async write(ctx, body, snapshot) {
       if (!isRecord(snapshot) || snapshot.message_id !== id || snapshot.channel_id !== channel.channel_id ||
@@ -193,7 +251,7 @@ function message(channel: ImChannel, id: string): ResourceRoute {
       const { data } = await request(ctx, ["message", "edit"], {
         ...channel, message_id: id, message_seq: snapshot.message_seq, content_edit: JSON.stringify(payload),
       });
-      return data;
+      return { edit: "accepted", visibility: "unverified", response: data };
     },
   };
 }
@@ -217,7 +275,21 @@ export const matchIm: ResourceMatcher = segments => {
   if (!channel) return;
   if (resource === "messages") {
     if (segments.length === 4) return messages(channel);
-    if (segments.length === 5 && validMessageId(child)) return message(channel, child);
+    if (segments.length === 6 && child === "_actions" && segments[5] === "send-file") {
+      return sendFile(channel, send);
+    }
+    if (!validMessageId(child)) return;
+    if (segments.length === 5) return message(channel, child);
+    if (segments.length === 6 && segments[5] === "context") return {
+      schema: { operations: [{ ...get, description: "Read-only search index snippets around this message, not full messages." }] },
+      async read(ctx) {
+        const { data } = await request(ctx, ["message", "search", "around"], { ...channel, anchor_message_id: child, page_size: 20 });
+        return imWindow(data, channel, child, ctx.pin.profile);
+      },
+    };
+    if (segments.length === 7 && segments[5] === "_actions" && segments[6] === "download") {
+      return downloadFile(channel, child, ctx => history(ctx, channel, child));
+    }
     return;
   }
   if (kind === "threads" && segments.length === 3) {

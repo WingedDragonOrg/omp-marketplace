@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { driveFolderWrite, matchDrive } from "../src/drive-resources.ts";
 import type { ResourceContext } from "../src/resource.ts";
+import { withDownloadFile, withUploadFile } from "../src/workspace-transfer.ts";
 
 const id = "18446744073709551615";
 const folder = ["drive", "spaces", "shared:fixture", "folders", id];
@@ -29,6 +30,10 @@ test("Drive writes require exact paths and reject numeric IDs, unknown fields an
     await expect(write("copies")(ctx, { parent_id: 10 })).rejects.toThrow(/parent_id/);
     await expect(write("shares")(ctx, { permission: "admin" })).rejects.toThrow(/permission/);
     await expect(write("shares")(ctx, { file_id: "2" })).rejects.toThrow(/file_id/);
+    const save = write("_actions/save-as");
+    await expect(save(ctx, { name: "copy.md", content: "body" })).rejects.toThrow(/read.*content/i);
+    await expect(save(ctx, { name: "copy.md", content: 1 })).rejects.toThrow(/content.*string/i);
+    await expect(save(ctx, { name: "copy.md", content: "body", parent_id: "0" })).rejects.toThrow(/parent_id/);
     const upload = driveFolderWrite({ type: "upload" }, folder)!.write!;
     for (const path of ["../secret", join(home, "secret"), "escape/secret", "link"]) {
       await expect(upload(ctx, { type: "upload", path })).rejects.toThrow(/workspace|symlink|regular file/i);
@@ -40,6 +45,30 @@ test("Drive writes require exact paths and reject numeric IDs, unknown fields an
     expect(await readFile(join(home, "secret"), "utf8")).toBe("outside");
   } finally {
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("workspace transfers preserve upload names and refuse files or symlinks created during download", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "transfer-safety-"));
+  const ctx = { cwd } as ResourceContext;
+  try {
+    await writeFile(join(cwd, "source.bin"), bytes);
+    await withUploadFile(ctx, "source.bin", async staged => {
+      expect(basename(staged)).toBe("source.bin");
+      await writeFile(join(cwd, "source.bin"), "changed");
+      expect(new Uint8Array(await readFile(staged))).toEqual(bytes);
+    });
+    const target = join(cwd, "new.bin");
+    await expect(withDownloadFile(ctx, "new.bin", async staged => {
+      await writeFile(staged, bytes);
+      await writeFile(target, "existing");
+    })).rejects.toThrow(/exist/i);
+    expect(await readFile(target, "utf8")).toBe("existing");
+    await expect(withDownloadFile(ctx, "other.bin", async staged => {
+      await symlink(target, staged);
+    })).rejects.toThrow(/symlink|regular file/i);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
   }
 });
 

@@ -116,10 +116,12 @@ export class OctoCliError extends Error {
   }
 }
 
-type MutationResource = "document" | "comment" | "task" | "drive" | "drive-mount" | "message";
+type MutationResource = "document" | "comment" | "task" | "drive" | "drive-mount" | "message" | "attachment";
 
 function mutationResource(args: readonly string[]): MutationResource | undefined {
   if (args[0] === "message" && (args[1] === "send" || args[1] === "edit")) return "message";
+  if (args[0] === "file" && args[1] === "upload" ||
+      args[0] === "loop" && args[1] === "attachment" && args[2] === "upload") return "attachment";
   if (
     (args[0] === "docs" && (
       args[1] === "create" ||
@@ -173,6 +175,12 @@ function canceledError(
     return new OctoCliError(`${reason.message}; the write was not started.`, "rejected", undefined, "AbortError");
   }
   const detail = diagnostics ? ` CLI diagnostics: ${diagnostics}` : "";
+  if (resource === "attachment") {
+    return new OctoCliError(
+      `${reason.message}${detail}; the attachment may have been uploaded; verify the transfer before retrying.`,
+      "unknown", undefined, "AbortError",
+    );
+  }
   if (resource === "message") {
     return new OctoCliError(
       `${reason.message}${detail}; the message mutation may have been submitted; check the conversation before retrying.`,

@@ -1,5 +1,6 @@
 import { isRecord } from "./backend.ts";
 import { loopTaskGuide } from "./loop-task-crud.ts";
+import { scopedPath } from "./resource.ts";
 
 const documentFields = ["title", "content"];
 const fileFields = ["type", "name", "content"];
@@ -39,6 +40,11 @@ export function resourceSchema(path: string, resource: SchemaResource) {
   const edit = { tool: "edit", action: "hashline", requires: "read" };
   const create = { tool: "write", action: "create", format: "json" };
   const update = { tool: "write", action: "update", requires: "read" };
+  const glob = { tool: "glob", action: "list URIs", path: scopedPath({ path }, "*") };
+  const search = [
+    { tool: "grep", action: "match readable text", resume: "Continue with nextPath and the same pattern and options" },
+    { tool: "find", action: "judge relevance", resume: "Continue with nextPath and the same query and grep_keywords" },
+  ];
   switch (resource) {
     case "docs":
     case "html": {
@@ -47,7 +53,7 @@ export function resourceSchema(path: string, resource: SchemaResource) {
         ...create, fields: documentFields, required: documentFields,
         example: { title: "Weekly", content: html ? "<h1>Weekly</h1>" : "# Weekly" },
         effects: html ? "Publish an HTML document" : "Create a document and import Markdown",
-      }] };
+      }, glob, ...search] };
     }
     case "document":
     case "comment":
@@ -69,13 +75,16 @@ export function resourceSchema(path: string, resource: SchemaResource) {
         ...create, fields: mountedFields, required: mountedFields, type,
         example: { type, title: "Notes", content: type === "html" ? "<p>Notes</p>" : "# Notes" },
         effects: "Create and mount a document; creation may succeed even if mounting fails",
-      }))] };
+      })), glob, ...search] };
     case "node":
       return { path, operations: [detail, { ...edit, action: "MV", effects: "Move or rename the node" }] };
     case "mount":
       return { path, operations: [{ tool: "write", action: "recover mount", example: "", effects: "Check or recover an existing document mount" }] };
     case "tasks":
-      return { path, operations: [read, { ...create, ...loopTaskGuide("create") }] };
+      return { path, operations: [read, { ...create, ...loopTaskGuide("create") }, {
+        tool: "read", action: "get by identifier", path: scopedPath({ path }, "OCTO-1859"),
+        effects: "Resolve one exact task in this workspace. Use the returned UUID path for updates.",
+      }] };
     case "task":
       return { path, operations: [detail, { ...update, format: "partial JSON", ...loopTaskGuide("update") }, edit] };
     case "comments":
@@ -83,11 +92,19 @@ export function resourceSchema(path: string, resource: SchemaResource) {
       return { path, operations: [read, {
         ...create, fields: commentFields, required: ["content"], example: { content: "回复内容" },
         attachment_ids: "UUID[]", suppress_expert_ids: "UUID[]", effects: "May notify members or trigger experts",
-      }] };
+      }, ...search] };
     case "list":
-      return { path, operations: [read] };
+      if (!path.startsWith("octo://drive/")) return { path, operations: [read] };
+      return { path, operations: [read, glob, ...search.map(op => ({
+        ...op, path: path.replace(/^octo:\/\/drive\/spaces\/?(?=\?|$)/, "octo://drive/"),
+      }))] };
     case "content":
+      return { path, operations: [{ ...detail, effects: "For a text blob, read the whole file before saving a new copy." }, {
+        tool: "write", action: "save-as", path: path.replace(/\/content(?=\?|$)/, "/_actions/save-as"),
+        requires: "read", fields: ["name", "content"], example: { name: "notes-v2.txt", content: "Updated text" },
+        effects: "Upload a new text file in the same folder; the original node and shares stay unchanged.",
+      }] };
     case "workspace":
-      return { path, operations: [detail] };
+      return { path, operations: [detail, ...search] };
   }
 }

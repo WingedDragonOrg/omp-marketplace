@@ -1,7 +1,7 @@
 {
   "name": "octo",
-  "version": "1.1.1",
-  "description": "Read, send, edit and search Octo messages, and work with Docs, Drive and Loop using native Oh My Pi tools",
+  "version": "1.2.0",
+  "description": "Search and edit Octo messages, Docs, HTML, Drive files and Loop tasks with native Oh My Pi tools. Resume searches and transfer attachments.",
   "private": true,
   "type": "module",
   "omp": {

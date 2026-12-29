@@ -359,11 +359,18 @@ try {
   result.drive.folder = await invoke("read", { path: "octo://drive/spaces/shared%3Afixture/folders/9007199254740993/" }, "drive-folder");
   result.drive.encodedSpace = await invoke("read", { path: "octo://drive/spaces/space%2Fwith%3F%23" }, "drive-encoded-space");
   result.drive.write = await invoke("write", { path: "octo://drive/", content: "not writable" }, "drive-list-write");
+  result.drive.direct = await invoke("glob", { path: "octo://drive/spaces/shared%3Afixture/*" }, "drive-root-glob");
+  result.drive.nested = await invoke("glob", { path: "octo://drive/spaces/shared%3Afixture/folders/9007199254740993/*" }, "drive-folder-glob");
+  result.drive.unseen = await invoke("write", {
+    path: "octo://drive/files/2/_actions/save-as", content: JSON.stringify({ name: "copy.txt", content: "replacement" }),
+  }, "drive-unseen-save-as");
   result.octo.path = "octo://docs/d_octouri";
   result.octo.read = await invoke("read", { path: result.octo.path }, "octo-read");
   if (result.octo.read.isError) throw new Error("Docs URI read failed (" + result.octo.path + "): " + result.octo.read.text);
   result.octo.readApproval = tier("read", { path: result.octo.path });
   result.octo.httpsRead = await invoke("read", { path: "https://im.deepminer.com.cn/d/d_octouri" }, "octo-https-read");
+  result.octo.mountedRead = await invoke("read", { path: "https://im.deepminer.com.cn/d/d_octouri?sp=shared%3Afixture" }, "octo-mounted-read");
+  result.octo.duplicateSpace = await invoke("read", { path: "https://im.deepminer.com.cn/d/d_octouri?sp=a&sp=b" }, "octo-duplicate-space");
   const octoEditInput = patch(header(result.octo.read.text), 3, "A changed");
   result.octo.editApproval = tier("edit", { input: octoEditInput });
   result.octo.edit = await invoke("edit", { input: octoEditInput }, "octo-edit");
@@ -617,6 +624,13 @@ try {
     expect(result.drive.encodedSpace.isError).toBe(false);
     expect(result.drive.encodedSpace.text).toContain("Encoded space item");
     expect(result.drive.write.isError).toBe(true);
+    expect(result.drive.direct.isError).toBe(false);
+    expect(result.drive.direct.text).toContain("octo://drive/spaces/shared%3Afixture/folders/9007199254740993");
+    expect(result.drive.direct.text).not.toContain("octo://drive/files/2");
+    expect(result.drive.nested.isError).toBe(false);
+    expect(result.drive.nested.text).toContain("octo://drive/files/2");
+    expect(result.drive.unseen.isError).toBe(true);
+    expect(result.drive.unseen.text).toContain("octo://drive/files/2/content");
 
     expect(result.provenance).toEqual({
       read: { source: "builtin", builtIn: true },
@@ -638,15 +652,21 @@ try {
     expect(result.octo.read.text).toContain("A one");
     expect(result.octo.httpsRead.isError).toBe(false);
     expect(result.octo.httpsRead.text).toContain("A one");
+    expect(result.octo.mountedRead.isError).toBe(false);
+    expect(result.octo.mountedRead.text).toContain(result.octo.path);
+    expect(result.octo.mountedRead.text).toContain("A one");
+    expect(result.octo.duplicateSpace.isError).toBe(true);
     expect(result.octo.httpsAfterEdit.isError).toBe(false);
     expect(result.octo.httpsAfterEdit.text).toContain("A changed");
     expect(result.octo.read.text).toContain(result.octo.path);
     expect(result.octo.editApproval).toBe("write");
     expect(result.octo.edit.isError).toBe(false);
     expect(result.octo.edit.text).toContain(result.octo.path);
+    expect(result.octo.edit.text).toContain('"verify":"' + result.octo.path + '"');
     expect(result.octo.writeApproval).toBe("write");
     expect(result.octo.write.isError).toBe(false);
     expect(result.octo.write.text).toContain("octo://docs/d_write");
+    expect(result.octo.write.text).toContain('"verify":"octo://docs/d_write"');
     expect(result.help.index.isError).toBe(false);
     for (const [name, topic] of Object.entries({
       read: "octo://_help", write: "/messages", edit: "hashline", glob: "octo://im/groups/*",

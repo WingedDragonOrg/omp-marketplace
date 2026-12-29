@@ -84,10 +84,12 @@ import {
   moveDriveNode,
   readDriveContent,
   readDriveNode,
+  readPinnedDocument,
   type DriveCredentialBinding,
   type DriveMoveTarget,
   type DriveMutationResult,
   type DriveNodeSnapshot,
+  type DriveTextContent,
 } from "./drive-crud.ts";
 import { documentPages, isRecord, listDocuments, OctoCliError, readDocument, runOctoCliEnvelope, writeDocument, type OctoDocument } from "./backend.ts";
 import { browserPath, linkOctoResources, type BrowserTarget } from "./browser-links.ts";
@@ -98,8 +100,9 @@ import { createDriveFile, createMountedDocument, createStandaloneDocument, mount
 import { getNativeHelp, isNativeHelpNamespace, octoToolHints, type NativeHelpNamespace } from "./native-help.ts";
 import { commentFields, parseCreationBody, resourceSchema, type SchemaResource } from "./native-schema.ts";
 import { applyListQuery, listEnd, planPages, type ListQuery } from "./resource-query.ts";
-import { linksFor, listRequest, localDirectory, receipt, resourceTarget, type ResourceTarget } from "./resource-router.ts";
-import type { ResourceContext } from "./resource.ts";
+import { failureReceipt, linksFor, listRequest, localDirectory, receipt, resourceReceipt, resourceTarget, type ResourceTarget } from "./resource-router.ts";
+import { discoveryGlob, listDiscoveryGlob, readAlias, type ResolvedAlias } from "./native-discovery.ts";
+import { request as resourceRequest, type ResourceContext } from "./resource.ts";
 import { imGlob } from "./im-resources.ts";
 import {
   assertOctoSearchReadBinding,
@@ -144,6 +147,7 @@ type OctoSearchReadRequest = Readonly<{
   profile?: string;
   binding: LoopCredentialPinBinding;
   imMessageSeq?: number;
+  comment?: { uri: string; content: string };
   assertBinding: typeof assertOctoSearchReadBinding;
 }>;
 
@@ -502,6 +506,7 @@ type OperationLease = GenerationRef & {
 };
 type LoopTaskReadSnapshot = LoopRead<Readonly<Record<string, unknown>>>;
 type ResourceSnapshot = { pin: LoopCredentialPin; binding: LoopCredentialPinBinding; data: unknown };
+type AliasRead = DriveCredentialBinding & ResolvedAlias;
 type OctoSessionState = {
   session: ToolSession;
   manager: object;
@@ -519,6 +524,7 @@ type OctoSessionState = {
   htmlFiles: Map<string, string>;
   imFiles: Map<string, string>;
   driveNodes: Map<string, DriveNodeSnapshot>;
+  driveContents: Map<string, DriveTextContent>;
   resources: Map<string, ResourceSnapshot>;
   pendingWrites: Set<Promise<void>>;
   rootPromise?: Promise<string>;
@@ -722,7 +728,7 @@ const PATCH_MOVE_HEADER = /^(\*\*\*\s+Move to:\s*)([^\r\n]+)$/i;
 const IM_MOVE_TARGET = /^\s*MV\s+["']?octo:\/\/im(?:[/?#]|$)/i;
 const SESSION_MANAGER_CALL_LIMIT = 128;
 const EXTENSION_SESSION_PROMPT =
-  "Use native tools for Octo Docs, HTML, Drive, Loop and IM. Read octo:// for entry points, octo://_help for all guides or octo://<domain>/_help for one. Read <path>/_schema for operations and examples; read the actual instance before updating. Keep ?profile=<name> last. Verify unknown writes instead of retrying.";
+  "Use native tools for Octo Docs, HTML, Drive, Loop and IM. Read octo:// for entry points, octo://_help for all guides or octo://<domain>/_help for one. Read <path>/_schema for operations and examples; read the actual instance before updating. Keep ?profile=<name> last. Resume interrupted searches with nextPath; read links.verify to check outcomes. Verify unknown writes instead of retrying.";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -1588,6 +1594,8 @@ class OctoNativeRuntime {
     callId: string;
     sourcePath?: string;
     searchRead?: OctoSearchReadRequest;
+    alias?: AliasRead;
+    driveContent?: DriveTextContent;
     message?: { path: string; partial?: boolean; snapshot?: ResourceSnapshot };
   }>();
   #managerStates = new WeakMap<object, ManagerState>();
@@ -1834,6 +1842,7 @@ class OctoNativeRuntime {
         htmlFiles: new Map(),
         imFiles: new Map(),
         driveNodes: new Map(),
+        driveContents: new Map(),
         pendingWrites: new Set(),
       };
       this.#toolStates.set(session, state);
@@ -2249,6 +2258,7 @@ class OctoNativeRuntime {
     state.htmlFiles.clear();
     state.imFiles.clear();
     state.driveNodes.clear();
+    state.driveContents.clear();
     state.resources.clear();
     await Promise.allSettled([...state.pendingWrites]);
     if (state.rootPromise) {
@@ -2315,10 +2325,15 @@ async function resolveLoopResource(
         ...task, uri: `octo://loop/workspaces/${route.workspaceId}/tasks/${task.task_id}${profileSuffix(route.profile)}`,
       })));
     case "task": {
-      const binding = searchRead?.binding ?? nativeLoopBinding(lease, callId);
-      const pin = await captureLoopCredentialPin(route.profile, binding, lease.signal);
+      const alias = runtime.nativeToolCallContext.getStore()?.alias;
+      const binding = alias?.binding ?? searchRead?.binding ?? nativeLoopBinding(lease, callId);
+      const pin = alias?.pin ?? await captureLoopCredentialPin(route.profile, binding, lease.signal);
       const result = await readLoopTaskWithCredentialPin(route.workspaceId, route.taskId, pin, binding, lease.signal);
       runtime.assertCurrent(lease);
+      if (alias?.task && (result.data.identifier !== alias.task.identifier ||
+          !alias.task.workspaceVerified && result.data.workspace_id === undefined)) {
+        throw new Error("Loop task detail did not match the requested identifier and workspace");
+      }
       let sourcePath: string | undefined;
       if (!searchRead) {
         const state = await runtime.sessionState(session, lease);
@@ -2338,6 +2353,11 @@ async function resolveLoopResource(
     case "comments":
       return json((await readLoopComments(route.workspaceId, route.taskId, lease.signal, route.profile, pages)).data);
     case "comment": {
+      if (searchRead?.comment) {
+        const { uri, content } = searchRead.comment;
+        if (uri !== route.canonicalPath || route.selector) throw new Error("Octo search comment path changed before read");
+        return { url: uri, content, contentType: "text/plain", size: Buffer.byteLength(content), immutable: false };
+      }
       const snapshot = await readLoopComment(
         route.workspaceId,
         route.taskId,
@@ -2389,8 +2409,8 @@ async function readResource(
   } else {
     if (!route.read) throw new Error("Write-only resource; read its _schema for the contract");
     const call = runtime.nativeToolCallContext.getStore();
-    const binding = call?.searchRead?.binding ?? nativeLoopBinding(lease, callId);
-    const pin = await captureLoopCredentialPin(profile, binding, lease.signal);
+    const binding = call?.alias?.binding ?? call?.searchRead?.binding ?? nativeLoopBinding(lease, callId);
+    const pin = call?.alias?.pin ?? await captureLoopCredentialPin(profile, binding, lease.signal);
     data = await route.read({
       path, pin, binding, cwd: session.cwd, signal: lease.signal, ...plan, imMessageSeq: call?.searchRead?.imMessageSeq,
     });
@@ -2504,6 +2524,14 @@ const octoProtocol: ProtocolHandler = {
       lease ??= runtime.beginOperation(session, context?.signal);
     try {
       runtime.assertCurrent(lease);
+      if (call?.alias) {
+        const { path, binding, pin } = call.alias;
+        if (rawPath !== path || binding.session !== session || binding.manager !== lease.manager ||
+            binding.generation !== lease.generation || selectedOctoReadProfile(session, rawPath) !== pin.profile) {
+          throw new Error("Octo link target or identity changed before read");
+        }
+        await assertLoopCredentialPinCurrent(pin, binding, lease.signal);
+      }
       if (searchRead) {
         assertOctoSearchReadGeneration(searchRead, lease, session, rawPath);
         const bound = await searchRead.assertBinding(
@@ -2560,7 +2588,7 @@ const octoProtocol: ProtocolHandler = {
           return { url: html.route.canonicalPath, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
         }
         if (query) throw new Error("List parameters require a collection");
-        const binding = nativeLoopBinding(lease, callId);
+        const binding = searchRead?.binding ?? nativeLoopBinding(lease, callId);
         const pin = await captureLoopCredentialPin(html.route.profile, binding, lease.signal);
         const snapshot = await readHtmlDocument(html.route.docRef, {
           profile: html.route.profile,
@@ -2569,8 +2597,11 @@ const octoProtocol: ProtocolHandler = {
           signal: lease.signal,
         });
         runtime.assertCurrent(lease);
-        const sourcePath = await runtime.recordHtmlDocument(state, snapshot, lease);
-        runtime.nativeToolCallContext.getStore()!.sourcePath = sourcePath;
+        let sourcePath: string | undefined;
+        if (!searchRead) {
+          sourcePath = await runtime.recordHtmlDocument(state, snapshot, lease);
+          if (call) call.sourcePath = sourcePath;
+        }
         return {
           url: html.route.canonicalPath,
           content: snapshot.text,
@@ -2587,11 +2618,14 @@ const octoProtocol: ProtocolHandler = {
       if (drive.kind === "invalid") throw new Error(drive.message);
       if (drive.kind === "drive") {
         if (drive.route.kind === "node") {
-          const binding = searchRead?.binding ?? nativeLoopBinding(lease, callId);
-          const pin = await captureLoopCredentialPin(drive.route.profile, binding, lease.signal);
+          const binding = call?.alias?.binding ?? searchRead?.binding ?? nativeLoopBinding(lease, callId);
+          const pin = call?.alias?.pin ?? await captureLoopCredentialPin(drive.route.profile, binding, lease.signal);
           const credential: DriveCredentialBinding = { pin, binding };
           const snapshot = await readDriveNode(drive.route.fileId, credential, lease.signal);
           runtime.assertCurrent(lease);
+          if (call?.alias?.expectedSpaceId !== undefined && snapshot.metadata.spaceId !== call.alias.expectedSpaceId) {
+            throw new Error("The Drive node is not in the space specified by this link");
+          }
           if (!searchRead) runtime.recordDriveNode(state, snapshot, lease);
           const content = JSON.stringify(snapshot.metadata.raw, null, 2);
           return {
@@ -2608,6 +2642,7 @@ const octoProtocol: ProtocolHandler = {
           const content = await readDriveContent(drive.route.fileId, { pin, binding }, lease.signal);
           runtime.assertCurrent(lease);
           if (!searchRead) runtime.recordDriveNode(state, content.node, lease);
+          if (call && !searchRead && content.node.metadata.kind === "blob") call.driveContent = content;
           const contentType =
             content.contentType === "application/json" ||
             content.contentType === "text/markdown" ||
@@ -2625,12 +2660,9 @@ const octoProtocol: ProtocolHandler = {
         if (drive.route.kind !== "list" && drive.route.kind !== "folder") {
           throw new Error(`Drive target '${drive.route.canonicalPath}' cannot be read`);
         }
-        const listing = await runOctoCliEnvelope(
-          drive.route.args,
-          undefined,
-          lease.signal,
-          cliEnvironmentForProfile(drive.route.profile),
-        );
+        const listing = call?.alias
+          ? await resourceRequest({ ...call.alias, signal: lease.signal, cwd: session.cwd }, drive.route.args)
+          : await runOctoCliEnvelope(drive.route.args, undefined, lease.signal, cliEnvironmentForProfile(drive.route.profile));
         runtime.assertCurrent(lease);
         const content = JSON.stringify(query ? applyListQuery(listing.data, query) : listing.data, null, 2);
         return {
@@ -2643,7 +2675,9 @@ const octoProtocol: ProtocolHandler = {
       }
       const target = targetFromInternalUrl(url);
       if (!target) throw new Error(`Invalid Octo document URL '${rawPath}'`);
-      const document = await readDocument(target.id, lease.signal, target.profile);
+      const document = call?.alias
+        ? await readPinnedDocument(target.id, call.alias, lease.signal)
+        : await readDocument(target.id, lease.signal, target.profile);
       runtime.assertCurrent(lease);
       let sourcePath: string | undefined;
       if (!searchRead) sourcePath = await runtime.recordRead(state, document, lease);
@@ -2753,13 +2787,14 @@ const octoProtocol: ProtocolHandler = {
       try {
         written = await writeDocument(document, content, lease.signal, target.profile);
       } catch (error) {
-        throw new Error(`Unable to write Octo document '${displayPath}': ${errorText(error)}`);
+        const failed = receipt("update", canonicalDocumentPath(document), mutationUncertain(error) ? "unknown" : "rejected");
+        throw new Error(`Unable to write Octo document '${displayPath}': ${errorText(error)}\n${JSON.stringify(failed)}`);
       }
       try {
         await runtime.recordWrite(state, written, lease);
       } catch (error) {
         throw new Error(
-          `Octo document '${displayPath}' was written (version ${written.version}), but its local snapshot could not be refreshed: ${errorText(error)}`,
+          `Octo document '${displayPath}' was written (version ${written.version}), but its local snapshot could not be refreshed: ${errorText(error)}\n${JSON.stringify(receipt("update", canonicalDocumentPath(written)))}`,
         );
       }
       const identity = safeIdentitySummary(
@@ -3372,7 +3407,8 @@ async function prepareNativeWriteMutation(
   if (!rawPath) return undefined;
   const path = unwrapWritePath(rawPath).path;
   const target = resourceTarget(path, profileContext.getStore(), typeof params.content === "string" ? params.content : undefined);
-  if (isImPath(path) && (!target?.route.collection || target.route.operation !== "create")) {
+  if (isImPath(path) && !(target?.route.operation === "action" && target.route.transfer) &&
+      !(target?.route.collection && target.route.operation === "create")) {
     throw new Error("Write to an IM messages collection to send; read and hashline-edit an individual message");
   }
   if (target) {
@@ -3382,9 +3418,17 @@ async function prepareNativeWriteMutation(
     const generation = runtime.generationRef(session);
     const binding = nativeLoopBinding(generation, callId);
     const update = target.route.operation === "update";
+    const contentPath = /^octo:\/\/drive\/files\/\d+\/_actions\/save-as(?:\?|$)/.test(target.path)
+      ? target.path.replace("/_actions/save-as", "/content") : undefined;
+    const baseline = contentPath
+      ? (await runtime.sessionState(session, generation)).driveContents.get(contentPath) : undefined;
     await enforcePlanModeWrite(session, target.path, { op: update ? "update" : "create" });
     const pin = await captureLoopCredentialPin(target.profile, binding);
     runtime.assertGeneration(generation);
+    if (contentPath && (!baseline || baseline.node.scope.profile !== pin.profile || baseline.node.scope.gateway !== pin.gateway ||
+        !sameLoopIdentity(baseline.node.scope.identity as LoopIdentity, pin.identity))) {
+      throw new Error(`Read the full ${contentPath} under the current identity before saving a copy`);
+    }
     const previous = update ? (await runtime.sessionState(session, generation)).resources.get(target.path) : undefined;
     if (update && (!previous || previous.pin.gateway !== pin.gateway || previous.pin.profile !== pin.profile ||
         !sameLoopIdentity(previous.pin.identity, pin.identity))) {
@@ -3392,7 +3436,7 @@ async function prepareNativeWriteMutation(
     }
     return {
       kind: "resource", session, toolName: "write", callId, routePath: target.path, profile: target.profile,
-      pin, binding, requestFingerprint, effectiveArgs: params, callerArgs, callerFingerprint, target, body, snapshot: previous?.data,
+      pin, binding, requestFingerprint, effectiveArgs: params, callerArgs, callerFingerprint, target, body, snapshot: baseline ?? previous?.data,
     };
   }
   const html = parseHtmlPath(path);
@@ -4106,7 +4150,7 @@ function createSearchDependencies(session: ToolSession, manager: object): Search
         release: () => lease.release(),
       };
     },
-    readCandidate: async (readPath, toolCallId, candidateIndex, signal, operation, imMessageSeq?: number) => {
+    readCandidate: async (readPath, toolCallId, candidateIndex, signal, operation, imMessageSeq?: number, comment?: { uri: string; content: string }) => {
       if (
         operation.binding.manager !== manager ||
         operation.binding.session !== session
@@ -4128,6 +4172,7 @@ function createSearchDependencies(session: ToolSession, manager: object): Search
         profile: selectedOctoReadProfile(session, readPath),
         binding: operation.binding,
         imMessageSeq,
+        comment,
         assertBinding: assertOctoSearchReadBinding,
       };
       const current = runtime.generationRef(session);
@@ -4148,6 +4193,18 @@ function createSearchDependencies(session: ToolSession, manager: object): Search
   };
 }
 
+
+function renderedEntireDriveContent(result: NativeResult, content: DriveTextContent): boolean {
+  if (result.isError || !isRecord(result.details)) return false;
+  const { displayContent, summary, truncation, meta } = result.details;
+  if (summary || truncation || !isRecord(displayContent) || typeof displayContent.text !== "string") return false;
+  if (isRecord(meta) && (meta.truncation || isRecord(meta.limits) && meta.limits.columnTruncated)) return false;
+  const text = displayContent.text;
+  if (text === content.text) return true;
+  // Native line rendering normalizes CRLF and may omit the final line terminator.
+  const normalized = content.text.replaceAll("\r\n", "\n");
+  return normalized === text || normalized.endsWith("\n") && normalized.slice(0, -1) === text;
+}
 
 const executeReadWithProfile: typeof ReadTool.prototype.execute = async function (
   this: ReadTool,
@@ -4175,6 +4232,39 @@ const executeReadWithProfile: typeof ReadTool.prototype.execute = async function
       if (!bound) throw new Error("Octo search identity is no longer current: candidate URI is not bound to this search");
     } catch (error) {
       return toolError(`Octo search identity is no longer current: ${errorText(error)}`) as Awaited<ReturnType<typeof nativeReadExecute>>;
+    }
+  }
+  const call = runtime.nativeToolCallContext.getStore();
+  if (call?.alias && call.alias.path !== rawPath) {
+    return toolError("The authorized Octo link target changed before read") as Awaited<ReturnType<typeof nativeReadExecute>>;
+  }
+  if (!searchRead && !call?.alias) {
+    let lease: OperationLease | undefined;
+    try {
+      const alias = readAlias(rawPath, profileContext.getStore());
+      if (alias) {
+        const read = session.getToolForEvalBridge?.("read");
+        const toolContext = session.getToolContext?.();
+        if (!read || typeof read.execute !== "function" || !toolContext) throw new Error("Host-approved read is unavailable for this Octo link");
+        lease = runtime.beginOperation(session, signal, runtime.generationForCall(session, toolCallId));
+        const binding = nativeLoopBinding(lease, toolCallId);
+        const pin = await captureLoopCredentialPin(alias.profile, binding, lease.signal);
+        const resolved = await alias.resolve({ path: rawPath, pin, binding, cwd: session.cwd, signal: lease.signal });
+        runtime.assertCurrent(lease);
+        await assertLoopCredentialPinCurrent(pin, binding, lease.signal);
+        const callId = `${toolCallId}:octo-link`;
+        const target = { ...resolved, pin, binding };
+        const readSignal = lease.signal;
+        const result = await runtime.nativeToolCallContext.run({ callId, alias: target }, () =>
+          (read.execute as Function).call(read, callId, { ...params, path: target.path }, readSignal, onUpdate, toolContext));
+        await assertLoopCredentialPinCurrent(pin, binding, lease.signal);
+        runtime.assertCurrent(lease);
+        return result as Awaited<ReturnType<typeof nativeReadExecute>>;
+      }
+    } catch (error) {
+      return toolError(errorText(error)) as Awaited<ReturnType<typeof nativeReadExecute>>;
+    } finally {
+      lease?.release();
     }
   }
   const help = parseHelpPath(rawPath);
@@ -4271,7 +4361,7 @@ const executeReadWithProfile: typeof ReadTool.prototype.execute = async function
     try {
       lease = runtime.beginOperation(session, signal, runtime.generationForCall(session, toolCallId));
       const result = await executeNativeReadWithSearchPin(this, toolCallId, params, lease, onUpdate, context) as NativeResult;
-      if (html.route.kind === "collection") return result as Awaited<ReturnType<typeof nativeReadExecute>>;
+      if (searchRead || html.route.kind === "collection") return result as Awaited<ReturnType<typeof nativeReadExecute>>;
       const filePath = runtime.nativeToolCallContext.getStore()?.sourcePath;
       if (!filePath && !result.isError) {
         return toolError(`HTML source snapshot for '${html.route.canonicalPath}' is unavailable in this session; re-read before editing`) as Awaited<ReturnType<typeof nativeReadExecute>>;
@@ -4299,6 +4389,12 @@ const executeReadWithProfile: typeof ReadTool.prototype.execute = async function
         ? nativeReadPathWithSelector(drive.route.canonicalPath, drive.route.selector)
         : undefined;
       const result = await executeNativeReadWithSearchPin(this, toolCallId, params, lease, onUpdate, context, nativePath) as NativeResult;
+      if (!searchRead && drive.route.kind === "content" && !drive.route.selector && call?.driveContent &&
+          renderedEntireDriveContent(result, call.driveContent)) {
+        const state = await runtime.sessionState(session, lease);
+        runtime.assertCurrent(lease);
+        state.driveContents.set(drive.route.canonicalPath, call.driveContent);
+      }
       return readOutputForOcto(result, undefined, displayPath, session.cwd) as Awaited<ReturnType<typeof nativeReadExecute>>;
     } catch (error) {
       return toolError(`Unable to read Drive resource '${displayPath}': ${errorText(error)}`) as Awaited<ReturnType<typeof nativeReadExecute>>;
@@ -4545,7 +4641,7 @@ async function applyRemoteEdit(
       try {
         written = await writeDocument(document, request.content, lease.signal, document.scope.profile);
       } catch (writeError) {
-        if (/write may have been written/i.test(errorText(writeError))) uncertain.add(cacheKey);
+        if (mutationUncertain(writeError)) uncertain.add(cacheKey);
         throw writeError;
       }
       committed.add(cacheKey);
@@ -4574,9 +4670,14 @@ async function applyRemoteEdit(
     const message = statuses.length > 0
       ? `Octo edit stopped (${statuses.join("; ")}); later operation failed: ${failure}`
       : `Octo edit failed: ${failure}`;
+    const receipts = [...committedKeys, ...uncertainKeys].flatMap(key => {
+      const document = documentFor(key);
+      return document ? [receipt("update", canonicalDocumentPath(document), uncertain.has(key) ? "unknown" : "confirmed")] : [];
+    });
     return {
-      content: [{ type: "text", text: message }],
+      content: [{ type: "text", text: receipts.length ? `${message}\n${JSON.stringify(receipts)}` : message }],
       details: {
+        receipts,
         committedDocuments: committedKeys.map(key => documentFor(key)?.id ?? key),
         committedPaths,
         uncertainDocuments: uncertainKeys.map(key => documentFor(key)?.id ?? key),
@@ -4635,6 +4736,25 @@ async function applyRemoteEdit(
 function nativeToolParamsForSections(params: Record<string, unknown>, input: string): Record<string, unknown> {
   return { ...params, input };
 }
+
+function commentReceipt(prepared: LoopPreparedCall, data?: unknown) {
+  const { route, operation } = prepared;
+  const id = isRecord(data) ? data.comment_id : undefined;
+  const uri = operation !== "update" && typeof id === "string" && LOOP_UUID_PATTERN.test(id) && "taskId" in route
+    ? `octo://loop/workspaces/${route.workspaceId}/tasks/${route.taskId}/comments/${id}${profileSuffix(route.profile)}`
+    : route.canonicalPath;
+  return receipt(operation, uri);
+}
+
+function mutationError(message: string, details: object): NativeResult {
+  return { ...toolError(`${message}\n${JSON.stringify(details)}`), details };
+}
+
+function mutationUncertain(error: unknown): boolean {
+  return error instanceof OctoCliError ? error.certainty === "unknown"
+    : /unknown|uncertain|may have been (?:submitted|written)|confirmed|successful response/i.test(errorText(error));
+}
+
 async function submitPreparedLoopMutation(
   prepared: LoopPreparedCall,
   state: OctoSessionState,
@@ -4677,8 +4797,9 @@ async function submitPreparedLoopMutation(
         runtime.assertCurrent(lease);
         await runtime.recordLoopComment(state, updated, lease);
       } catch (error) {
-        return toolError(
+        return mutationError(
           `Loop comment '${prepared.route.canonicalPath}' was successfully updated on the server, but the local snapshot could not be refreshed; resolved identity: ${JSON.stringify(identity)}. Do not retry the mutation: ${errorText(error)}`,
+          commentReceipt(prepared),
         );
       }
       const saved = receipt("update", prepared.route.canonicalPath);
@@ -4689,18 +4810,15 @@ async function submitPreparedLoopMutation(
     }
     const created = await createLoopComment(prepared.preview, lease.signal);
     const identity = safeIdentitySummary(created.identity, created.profile, created.gateway);
+    const posted = commentReceipt(prepared, created.data);
     try {
       runtime.assertCurrent(lease);
     } catch (error) {
-      return toolError(
+      return mutationError(
         `Loop comment creation at '${prepared.route.canonicalPath}' was confirmed by the server, but post-submission session validation failed; resolved identity: ${JSON.stringify(identity)}. Do not retry the mutation: ${errorText(error)}`,
+        posted,
       );
     }
-    const commentId = isRecord(created.data) ? created.data.comment_id : undefined;
-    const uri = typeof commentId === "string" && "taskId" in prepared.route
-      ? `octo://loop/workspaces/${prepared.route.workspaceId}/tasks/${prepared.route.taskId}/comments/${encodeURIComponent(commentId)}${profileSuffix(prepared.route.profile)}`
-      : prepared.route.canonicalPath;
-    const posted = receipt(prepared.operation, uri);
     return {
       content: [{ type: "text", text: `Created Loop comment at '${prepared.route.canonicalPath}'. Resolved identity: ${JSON.stringify(identity)}.\n${JSON.stringify(posted)}` }],
       details: { ...posted, identity },
@@ -4748,15 +4866,15 @@ async function submitPreparedLoopMutation(
       const committedOperation = error.operation === "update"
         ? "update"
         : prepared.operation === "reply" ? "reply" : "creation";
+      const saved = commentReceipt(prepared, isRecord(error.result) ? error.result.data : undefined);
       return {
         content: [{
           type: "text",
           text:
-            `Loop comment ${committedOperation} at '${prepared.route.canonicalPath}' was successfully committed and confirmed by the server. Temporary credential cleanup failed: ${error.diagnostics}.${refreshWarning}${createdCommentId}${cleanupIdentity ? ` Resolved identity: ${JSON.stringify(cleanupIdentity)}.` : ""} Do not retry the mutation.`,
+            `Loop comment ${committedOperation} at '${prepared.route.canonicalPath}' was successfully committed and confirmed by the server. Temporary credential cleanup failed: ${error.diagnostics}.${refreshWarning}${createdCommentId}${cleanupIdentity ? ` Resolved identity: ${JSON.stringify(cleanupIdentity)}.` : ""} Do not retry the mutation.\n${JSON.stringify(saved)}`,
         }],
         details: {
-          outcome: "confirmed",
-          operation: error.operation,
+          ...saved,
           target: prepared.route.canonicalPath,
           credentialCleanup: "failed",
           cleanupDiagnostics: error.diagnostics,
@@ -4775,8 +4893,9 @@ async function submitPreparedLoopMutation(
         const id = error.result.data.comment_id;
         if (typeof id === "string") createdCommentId = ` Created comment ID: ${id}.`;
       }
-      return toolError(
+      return mutationError(
         `Loop comment ${committedOperation} at '${prepared.route.canonicalPath}' was confirmed by the server, but its response identity could not be validated: ${error.diagnostics}.${createdCommentId} Do not retry the mutation.`,
+        commentReceipt(prepared),
       );
     }
     const operation = prepared.operation === "update" ? "update" : "creation";
@@ -4797,6 +4916,7 @@ async function submitNativeMutation(
   }
   const session = prepared.session;
   let label = "Octo mutation";
+  let submitted: object | undefined;
   let lease = runtime.operationForSignal(session, signal);
   const ownsLease = !lease;
   try {
@@ -4834,18 +4954,9 @@ async function submitNativeMutation(
         }
         label = `Octo ${route.operation} at '${path}'`;
         const data = await route.write!(ctx, prepared.body, prepared.snapshot);
-        try {
-          runtime.assertCurrent(lease);
-        } catch (error) {
-          throw new Error(`Server confirmed the operation before session validation failed: ${errorText(error)}`);
-        }
-        const uri = isImPath(path) && route.operation === "create" && isRecord(data) && typeof data.uri === "string"
-          ? data.uri
-          : isRecord(data) && typeof data.task_id === "string" && /\/children(?:\?|$)/.test(path)
-            ? path.replace(/\/[^/]+\/children(?=\?|$)/, `/${encodeURIComponent(data.task_id)}`)
-            : isRecord(data) && typeof data.file_id === "string" && route.operation === "create"
-              ? `octo://drive/files/${encodeURIComponent(data.file_id)}${profileSuffix(prepared.profile)}` : path;
-        const details = { ...receipt(route.operation!, uri), result: data, identity };
+        submitted = resourceReceipt(route.operation!, path, data);
+        runtime.assertCurrent(lease);
+        const details = { ...submitted, result: data, identity };
         return { content: [{ type: "text", text: JSON.stringify(details) }], details };
       }
       case "html-create": {
@@ -4873,10 +4984,11 @@ async function submitNativeMutation(
           binding: prepared.binding,
           signal: lease.signal,
         });
+        const published = receipt("update", prepared.routePath);
+        submitted = published;
         runtime.assertCurrent(lease);
         await runtime.recordHtmlDocument(state, htmlSnapshot, lease);
         complete = true;
-        const published = receipt("update", prepared.routePath);
         return {
           content: [{ type: "text", text: `Updated HTML source '${prepared.routePath}' to version ${htmlSnapshot.version}, document ${htmlSnapshot.id}. Resolved identity: ${JSON.stringify(identity)}. Do not retry this confirmed mutation.\n${JSON.stringify(published)}` }],
           details: { ...published, route: prepared.routePath, documentId: htmlSnapshot.id, version: htmlSnapshot.version, identity },
@@ -4886,14 +4998,15 @@ async function submitNativeMutation(
         label = `Loop task ${prepared.plan.operation} at '${prepared.routePath}'`;
         const taskSnapshot = await commitLoopTaskMutation(prepared.plan, prepared.binding, lease.signal);
         result = taskSnapshot;
-        runtime.assertCurrent(lease);
         const taskId = isRecord(taskSnapshot.data)
           ? [taskSnapshot.data.task_id, taskSnapshot.data.id].find((value): value is string => typeof value === "string")
           : undefined;
         if (!taskId) throw new Error("Loop task mutation was confirmed without a verifiable task ID; do not retry it");
+        const saved = receipt(prepared.plan.operation, `octo://loop/workspaces/${prepared.plan.workspaceId}/tasks/${taskId}${profileSuffix(prepared.profile)}`);
+        submitted = saved;
+        runtime.assertCurrent(lease);
         await runtime.recordLoopTask(state, prepared.plan.workspaceId, taskId, taskSnapshot, lease);
         complete = true;
-        const saved = receipt(prepared.plan.operation, `octo://loop/workspaces/${prepared.plan.workspaceId}/tasks/${taskId}${profileSuffix(prepared.profile)}`);
         return {
           content: [{
             type: "text",
@@ -4965,10 +5078,10 @@ async function submitNativeMutation(
         for (const [key, snapshot] of state.driveNodes) {
           if (snapshot.metadata.id === prepared.snapshot.metadata.id) state.driveNodes.delete(key);
         }
+        state.driveContents.delete(`octo://drive/files/${prepared.snapshot.metadata.id}/content${profileSuffix(prepared.profile)}`);
         break;
       }
     }
-    runtime.assertCurrent(lease);
     const safeSummary = mutationResultSummary(result);
     const creationDetails = prepared.kind === "drive-document" || prepared.kind === "docs-create" ? confirmedDocumentCreationDetails(result) : "";
     const driveFileNotSubmitted = prepared.kind === "drive-file" && isRecord(result) && result.outcome === "not-submitted";
@@ -4977,11 +5090,20 @@ async function submitNativeMutation(
       : driveFileNotSubmitted
         ? " No remote Drive upload was submitted; fix the local source error and retry without checking the Drive target."
         : " Do not retry an unknown or partial result; verify the target before any new request.";
-    const uri = typeof safeSummary.uri === "string" ? safeSummary.uri
-      : typeof safeSummary.documentId === "string" ? `octo://docs/${encodeURIComponent(safeSummary.documentId)}${profileSuffix(prepared.profile)}`
-      : typeof safeSummary.fileId === "string" ? `octo://drive/files/${safeSummary.fileId}${profileSuffix(prepared.profile)}`
-      : prepared.routePath;
-    const saved = receipt(prepared.kind, uri, complete ? "confirmed" : safeMutationOutcome(result));
+    const suffix = profileSuffix(prepared.profile);
+    const folder = prepared.routePath.replace(/\/mounts\/[^/?]+(?=\?|$)/, "");
+    const mount = complete && typeof safeSummary.mountId === "string" && /^\d+$/.test(safeSummary.mountId)
+      ? `octo://drive/files/${safeSummary.mountId}` : undefined;
+    const uri = typeof safeSummary.docRef === "string" ? `octo://html/${encodeURIComponent(safeSummary.docRef)}${suffix}`
+      : typeof safeSummary.documentId === "string" ? `octo://docs/${encodeURIComponent(safeSummary.documentId)}${suffix}`
+      : typeof safeSummary.fileId === "string" && /^\d+$/.test(safeSummary.fileId) ? `octo://drive/files/${safeSummary.fileId}${suffix}`
+      : folder;
+    const expectsMount = prepared.kind === "drive-document" || prepared.kind === "drive-mount" || prepared.kind === "drive-html";
+    const verify = mount ? mount + suffix : expectsMount ? folder : uri;
+    const base = receipt(prepared.kind, uri, complete ? "confirmed" : safeMutationOutcome(result), verify);
+    const saved = mount ? { ...base, links: { ...base.links, mount: verify, shares: `${mount}/shares${suffix}` } } : base;
+    submitted = saved;
+    runtime.assertCurrent(lease);
     return {
       content: [{
         type: "text",
@@ -4996,12 +5118,16 @@ async function submitNativeMutation(
       ...(complete ? {} : { isError: true }),
     };
   } catch (error) {
-    const uncertain = error instanceof OctoCliError ? error.certainty === "unknown" : /unknown|uncertain|may have been submitted|confirmed|successful response/i.test(errorText(error));
+    if (submitted) return mutationError(`${label}: post-submission processing failed: ${errorText(error)}. Do not retry; verify the result.`, submitted);
+    const uncertain = mutationUncertain(error);
     const uncertainty = uncertain
       ? " The request may have reached the service; do not retry until the target is independently checked."
       : " No automatic retry was attempted.";
-    const failed = receipt(prepared.kind === "resource" ? prepared.target.route.operation! : prepared.kind, prepared.routePath, uncertain ? "unknown" : "rejected");
-    return { ...toolError(`${label} failed: ${errorText(error)}.${uncertainty}\n${JSON.stringify(failed)}`), details: failed };
+    const outcome = uncertain ? "unknown" : "rejected";
+    const failed = prepared.kind === "resource"
+      ? failureReceipt(prepared.target.route.operation!, prepared.routePath, outcome, prepared.body, prepared.snapshot)
+      : receipt(prepared.kind, prepared.routePath, outcome, prepared.routePath.replace(/\/mounts\/[^/?]+(?=\?|$)/, ""));
+    return mutationError(`${label} failed: ${errorText(error)}.${uncertainty}`, failed);
   } finally {
     if (ownsLease) lease?.release();
   }
@@ -5046,6 +5172,8 @@ function confirmedDocumentCreationDetails(value: unknown): string {
 
 function safeMutationOutcome(value: unknown): string {
   if (isRecord(value)) {
+    if (value.creation === "succeeded" && value.mount !== "not-requested" && value.mount !== "succeeded") return "partial";
+    if (value.creationScope === "mismatched" || value.mountScope === "mismatched") return "unknown";
     for (const field of ["status", "outcome", "creation", "mount"] as const) {
       if (typeof value[field] === "string") return value[field];
     }
@@ -5311,9 +5439,10 @@ const executeEditWithProfile: typeof EditTool.prototype.execute = async function
 
 const patchedReadExecute: typeof ReadTool.prototype.execute = function (this: ReadTool, ...args) {
   const request = octoSearchReadRequest();
+  const alias = runtime.nativeToolCallContext.getStore()?.alias;
   const execute = () =>
     withOctoProfile(toolSessionOfRead(this), () =>
-      runtime.nativeToolCallContext.run({ callId: args[0], searchRead: request }, () => executeReadWithProfile.apply(this, args))
+      runtime.nativeToolCallContext.run({ callId: args[0], searchRead: request, alias }, () => executeReadWithProfile.apply(this, args))
     );
   return request ? octoSearchReadContext.run(request, execute) : execute();
 };
@@ -5351,13 +5480,16 @@ const patchedGlobExecute: typeof GlobTool.prototype.execute = function (
   onUpdate,
   context,
 ) {
-  if (typeof params.path === "string" && isImPath(params.path)) {
-    const session = toolSessionFromNativeTool(this);
-    if (!session || !runtime.isActive(session)) throw new Error("Octo IM glob requires an active tool session");
-    const raw = params.path;
+  const raw = typeof params.path === "string" ? params.path : "";
+  const session = toolSessionFromNativeTool(this);
+  const configured = session ? configuredOctoProfileForSession(session) : undefined;
+  const discovery = discoveryGlob(raw, configured);
+  if (discovery || isImPath(raw)) {
+    if (!session || !runtime.isActive(session)) throw new Error("Octo glob requires an active tool session");
     const collection = raw.replace(/\/\*(?=\?|$)/, "");
-    const target = resourceTarget(collection, configuredOctoProfileForSession(session));
-    if (collection === raw || raw.includes(";") || !target?.route.collection) {
+    const im = discovery ? undefined : resourceTarget(collection, configured);
+    const target = discovery ?? im;
+    if (!target || !discovery && (collection === raw || raw.includes(";") || !im?.route.collection)) {
       throw new Error("Use a single IM collection followed by /* and optionally ?profile=<name>");
     }
     const requested = params.limit ?? 200;
@@ -5368,13 +5500,14 @@ const patchedGlobExecute: typeof GlobTool.prototype.execute = function (
       try {
         const binding = nativeLoopBinding(lease, toolCallId);
         const pin = await captureLoopCredentialPin(target.profile, binding, lease.signal);
-        const { files, truncated } = await imGlob({
-          ...target, pin, binding, cwd: session.cwd, signal: lease.signal,
-        }, limit);
+        const ctx: ResourceContext = { path: target.path, pin, binding, cwd: session.cwd, signal: lease.signal };
+        const { files, truncated } = im
+          ? await imGlob({ ...ctx, route: im.route }, limit)
+          : await listDiscoveryGlob(ctx, limit);
         runtime.assertCurrent(lease);
         const notes = [];
         if (requested > 200) notes.push(`Requested limit ${requested} clamped to the max of 200`);
-        if (truncated) notes.push("Result limit reached; additional IM resources may be available");
+        if (truncated) notes.push(`Result limit reached; additional ${discovery ? "Octo" : "IM"} resources may be available`);
         const output = files.length ? files.join("\n") : "No files found matching pattern";
         return {
           content: [{ type: "text" as const, text: [output, ...notes].join("\n\n") }],
@@ -6280,10 +6413,19 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
     }
     if (event.toolName !== "read" && event.toolName !== "write" && event.toolName !== "edit") return;
     const aliases = new Map<string, string>();
-    const rewritten = normalizedInputForToolCall(event, aliases);
-    if (rewritten.error) return { block: true, reason: rewritten.error };
     const rawPath = pathString(event.input);
+    let aliasRead = false;
+    if (event.toolName === "read" && rawPath) {
+      try {
+        aliasRead = !!readAlias(rawPath, profile);
+      } catch (error) {
+        return { block: true, reason: errorText(error) };
+      }
+    }
+    const rewritten = aliasRead ? { input: undefined, writeTag: undefined, error: undefined } : normalizedInputForToolCall(event, aliases);
+    if (rewritten.error) return { block: true, reason: rewritten.error };
     const remoteCall =
+      aliasRead ||
       aliases.size > 0 ||
       !!rewritten.writeTag ||
       (rawPath !== "" && isOctoLikePath(unwrapWritePath(rawPath).path)) ||

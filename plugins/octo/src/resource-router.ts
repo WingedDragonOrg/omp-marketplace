@@ -15,14 +15,85 @@ export function linksFor(path: string) {
   const base = path.split("?", 1)[0]!.replace(/\/$/, "");
   const names = /^octo:\/\/loop\/workspaces\/[^/]+\/tasks\/[^/]+$/.test(base) ? taskResources
     : /^octo:\/\/loop\/workspaces\/[^/]+\/tasks\/[^/]+\/comments\/[^/]+$/.test(base) ? ["replies"]
+    : /^octo:\/\/loop\/workspaces\/[^/]+\/tasks\/[^/]+\/executions\/[^/]+$/.test(base) ? ["_actions"]
+    : /^octo:\/\/loop\/workspaces\/[^/]+\/tasks\/[^/]+\/attachments\/[^/]+$/.test(base) ? ["_actions/download"]
+    : /^octo:\/\/im\/[^/]+\/[^/]+\/messages\/\d+$/.test(base) ? ["context", "_actions/download"]
     : /^octo:\/\/docs\/[^/]+$/.test(base) ? ["metadata", "comments", "versions", "members", "attachments", "sheets"]
     : /^octo:\/\/html\/[^/]+$/.test(base) ? ["comments", "versions", "assets", "members"]
-    : /^octo:\/\/drive\/files\/\d+$/.test(base) ? ["content", "shares", "copies", "versions", "_actions/download"] : [];
+    : /^octo:\/\/drive\/files\/\d+$/.test(base) ? ["content", "shares", "copies", "versions", "_actions/download", "_actions/save-as"] : [];
   return Object.fromEntries([...names, "_schema"].map(name => [name, scopedPath({ path }, name)]));
 }
 
-export function receipt(operation: string, uri: string, outcome = "confirmed") {
-  return { operation, outcome, uri, links: linksFor(uri) };
+function verificationPath(path: string) {
+  const base = path.split("?", 1)[0]!;
+  const suffix = path.slice(base.length);
+  if (base.endsWith("/_actions/rerun")) return base.slice(0, -"/_actions/rerun".length) + "/executions" + suffix;
+  if (base.endsWith("/_actions/subscribe")) return base.slice(0, -"/_actions/subscribe".length) + "/subscribers" + suffix;
+  if (base.includes("/_actions/")) return base.slice(0, base.lastIndexOf("/_actions/")) + suffix;
+  if (base.startsWith("octo://drive/")) {
+    if (base.endsWith("/copies")) return base.slice(0, -"/copies".length) + suffix;
+    if (base.includes("/mounts/")) return base.slice(0, base.lastIndexOf("/mounts/")) + suffix;
+  }
+  return path;
+}
+
+export function receipt(operation: string, uri: string, outcome = "confirmed", verifyUri = verificationPath(uri)) {
+  const links = linksFor(uri);
+  links.verify = verifyUri;
+  return { operation, outcome, uri, links };
+}
+
+export function resourceReceipt(operation: string, path: string, data: unknown) {
+  if (!isRecord(data)) return receipt(operation, path);
+  const base = path.split("?", 1)[0]!;
+  const suffix = path.slice(base.length);
+  if (base.startsWith("octo://im/") && (operation === "create" || base.endsWith("/_actions/send-file")) && typeof data.uri === "string") {
+    return receipt(operation, data.uri);
+  }
+  if (base.endsWith("/_actions/rerun") && typeof data.execution_id === "string" && uuid.test(data.execution_id)) {
+    return receipt(operation, path, "confirmed", scopedPath({ path: verificationPath(path) }, data.execution_id));
+  }
+  if (base.endsWith("/children") && typeof data.task_id === "string" && uuid.test(data.task_id)) {
+    return receipt(operation, base.replace(/\/[^/]+\/children$/, `/${data.task_id}`) + suffix);
+  }
+  if (base.endsWith("/attachments") && typeof data.attachment_id === "string" && uuid.test(data.attachment_id)) {
+    return receipt(operation, scopedPath({ path }, data.attachment_id));
+  }
+  if (base.startsWith("octo://drive/")) {
+    if (base.endsWith("/_actions/save-as") && typeof data.uri === "string" && typeof data.originalUri === "string") {
+      const saved = receipt(operation, data.uri);
+      saved.links.original = data.originalUri;
+      return saved;
+    }
+    // Mounted document links do not create a share record. Verify the mount itself.
+    if (base.endsWith("/shares") && typeof data.doc_id === "string") {
+      return receipt(operation, path, "confirmed", base.slice(0, -"/shares".length) + suffix);
+    }
+    if (base.endsWith("/copies") || /\/folders\/\d+$/.test(base)) {
+      const node = isRecord(data.root) ? data.root : data;
+      const id = node.id ?? node.file_id;
+      if (typeof id === "string" && /^\d+$/.test(id)) return receipt(operation, `octo://drive/files/${id}${suffix}`);
+    }
+  }
+  return receipt(operation, path);
+}
+
+export function failureReceipt(operation: string, path: string, outcome: string, body: Record<string, unknown>, snapshot: unknown) {
+  const base = path.split("?", 1)[0]!;
+  let space: unknown;
+  let parent: unknown;
+  if (base.endsWith("/_actions/save-as") && isRecord(snapshot) && isRecord(snapshot.node) && isRecord(snapshot.node.metadata)) {
+    space = snapshot.node.metadata.spaceId;
+    parent = snapshot.node.metadata.parentId;
+  } else if (base.startsWith("octo://drive/files/") && base.endsWith("/copies")) {
+    space = body.target_space_id;
+    parent = body.parent_id;
+  }
+  if (typeof space === "string" && typeof parent === "string" && /^\d+$/.test(parent)) {
+    const folder = `octo://drive/spaces/${encodeURIComponent(space)}/folders/${parent}${path.slice(base.length)}`;
+    return receipt(operation, path, outcome, folder);
+  }
+  return receipt(operation, path, outcome);
 }
 
 export function localDirectory(path: string, profile?: string) {

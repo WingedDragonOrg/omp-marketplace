@@ -511,3 +511,201 @@ test("IM search follows mixed cursors, enforces channel identity and rejects app
     await rm(home, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("checkpoint transfers a rejected batch once and preserves cursor tails across new calls", async () => {
+  const home = await mkdtemp(join(tmpdir(), "omp-octo-search-pages-"));
+  const cursors: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const { cursor } = await request.json() as { cursor?: string };
+      cursors.push(cursor ?? "");
+      const start = Number(cursor ?? 0);
+      const items = Array.from({ length: Math.min(50, 104 - start) }, (_, i) => ({ docId: `d_${start + i}` }));
+      if (start === 50) items[0] = { docId: "d_0" };
+      return Response.json({ items, total: 104, nextCursor: start < 100 ? String(start + 50) : null });
+    },
+  });
+  try {
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { createSearchCheckpoint, searchOctoCandidates } from ${JSON.stringify(resolve(import.meta.dir, "../src/octo-search-backend.ts"))};
+      const checkpoint = createSearchCheckpoint();
+      const owner = { manager: {}, session: {}, generation: 3 };
+      const delivered = [], more = [];
+      let call = 0;
+      async function run(maxCandidates) {
+        const controller = new AbortController();
+        const stop = Error("cut page");
+        try {
+          await searchOctoCandidates({
+            kind: "docs", terms: ["a"], checkpoint, maxCandidates, signal: controller.signal,
+            binding: { ...owner, callId: String(++call) },
+            async onPage(page) {
+              delivered.push(...page.candidates.map(row => row.uri));
+              if (call === 1) { controller.abort(stop); throw stop; }
+            },
+          });
+        } catch (error) { if (error !== stop) throw error; }
+        await checkpoint.assertCurrent();
+        more.push(checkpoint.more);
+      }
+      await run(100);
+      await run(51);
+      const token = process.env.OCTO_TOKEN;
+      process.env.OCTO_TOKEN = "bf_replaced";
+      let rejected = false;
+      try { await run(2); } catch { rejected = true; }
+      process.env.OCTO_TOKEN = token;
+      await run(2);
+      console.log(JSON.stringify({ delivered, more, rejected }));
+    `], {
+      env: { PATH: process.env.PATH, HOME: home, OCTO_CONFIG_DIR: join(home, ".octo-cli"),
+        OCTO_API_BASE_URL: server.url.origin, OCTO_TOKEN: "bf_checkpoint" },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    expect(JSON.parse(out)).toEqual({
+      delivered: Array.from({ length: 104 }, (_, i) => `octo://docs/d_${i}`).filter(uri => !uri.endsWith("_50")),
+      more: [true, true, false], rejected: true,
+    });
+    expect(cursors).toEqual(["", "50", "100"]);
+  } finally {
+    server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("comment pages provide only task-owned text and never release replies without their parent", async () => {
+  const home = await mkdtemp(join(tmpdir(), "omp-octo-comment-search-"));
+  const id = (n: number) => `aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, "0")}`;
+  const workspaceId = id(1);
+  const taskId = id(2);
+  const requests: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      requests.push(url.pathname);
+      if (url.pathname !== `/fleet/api/v1/tasks/${taskId}/comments`) return new Response(null, { status: 404 });
+      const comment = { task_id: taskId, comment_id: id(3), parent_id: id(4), content: "verified reply", attachments: [] };
+      const data = [comment, { ...comment, comment_id: id(4), task_id: id(9) },
+        { ...comment, comment_id: id(5), workspace_id: id(8) },
+        { ...comment, comment_id: id(6), content: undefined, title: "not a body" }];
+      return Response.json({ data, pagination: { page: 1, page_size: 50, total: data.length } });
+    },
+  });
+  try {
+    const env = { PATH: process.env.PATH, HOME: home, OCTO_CONFIG_DIR: join(home, ".octo-cli"),
+      OCTO_API_BASE_URL: server.url.origin, OCTO_TOKEN: "bf_comments" };
+    const options = { terms: ["one", "two"], workspaceId, taskId };
+    const comments = await searchInChild(env, { ...options, kind: "comments" });
+    expect(comments.candidates).toEqual([expect.objectContaining({
+      uri: `octo://loop/workspaces/${workspaceId}/tasks/${taskId}/comments/${id(3)}`, commentText: "verified reply",
+    })]);
+    expect(comments.warnings.join(" ")).toMatch(/invalid/);
+    const replies = await searchInChild(env, { ...options, kind: "replies", commentId: id(4) });
+    expect(replies.pages).toEqual([]);
+    expect(replies.error?.message).toMatch(/parent/);
+    expect(requests).toHaveLength(2);
+  } finally {
+    server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("Drive checkpoint hands off verified rows before descending and keeps its browse frontier", async () => {
+  const home = await mkdtemp(join(tmpdir(), "omp-octo-browse-"));
+  const calls: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      const node = (id: string, type = "blob") => ({ id, type, space_id: "a", parent_id: url.searchParams.get("parent_id") });
+      if (url.pathname.endsWith("/search")) {
+        calls.push("search");
+        return Response.json({ page_index: 0, has_more: false, items: [node("2"), node("4"), node("5")] });
+      }
+      if (url.pathname === "/handoff") {
+        calls.push("handoff");
+        return new Response(null);
+      }
+      const parent = url.searchParams.get("parent_id")!;
+      calls.push(parent);
+      return Response.json({ entries: parent === "1" ? [node("2"), node("3", "folder"), node("5")] : [node("4")] });
+    },
+  });
+  try {
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { createSearchCheckpoint, searchOctoCandidates } from ${JSON.stringify(resolve(import.meta.dir, "../src/octo-search-backend.ts"))};
+      const checkpoint = createSearchCheckpoint();
+      const owner = { manager: {}, session: {}, generation: 3 };
+      const delivered = [];
+      for (const callId of ["first", "second"]) {
+        const controller = new AbortController();
+        const stop = Error("cut before subtree");
+        try {
+          await searchOctoCandidates({
+            kind: "drive", terms: ["a"], folderId: "1", spaceId: "a", checkpoint,
+            signal: controller.signal, binding: { ...owner, callId },
+            async onPage(page) {
+              delivered.push(page.candidates.map(row => row.uri));
+              await fetch(process.env.OCTO_API_BASE_URL + "/handoff");
+              if (callId === "first") controller.abort(stop);
+            },
+          });
+        } catch (error) { if (error !== stop) throw error; }
+      }
+      console.log(JSON.stringify({ delivered, more: checkpoint.more }));
+    `], {
+      env: { PATH: process.env.PATH, HOME: home, OCTO_CONFIG_DIR: join(home, ".octo-cli"),
+        OCTO_API_BASE_URL: server.url.origin, OCTO_TOKEN: "bf_browse" },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    expect(JSON.parse(out)).toEqual({
+      delivered: [["octo://drive/files/2"], ["octo://drive/files/4", "octo://drive/files/5"]], more: false,
+    });
+    expect(calls).toEqual(["search", "1", "handoff", "3", "handoff"]);
+  } finally {
+    server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("search skips reserved HTML references and does not infer absence from capped comment pages", async () => {
+  const home = await mkdtemp(join(tmpdir(), "omp-octo-list-scope-"));
+  const id = (n: number) => `aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, "0")}`;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/docs-html/v1/docs") {
+        return Response.json({ data: ["_help", "_schema", "actual"].map(slug => ({ slug })),
+          pagination: { page: 1, page_size: 50, total: 3 } });
+      }
+      const page = Number(url.searchParams.get("page"));
+      return Response.json({ data: page === 1 ? [{
+        task_id: id(2), comment_id: id(3), parent_id: id(4), content: "visible", attachments: [],
+      }] : [], pagination: { page, page_size: 1, total: 2000 } });
+    },
+  });
+  try {
+    const env = { PATH: process.env.PATH, HOME: home, OCTO_CONFIG_DIR: join(home, ".octo-cli"),
+      OCTO_API_BASE_URL: server.url.origin, OCTO_TOKEN: "bf_capped" };
+    const html = await searchInChild(env, { kind: "html", terms: ["doc"] });
+    expect(html.pages).toEqual([["octo://html/actual"]]);
+    const options = { terms: ["doc"], workspaceId: id(1), taskId: id(2) };
+    const comments = await searchInChild(env, { ...options, kind: "comments" });
+    expect(comments.pages).toEqual([[`octo://loop/workspaces/${id(1)}/tasks/${id(2)}/comments/${id(3)}`]]);
+    expect(comments.warnings.join(" ")).toMatch(/2000.*truncat/i);
+    const replies = await searchInChild(env, { ...options, kind: "replies", commentId: id(4) });
+    expect(replies.pages).toEqual([]);
+    expect(replies.error?.message).toMatch(/parent.*verif.*incomplete/i);
+    expect(replies.error?.message).not.toMatch(/not found/i);
+  } finally {
+    server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+}, 30_000);

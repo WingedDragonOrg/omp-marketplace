@@ -1,6 +1,8 @@
 import { isRecord } from "./backend.ts";
+import { LoopCredentialPinConfirmedResponseError } from "./loop-backend.ts";
 import { commitLoopTaskMutation, loopTaskGuide, prepareLoopTaskCreate } from "./loop-task-crud.ts";
 import { request, scopedPath, type ResourceContext, type ResourceMatcher, type ResourceRoute } from "./resource.ts";
+import { withDownloadFile, withUploadFile } from "./workspace-transfer.ts";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const exampleId = "11111111-1111-4111-8111-111111111111";
@@ -41,6 +43,14 @@ const cancel = {
   tool: "write", action: "cancel", fields: [], required: [], example: {},
   effects: "Requests cancellation of this task execution only; running work may be interrupted.",
 };
+const upload = {
+  tool: "write", action: "upload", fields: ["path"], required: ["path"], example: { path: "report.pdf" },
+  effects: "Uploads a workspace file to this task after approval. Use the returned attachment_id in comment attachment_ids.",
+};
+const download = {
+  tool: "write", action: "download", fields: ["path"], required: ["path"], example: { path: "copy.pdf" },
+  effects: "Verifies task membership and saves the attachment to a new workspace file after approval.",
+};
 
 type Body = Record<string, unknown>;
 
@@ -53,7 +63,7 @@ function checkFields(body: Body, guide: { fields: string[]; required: string[] }
   }
 }
 
-function checkUuid(value: unknown, key: string) {
+export function checkUuid(value: unknown, key: string): asserts value is string {
   if (typeof value !== "string" || !uuid.test(value)) throw new Error(`Expected a UUID for ${key}`);
 }
 
@@ -84,8 +94,8 @@ const taskLists = {
 } as const;
 const pageSize = 100;
 
-async function readPages(ctx: ResourceContext, args: string[], workspace: string, idField: string) {
-  const records: Body[] = [];
+export async function* loopResourcePages(ctx: ResourceContext, args: string[], workspace: string, idField: string) {
+  let count = 0;
   const seen = new Set<string>();
   let total: number | undefined;
   const { firstPage = 1, pageSize: requestedSize = pageSize, end = Infinity } = ctx.pages ?? {};
@@ -97,7 +107,7 @@ async function readPages(ctx: ResourceContext, args: string[], workspace: string
       typeof meta.total !== "number" || !Number.isSafeInteger(meta.total) || meta.total < 0 ||
       typeof meta.page_size !== "number" || !Number.isSafeInteger(meta.page_size) || meta.page_size < 1 ||
       (page > 1 && meta.page_size !== size) || (total !== undefined && meta.total !== total) ||
-      data.length !== Math.min(meta.page_size, Math.max(0, meta.total - skipped - records.length))) {
+      data.length !== Math.min(meta.page_size, Math.max(0, meta.total - skipped - count))) {
       throw new Error("Invalid or changed Loop pagination; no partial list returned");
     }
     total = meta.total;
@@ -109,14 +119,104 @@ async function readPages(ctx: ResourceContext, args: string[], workspace: string
       // Fleet exposes open records. Only use the collection's own identifier, not related task/actor IDs.
       const id = row[idField] ?? row.id;
       if (typeof id === "string") {
-        const key = idField === "user_id" ? `${row.user_type}:${id}` : id;
+        const key = idField === "user_id" ? `${row.user_type}:${id}` : uuid.test(id) ? id.toLowerCase() : id;
         if (seen.has(key)) throw new Error(`Loop pagination returned a duplicate ${idField}`);
         seen.add(key);
       }
-      records.push(row);
     }
-    if (skipped + records.length >= Math.min(total, end)) return records;
+    count += data.length;
+    yield data as Body[];
+    if (skipped + count >= Math.min(total, end)) return;
   }
+}
+
+async function readPages(ctx: ResourceContext, args: string[], workspace: string, idField: string) {
+  const records: Body[] = [];
+  for await (const page of loopResourcePages(ctx, args, workspace, idField)) records.push(...page);
+  return records;
+}
+
+function transferPath(body: Body): string {
+  checkFields(body, upload);
+  if (typeof body.path !== "string" || !body.path.trim()) throw new Error("Expected a workspace file path");
+  return body.path;
+}
+
+function taskFileOrExecution(
+  workspace: string, task: string, item: "attachments" | "executions", sub?: string, directory?: string, action?: string,
+): ResourceRoute | undefined {
+  const [command, idField] = taskLists[item];
+  const scope = ["--workspace-id", workspace];
+  const args = ["loop", "task", command, "list", task, ...scope];
+  const target = sub?.toLowerCase();
+  const check = (row: Body) => {
+    const id = row[idField] ?? row.id;
+    checkUuid(id, idField);
+    if ((row.task_id !== undefined && row.task_id !== task) ||
+      (row.workspace_id !== undefined && row.workspace_id !== workspace)) {
+      throw new Error(`Loop ${command} belongs to a different task or workspace`);
+    }
+    return id.toLowerCase();
+  };
+  const read = async (ctx: ResourceContext) => {
+    const rows: Body[] = [];
+    for await (const page of loopResourcePages(ctx, args, workspace, idField)) {
+      let found: Body | undefined;
+      for (const row of page) {
+        const id = check(row);
+        if (!target) rows.push({ ...row, uri: scopedPath(ctx, id) });
+        else if (id === target) found = row;
+      }
+      if (found) return { ...found, uri: ctx.path };
+    }
+    if (target) throw new Error(`Loop ${command} ${target} not found in task ${task}`);
+    return rows;
+  };
+  if (!target) {
+    const instance = `${item}/<${idField}>`;
+    if (item === "executions") return { collection: true, pageSize, schema: { operations: [list], instance }, read };
+    return {
+      collection: true, pageSize, operation: "action", transfer: "upload", schema: { operations: [list, upload], instance }, read,
+      async write(ctx, body) {
+        return withUploadFile(ctx, transferPath(body), async staged => {
+          const { data } = await request(ctx, ["loop", "attachment", "upload", "--task-id", task, "--file", staged, ...scope, "--no-retry"]);
+          try {
+            if (!isRecord(data)) throw new Error("Missing attachment metadata");
+            return { ...data, attachment_id: check(data) };
+          } catch (error) {
+            throw new LoopCredentialPinConfirmedResponseError(
+              "Loop upload succeeded but attachment identity or ownership could not be verified. Check the task; do not repeat the upload.",
+              { data }, error,
+            );
+          }
+        });
+      },
+    };
+  }
+  if (!uuid.test(target)) return;
+  if (!directory) {
+    const effects = item === "executions" ? "Read this URI again to track the current execution status."
+      : "Read attachment metadata. Write to _actions/download to save a copy.";
+    return { schema: { operations: [{ ...get, effects }] }, read };
+  }
+  if (directory !== "_actions") return;
+  if (item === "executions") return actions(workspace, task, action, target);
+  if (!action) return {
+    collection: true, schema: { operations: [list] },
+    localRead: path => [{ ...download, path: scopedPath({ path }, "download") }],
+  };
+  if (action !== "download") return;
+  return {
+    operation: "action", transfer: "download", schema: { operations: [download] },
+    async write(ctx, body) {
+      const path = transferPath(body);
+      return withDownloadFile(ctx, path, async staged => {
+        await read(ctx);
+        await request(ctx, ["loop", "attachment", "download", target, "--output", staged, ...scope, "--no-retry"]);
+        return { attachment_id: target, path };
+      });
+    },
+  };
 }
 
 function actions(workspace: string, task: string, name?: string, execution?: string): ResourceRoute | undefined {
@@ -192,8 +292,8 @@ export const matchLoop: ResourceMatcher = segments => {
   }
   if (group !== "tasks" || !item) return;
   if (item === "_actions" && segments.length <= 7) return actions(workspace, id, sub);
-  if (item === "executions" && sub && uuid.test(sub) && directory === "_actions" && segments.length <= 9) {
-    return actions(workspace, id, action, sub.toLowerCase());
+  if ((item === "executions" || item === "attachments") && segments.length <= 9) {
+    return taskFileOrExecution(workspace, id, item, sub, directory, action);
   }
   if (segments.length !== 6) return;
   if (item === "usage") {

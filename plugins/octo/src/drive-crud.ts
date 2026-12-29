@@ -357,6 +357,26 @@ function isTextFile(node: DriveNodeMetadata): boolean {
   return extension !== undefined && TEXT_EXTENSIONS[extension] === true;
 }
 
+export async function readPinnedDocument(id: string, credential: DriveCredentialBinding, signal?: AbortSignal) {
+  async function read(args: string[]) {
+    const result = await runPinned(args, undefined, credential, signal);
+    assertCleanCredentialRun(result);
+    await assertLoopCredentialPinCurrent(credential.pin, credential.binding, signal);
+    return result.envelope;
+  }
+  const metadata = await read(["docs", "get", id]);
+  const data = metadata.data;
+  let content: OctoCliEnvelope | undefined;
+  let source: OctoCliEnvelope | undefined;
+  if (isRecord(data) && data.docType === "doc") {
+    content = await read(["docs", "content", "get", id]);
+  } else if (isRecord(data) && data.docType === "html") {
+    if (typeof data.octoDocSlug !== "string" || !data.octoDocSlug) throw new Error(`HTML document '${id}' has no Octo document slug`);
+    source = await read(["html", "source", data.octoDocSlug]);
+  }
+  return parseReadDocumentEnvelopes(id, metadata, content, source, scopeFor(credential));
+}
+
 export async function readDriveContent(
   fileId: string,
   credential: DriveCredentialBinding,
@@ -368,41 +388,7 @@ export async function readDriveContent(
 
   if (node.metadata.kind === "doc") {
     if (!node.metadata.documentId) throw new Error(`Drive document node '${node.metadata.id}' has no document reference ID`);
-    const metadata = await runPinned(["docs", "get", node.metadata.documentId], undefined, pinned, signal);
-    assertCleanCredentialRun(metadata);
-    await assertLoopCredentialPinCurrent(pinned.pin, pinned.binding, signal);
-    const metadataData = metadata.envelope.data;
-    let contentEnvelope: OctoCliEnvelope | undefined;
-    let htmlSourceEnvelope: OctoCliEnvelope | undefined;
-    if (isRecord(metadataData) && metadataData.docType === "doc") {
-      const content = await runPinned(["docs", "content", "get", node.metadata.documentId], undefined, pinned, signal);
-      assertCleanCredentialRun(content);
-      await assertLoopCredentialPinCurrent(pinned.pin, pinned.binding, signal);
-      contentEnvelope = content.envelope;
-    } else if (isRecord(metadataData) && metadataData.docType === "html") {
-      if (typeof metadataData.octoDocSlug !== "string" || metadataData.octoDocSlug.length === 0) {
-        throw new Error(`Drive HTML document '${node.metadata.id}' has no Octo document slug`);
-      }
-      const htmlSource = await runPinned(["html", "source", metadataData.octoDocSlug], undefined, pinned, signal);
-      assertCleanCredentialRun(htmlSource);
-      await assertLoopCredentialPinCurrent(pinned.pin, pinned.binding, signal);
-      htmlSourceEnvelope = htmlSource.envelope;
-    }
-    const scope = scopeFor(pinned);
-    const document = parseReadDocumentEnvelopes(
-      node.metadata.documentId,
-      metadata.envelope,
-      contentEnvelope,
-      htmlSourceEnvelope,
-      scope,
-    );
-    if (
-      document.scope.profile !== pinned.pin.profile ||
-      document.scope.gateway !== pinned.pin.gateway ||
-      !sameLoopIdentity(document.scope.identity, pinned.pin.identity)
-    ) {
-      throw new Error("The mounted Drive document was read under a different profile, gateway, or identity.");
-    }
+    const document = await readPinnedDocument(node.metadata.documentId, pinned, signal);
     return Object.freeze({
       node,
       text: document.text,

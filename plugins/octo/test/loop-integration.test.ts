@@ -11,6 +11,7 @@ const TARGET_COMMENT_ID = "33333333-3333-4333-8333-333333333333";
 const OTHER_COMMENT_ID = "33333333-3333-4333-8333-333333333334";
 const PARENT_COMMENT_ID = "33333333-3333-4333-8333-333333333335";
 const ATTACHMENT_ID = "44444444-4444-4444-8444-444444444444";
+const EXECUTION_ID = "55555555-5555-4555-8555-555555555555";
 const EXPERT_ID = "99999999-9999-4999-8999-999999999999";
 const SUPPRESS_EXPERT_ID = "88888888-8888-4888-8888-888888888888";
 const CONCURRENT_EXPERT_A_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -59,6 +60,12 @@ function startGateway() {
   const commentCreates: GatewayRequest[] = [];
   let failedCommentPageTwoRequests = 0;
   const committedCommentContents: string[] = [];
+  const task = {
+    workspace_id: WORKSPACE_ID, task_id: TASK_ID, identifier: "LOOP-42", title: "Loop fixture task",
+    description: "Task detail", priority: "high", external_id: "9223372036854775807",
+  };
+  let upload: File | undefined;
+  let executionReads = 0;
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -262,12 +269,44 @@ function startGateway() {
         });
       }
 
+      if (workspaceMatches && url.pathname === "/fleet/api/v1/tasks/_search") {
+        const data = url.searchParams.get("q") === task.identifier ? [task] : [];
+        return Response.json({ data, pagination: { page: 1, page_size: 100, total: data.length } });
+      }
+      const taskPath = `/fleet/api/v1/tasks/${TASK_ID}`;
+      if (workspaceMatches && url.pathname === taskPath && request.method === "PATCH") {
+        Object.assign(task, body);
+        return Response.json({ data: task });
+      }
+      if (workspaceMatches && url.pathname === `${taskPath}/rerun` && request.method === "POST") {
+        return Response.json({ data: { execution_id: EXECUTION_ID, task_id: TASK_ID } });
+      }
+      if (workspaceMatches && url.pathname === "/fleet/api/v1/attachments" && request.method === "POST") {
+        const form = await request.formData();
+        const file = form.get("file");
+        if (!(file instanceof File) || file.name !== "loop.bin" || form.get("task_id") !== TASK_ID) {
+          return Response.json({ error: "invalid upload target" }, { status: 400 });
+        }
+        upload = file;
+        return Response.json({ data: { id: ATTACHMENT_ID, task_id: TASK_ID, workspace_id: WORKSPACE_ID } });
+      }
+      if (workspaceMatches && upload && url.pathname === `/fleet/api/v1/attachments/${ATTACHMENT_ID}/download`) {
+        return new Response(upload, { headers: { "content-type": "application/octet-stream" } });
+      }
+      const resource = url.pathname.match(/^\/fleet\/api\/v1\/tasks\/([^/]+)\/(executions|attachments)$/);
+      if (workspaceMatches && resource && request.method === "GET") {
+        // The wrong-task endpoint deliberately returns a poisoned record with the right resource UUID.
+        const data = resource[2] === "executions"
+          ? [{ task_id: TASK_ID, execution_id: EXECUTION_ID, status: ++executionReads === 1 ? "running" : "completed" }]
+          : upload ? [{ task_id: TASK_ID, id: ATTACHMENT_ID, name: upload.name }] : [];
+        return Response.json({ data, pagination: { page: 1, page_size: 100, total: data.length } });
+      }
       const taskDetail = url.pathname.match(/^\/fleet\/api\/v1\/tasks\/([^/]+)$/);
       if (request.method === "GET" && taskDetail) {
         if (!workspaceMatches || taskDetail[1]?.toLowerCase() !== TASK_ID) {
           return Response.json({ error: "task not found in workspace" }, { status: 404 });
         }
-        return Response.json({ data: { task_id: TASK_ID, identifier: "LOOP-42", title: "Loop fixture task", description: "Task detail" } });
+        return Response.json({ data: task });
       }
 
       const preview = url.pathname.match(/^\/fleet\/api\/v1\/tasks\/([^/]+)\/comments\/_trigger_preview$/);
@@ -632,6 +671,7 @@ async function openSession(name, options = {}) {
   const approvalCapture = options.approvalCapture;
   const uiContext = approvalCapture ? {
     select: async () => undefined,
+    setWidget: () => {},
     approve: async prompt => {
       const captured = { full: prompt.full, compact: prompt.compact };
       if (approvalCapture.beforeAnswer) await approvalCapture.beforeAnswer(captured);
@@ -783,6 +823,34 @@ try {
     result.reads[name + "Slash"] = await invoke("read", { path: path + "/" }, "list-" + name + "-slash");
   }
   result.reads.tasks = await invoke("read", { path: tasksPath }, "task-list");
+  const flowApproval = { prompts: [], answer: "once" };
+  const flow = await openSession("flow", { approvalCapture: flowApproval });
+  const readFlow = (path, id) => invoke("read", { path }, id, flow);
+  const writeFlow = (path, body, id) => invoke("write", { path, content: JSON.stringify(body) }, id, flow);
+  const receipt = result => {
+    if (result.isError) throw new Error(result.text);
+    return JSON.parse(result.text.split("\\n").at(-1));
+  };
+  const steps = result.flow = {};
+  steps.byNumber = await readFlow(tasksPath + "/LOOP-42", "read-identifier");
+  if (steps.byNumber.isError) throw new Error(steps.byNumber.text);
+  const taskId = /"task_id":\\s*"([\\da-f-]+)"/i.exec(steps.byNumber.text)?.[1];
+  if (!taskId) throw new Error("No task identity in identifier read: " + steps.byNumber.text);
+  const canonical = tasksPath + "/" + taskId;
+  steps.updated = receipt(await writeFlow(canonical, { title: "Changed via identifier" }, "update-by-uuid"));
+  steps.verified = await readFlow(steps.updated.links.verify, "verify-task");
+  steps.byWeb = await readFlow("https://im.deepminer.com.cn/fleet/loop-fixture/issues/LOOP-42", "read-web-link");
+  steps.rerun = receipt(await writeFlow(canonical + "/_actions/rerun", { execution_id: "${OTHER_TASK_ID}" }, "rerun"));
+  steps.running = await readFlow(steps.rerun.links.verify, "execution-start");
+  const executionUri = /"uri":\\s*"([^"]+)"/.exec(steps.running.text)?.[1];
+  if (steps.running.isError || !executionUri) throw new Error("Missing execution URI: " + steps.running.text);
+  steps.completed = await readFlow(executionUri, "execution-finish");
+  steps.wrongExecution = await readFlow(steps.rerun.links.verify.replace("${TASK_ID}", "${OTHER_TASK_ID}"), "foreign-execution");
+  await Bun.write(cwd + "/loop.bin", new Uint8Array([0, 255, 13, 10, 128]));
+  const attachments = canonical + "/attachments";
+  steps.upload = receipt(await writeFlow(attachments, { path: "loop.bin" }, "upload"));
+  steps.metadata = await readFlow(steps.upload.links.verify, "verify-attachment");
+  steps.approvalsBeforeComment = flowApproval.prompts.length;
   result.reads.task = await invoke("read", { path: taskPath }, "task-detail");
   result.reads.comments = await invoke("read", { path: commentsPath }, "comment-list");
   result.reads.replies = await invoke("read", { path: replyPath }, "reply-list");
@@ -858,8 +926,15 @@ try {
   }, "comment-create-missing-preview");
   result.writes.create = await invoke("write", {
     path: commentsPath + "/",
-    content: JSON.stringify({ content: "Create with attachment", attachment_ids: ["${ATTACHMENT_ID}"], suppress_expert_ids: [] }),
+    content: JSON.stringify({ content: "Create with attachment", attachment_ids: [steps.upload.result.attachment_id], suppress_expert_ids: [] }),
   }, "comment-create");
+  const download = steps.upload.links.verify + "/_actions/download";
+  steps.download = await writeFlow(download, { path: "copy.bin" }, "download");
+  steps.approvalsAfterDownload = flowApproval.prompts.length;
+  steps.exists = await writeFlow(download, { path: "copy.bin" }, "download-existing");
+  steps.wrongAttachment = await writeFlow(download.replace("${TASK_ID}", "${OTHER_TASK_ID}"), { path: "wrong.bin" }, "download-foreign");
+  steps.outside = await writeFlow(attachments, { path: "../loop.bin" }, "upload-outside");
+  steps.bytes = Array.from(await Bun.file(cwd + "/copy.bin").bytes());
   result.writes.reply = await invoke("write", {
     path: replyPath + "/",
     content: JSON.stringify({ content: "Reply with attachment", attachment_ids: ["${ATTACHMENT_ID}"], suppress_expert_ids: [] }),
@@ -1062,6 +1137,7 @@ try {
   }, "denied-comment-reply", denied);
 
   await control("/__fail_comment_page_two");
+  result.reads.firstComment = await invoke("read", { path: commentsPath + "/66666666-6666-4666-8666-000000000001" }, "first-comment");
   result.failures.partialCommentList = await invoke("read", { path: commentsPath }, "comment-page-two-failure");
   await control("/__allow_comment_page_two");
   await control("/__set_empty_final_page", { resource: "workspaces" });
@@ -1217,6 +1293,37 @@ try {
     expect(result.reads.workspaces.isError).toBe(false);
     expect(result.reads.workspaces.text).toContain("Loop fixture workspace");
     const root = `octo://loop/workspaces/${WORKSPACE_ID}`;
+    const steps = result.flow;
+    const canonical = `${root}/tasks/${TASK_ID}`;
+    expect(steps.byNumber.text).toContain("Loop fixture task");
+    expect(steps.updated.links.verify).toBe(canonical);
+    for (const read of [steps.verified, steps.byWeb]) {
+      expect(read.isError, read.text).toBe(false);
+      for (const field of [TASK_ID, "Changed via identifier", "Task detail", "high", "9223372036854775807"]) {
+        expect(read.text).toContain(field);
+      }
+    }
+    expect(gateway.requests.filter(r => r.method === "PATCH" && r.path.endsWith(TASK_ID)).map(r => r.body))
+      .toEqual([{ title: "Changed via identifier" }]);
+    expect(steps.rerun.links.verify).toBe(`${canonical}/executions/${EXECUTION_ID}`);
+    for (const status of ["running", "completed"]) {
+      const read = steps[status];
+      expect(read.isError, read.text).toBe(false);
+      expect(read.text).toContain(`"execution_id": "${EXECUTION_ID}"`);
+      expect(read.text).toContain(`"status": "${status}"`);
+    }
+    expect(steps.upload.links.verify).toBe(`${canonical}/attachments/${ATTACHMENT_ID}`);
+    expect(steps.metadata.text).toContain("loop.bin");
+    expect(steps.download.isError, steps.download.text).toBe(false);
+    expect(steps.approvalsBeforeComment).toBeGreaterThanOrEqual(2);
+    expect(steps.approvalsAfterDownload).toBe(steps.approvalsBeforeComment + 1);
+    expect(steps.bytes).toEqual([0, 255, 13, 10, 128]);
+    for (const failure of [steps.exists, steps.outside, steps.wrongExecution, steps.wrongAttachment]) {
+      expect(failure.isError, failure.text).toBe(true);
+    }
+    expect(gateway.requests.filter(r => r.path === "/fleet/api/v1/attachments")).toHaveLength(1);
+    expect(gateway.requests.filter(r => r.path.endsWith("/download"))).toHaveLength(1);
+    expect(result.reads.firstComment.text).toContain("Earlier comment 1");
     expect(result.localRequests).toBe(0);
     expect(result.reads.entry.text).toContain("octo://loop/workspaces/");
     expect(result.reads.taskDirectory.text).toContain(`/tasks/${TASK_ID}/timeline?profile=work`);
@@ -1518,6 +1625,7 @@ try {
     expect(result.failures.partialCommentList.text).not.toContain(TARGET_COMMENT_ID);
     expect(gateway.failedCommentPageTwoRequests).toBeGreaterThan(0);
     expect(gateway.requests.filter(request => request.method === "PATCH").map(request => request.path)).toEqual([
+      `/fleet/api/v1/tasks/${TASK_ID}`,
       `/fleet/api/v1/comments/${TARGET_COMMENT_ID}`,
       `/fleet/api/v1/comments/${TARGET_COMMENT_ID}`,
       `/fleet/api/v1/comments/${TARGET_COMMENT_ID}`,

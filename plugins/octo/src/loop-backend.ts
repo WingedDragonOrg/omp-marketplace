@@ -991,7 +991,8 @@ async function readAllPages<T>(
           `octo-cli returned ${envelope.data.length} records for Loop page ${page}; expected ${expectedPageLength}, so a complete list cannot be confirmed.`,
         );
       }
-      if (totalCap !== undefined && pagination.total >= totalCap) {
+      if (totalCap !== undefined && pagination.total >= totalCap &&
+        (skipped >= totalCap || (!done && end > totalCap))) {
         throw new Error(
           `Octo Loop comment pagination reached the CLI's ${totalCap}-record limit; truncation is possible and a complete list cannot be confirmed.`,
         );
@@ -1010,8 +1011,12 @@ async function readAllPages<T>(
       values.push(value);
     }
     const position = skipped + values.length;
-    if (finalPagination ? position >= finalPagination.total : envelope.data.length < size) break;
+    // A checked page can establish a match or a bounded window even when total is truncated.
     if (position >= end || done?.(seen)) break;
+    if (totalCap !== undefined && position >= totalCap) {
+      throw new Error(`Octo Loop comment pagination reached the CLI's ${totalCap}-record limit; cannot confirm the requested result.`);
+    }
+    if (finalPagination ? position >= finalPagination.total : envelope.data.length < size) break;
   }
   return {
     data: deepFreeze(values),
@@ -1178,6 +1183,7 @@ async function readLoopCommentsWithSnapshot(
   profile?: string,
   pages?: PageWindow,
   replies?: ReplyWindow,
+  commentId?: string,
 ): Promise<LoopRead<readonly LoopComment[]>> {
   const selectedWorkspaceId = requireUuid(workspaceId, "workspace_id");
   const selectedTaskId = requireUuid(taskId, "task_id");
@@ -1190,6 +1196,9 @@ async function readLoopCommentsWithSnapshot(
     ],
     (value) => {
       const comment = parseComment(value, selectedTaskId);
+      if (comment.workspace_id !== undefined && requireUuid(comment.workspace_id, "comment workspace_id") !== selectedWorkspaceId) {
+        throw new Error("octo-cli returned a comment belonging to a different workspace");
+      }
       if (parent && comment.parent_id?.toLowerCase() === parent) replyCount++;
       return comment;
     },
@@ -1199,7 +1208,8 @@ async function readLoopCommentsWithSnapshot(
       totalCap: MAX_COMMENT_RECORDS, snapshot, profile,
       // Replies can precede the parent, and raw comment offsets do not count direct replies.
       pages: replies ? undefined : pages,
-      done: replies && parent ? seen => replyCount >= replies.end && seen.has(parent) : undefined,
+      done: commentId ? seen => seen.has(commentId)
+        : replies && parent && Number.isFinite(replies.end) ? seen => replyCount >= replies.end && seen.has(parent) : undefined,
     },
   );
 }
@@ -1232,13 +1242,11 @@ async function readLoopCommentWithSnapshot(
     signal,
     snapshot,
     profile,
+    undefined,
+    undefined,
+    selectedCommentId,
   );
-  let match: LoopComment | undefined;
-  for (const comment of comments.data) {
-    if (requireUuid(comment.comment_id, "comment_id") !== selectedCommentId) continue;
-    if (match) throw new Error(`Loop comment ${selectedCommentId} appeared more than once in task ${selectedTaskId}`);
-    match = comment;
-  }
+  const match = comments.data.find(comment => comment.comment_id.toLowerCase() === selectedCommentId);
   if (!match) throw new Error(`Loop comment ${selectedCommentId} was not found in task ${selectedTaskId}`);
   return deepFreeze({
     workspaceId: selectedWorkspaceId,

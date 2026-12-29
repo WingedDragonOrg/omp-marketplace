@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { captureLoopCredentialPin, readLoopCollection, readLoopComments } from "../src/loop-backend.ts";
+import { captureLoopCredentialPin, readLoopCollection, readLoopComment, readLoopComments } from "../src/loop-backend.ts";
+import { resolveTaskIdentifier } from "../src/loop-identifier.ts";
 import { matchLoop } from "../src/loop-resources.ts";
 
 const workspace = "11111111-1111-4111-8111-111111111111";
@@ -18,6 +19,7 @@ test("Loop actions are discoverable locally, scoped, and never match unsafe or u
   for (const [directory, names] of [
     [`${tasks}/_actions`, ["rerun", "subscribe"]],
     [`${tasks}/executions/${id}/_actions`, ["cancel"]],
+    [`${tasks}/attachments/${id}/_actions`, ["download"]],
   ] as const) {
     const path = `octo://${base}/${directory}`;
     const actions = route(directory)!.localRead!(`${path}?profile=work`);
@@ -33,6 +35,8 @@ test("real octo-cli keeps Loop resource lists complete and all mutations scoped 
   const parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   let child: unknown;
   let broken: "total" | "duplicate" | undefined;
+  let capped = false;
+  let invalidComment: "duplicate" | "workspace" | "task" | undefined;
   const gateway = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
@@ -55,10 +59,18 @@ test("real octo-cli keeps Loop resource lists complete and all mutations scoped 
         return Response.json({ data: { id } });
       }
       if (path === `tasks/${id}`) return Response.json({ data: child });
+      if (path === tasks) return Response.json({ data: { workspace_id: workspace, task_id: task, identifier: "TEST-1" } });
       const page = Number(url.searchParams.get("page"));
       if (!page) return Response.json({ data: { path, id } });
       pages.push(page);
       const size = Number(url.searchParams.get("page_size"));
+      if (path === "tasks/_search") {
+        const identifier = url.searchParams.get("q");
+        if (identifier === "TEST-4") return Response.json({ error: "denied" }, { status: 403 });
+        const row = page === 1 ? { task_id: task, identifier, workspace_id: identifier === "TEST-3" ? id : workspace }
+          : { task_id: id, identifier: identifier === "TEST-2" ? identifier : "TEST-10", workspace_id: workspace };
+        return Response.json({ data: [row], pagination: { page, page_size: 1, total: 2 } });
+      }
       if (path === `workspaces/${workspace}/members`) {
         return Response.json(Array.from({ length: page < 3 ? size : 1 }, (_, i) => ({ uid: `Member-${page}-${i}` })));
       }
@@ -70,7 +82,15 @@ test("real octo-cli keeps Loop resource lists complete and all mutations scoped 
           { comment_id: workspace, parent_id: parent },
           { comment_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", parent_id: null },
         ].slice(page - 1, page).map(row => ({ ...row, task_id: task, content: "comment", attachments: [] }));
-        return Response.json({ data, pagination: { page, page_size: 1, total: 5 } });
+        if (invalidComment) {
+          const first = data[0]!;
+          const extra = invalidComment === "duplicate" ? first : {
+            ...first, comment_id: parent, task_id: invalidComment === "task" ? id : task,
+            workspace_id: invalidComment === "workspace" ? id : workspace,
+          };
+          return Response.json({ data: [first, extra], pagination: { page, page_size: 2, total: 2000 } });
+        }
+        return Response.json({ data, pagination: { page, page_size: 1, total: capped ? 2000 : 5 } });
       }
       return Response.json({ data: [{ path, id: page === 1 || broken === "duplicate" ? task : id }],
         pagination: { page, page_size: 1, total: page === 2 && broken === "total" ? 3 : 2 } });
@@ -89,7 +109,9 @@ test("real octo-cli keeps Loop resource lists complete and all mutations scoped 
     const write = (suffix: string, body: Record<string, unknown>) => route(suffix)!.write!(ctx(suffix), body);
     for (const suffix of ["children", "labels", "timeline", "attachments", "subscribers", "executions"]) {
       const path = `${tasks}/${suffix}`;
-      expect(await read(path)).toEqual([{ path, id: task }, { path, id }]);
+      const rows = [{ path, id: task }, { path, id }];
+      expect(await read(path)).toEqual(["attachments", "executions"].includes(suffix)
+        ? rows.map(row => ({ ...row, uri: `${ctx(path).path}/${row.id}` })) : rows);
     }
     const team = `expert_teams/${id}/members`;
     expect(await read(`expert-teams/${id}/members`)).toEqual([{ path: team, id: task }, { path: team, id }]);
@@ -118,6 +140,26 @@ test("real octo-cli keeps Loop resource lists complete and all mutations scoped 
     await expect(readLoopComments(workspace, task, undefined, undefined, { firstPage: 2, pageSize: 20, end: 21 }))
       .rejects.toThrow(/pagination/);
     expect(pages.splice(0)).toEqual([2]);
+    capped = true;
+    expect((await readLoopComment(workspace, task, id)).comment.comment_id).toBe(id);
+    expect(pages.splice(0)).toEqual([1]);
+    expect((await readLoopComments(workspace, task, undefined, undefined, { firstPage: 2, pageSize: 1, end: 2 }))
+      .data[0]?.comment_id).toBe(task);
+    expect(pages.splice(0)).toEqual([2]);
+    expect((await replies(1)).data.map(row => row.comment_id)).toEqual([id, task, parent]);
+    expect(pages.splice(0)).toEqual([1, 2, 3]);
+    await expect(readLoopComments(workspace, task)).rejects.toThrow(/2000/);
+    expect(pages.splice(0)).toEqual([1]);
+    for (invalidComment of ["duplicate", "workspace", "task"] as const) {
+      await expect(readLoopComment(workspace, task, id)).rejects.toThrow(new RegExp(invalidComment, "i"));
+      expect(pages.splice(0)).toEqual([1]);
+    }
+    const resolve = (identifier: string) => resolveTaskIdentifier(ctx(`tasks/${identifier}`), workspace, identifier);
+    expect((await resolve("TEST-1")).taskId).toBe(task);
+    expect(pages.splice(0)).toEqual([1, 2]);
+    await expect(resolve("TEST-2")).rejects.toThrow(/ambiguous/i);
+    await expect(resolve("TEST-3")).rejects.toThrow(/workspace/i);
+    await expect(resolve("TEST-4")).rejects.toThrow(/denied|403|forbidden/i);
     broken = "total";
     await expect(read(`${tasks}/children`)).rejects.toThrow(/pagination/);
     broken = "duplicate";

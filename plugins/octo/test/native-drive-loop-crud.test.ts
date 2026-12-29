@@ -25,11 +25,14 @@ type GatewayCall = {
 test("real OMP routes Drive MV and Loop task CRUD without approval while preserving concurrency guards", async () => {
   const calls: GatewayCall[] = [];
   let gatewayUrl = "";
+  let sourceText = "Drive blob body remains read-only\nsecond line\n";
+  const uploads = new Map<string, { name: string; text?: string; confirmed?: boolean }>();
+  const oldShare = { id: "original-share", drive_file_id: driveFileId, permission: "view" };
   let driveNode: Record<string, unknown> = {
     file_id: driveFileId,
     name: "source.md",
     space_id: "drive-space-a",
-    parent_id: "0",
+    parent_id: "17",
     type: "blob",
     mime_type: "text/markdown",
   };
@@ -55,6 +58,10 @@ test("real OMP routes Drive MV and Loop task CRUD without approval while preserv
           taskUpdates: calls.filter((call) => call.method === "PATCH" && /^\/fleet\/api\/v1\/tasks\//.test(call.path)).length,
         });
       }
+      if (url.pathname === "/__set-drive-text" && request.method === "POST") {
+        sourceText = (await request.json() as { text: string }).text;
+        return Response.json({ ok: true });
+      }
       if (url.pathname === "/__set-drive-node" && request.method === "POST") {
         const update = await request.json() as Record<string, unknown>;
         driveNode = { ...driveNode, ...update };
@@ -76,7 +83,14 @@ test("real OMP routes Drive MV and Loop task CRUD without approval while preserv
       const authorization = request.headers.get("authorization");
       if (url.pathname === "/signed-content" && request.method === "GET") {
         calls.push({ method: request.method, path: url.pathname, authorization, workspaceId: request.headers.get("x-workspace-id") });
-        return new Response("Drive blob body remains read-only\n", { headers: { "content-type": "text/markdown; charset=utf-8" } });
+        return new Response(sourceText, { headers: { "content-type": "text/markdown; charset=utf-8" } });
+      }
+      const signed = url.pathname.match(/^\/signed-copy\/(\d+)$/);
+      if (signed) {
+        const copy = uploads.get(signed[1]!);
+        if (!copy || authorization) return new Response(null, { status: 403 });
+        if (request.method === "PUT") copy.text = await request.text();
+        return new Response(request.method === "GET" ? copy.text : null);
       }
       if (authorization !== `Bearer ${tokenA}` && authorization !== `Bearer ${tokenB}`) {
         return Response.json({ error: { code: "unauthorized", message: "fixture rejected credentials" } }, { status: 401 });
@@ -86,7 +100,7 @@ test("real OMP routes Drive MV and Loop task CRUD without approval while preserv
       let rawBody = "";
       if (request.method === "POST" || request.method === "PATCH") {
         rawBody = await request.text();
-        const value: unknown = JSON.parse(rawBody);
+        const value: unknown = rawBody ? JSON.parse(rawBody) : {};
         if (value === null || typeof value !== "object" || Array.isArray(value)) {
           return Response.json({ error: { code: "invalid_body", message: "expected an object" } }, { status: 400 });
         }
@@ -96,6 +110,26 @@ test("real OMP routes Drive MV and Loop task CRUD without approval while preserv
       calls.push({ method: request.method, path: url.pathname, authorization, workspaceId: workspaceHeader, ...(body ? { body } : {}) });
 
       const drivePath = `/v1/bot/drive/files/${driveFileId}`;
+      if (request.method === "GET" && url.pathname === "/v1/bot/drive/shares") {
+        return Response.json({ shares: [oldShare] });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/bot/drive/files/prepare-upload") {
+        const id = String(901 + uploads.size);
+        uploads.set(id, { name: String(body?.name) });
+        return Response.json({ file_id: id, upload_mode: "single", upload_url: `${gatewayUrl}/signed-copy/${id}`, content_type: "text/markdown" });
+      }
+      const copyPath = url.pathname.match(/^\/v1\/bot\/drive\/files\/(\d+)(?:\/(confirm-upload|download))?$/);
+      const id = copyPath?.[1];
+      const copy = id && uploads.get(id);
+      if (copy) {
+        if (request.method === "POST" && copyPath?.[2] === "confirm-upload") {
+          copy.confirmed = true;
+          if (copy.name === "lost.md") return Response.json({ error: "lost receipt" }, { status: 503 });
+        }
+        if (!copy.confirmed) return new Response(null, { status: 404 });
+        if (copyPath?.[2] === "download") return Response.json({ url: `${gatewayUrl}/signed-copy/${id}` });
+        return Response.json({ id, name: copy.name, space_id: "drive-space-a", parent_id: "17", type: "blob", mime_type: "text/markdown" });
+      }
       if (request.method === "GET" && url.pathname === drivePath) return Response.json(driveNode);
       if (request.method === "GET" && url.pathname === `${drivePath}/download`) {
         return Response.json({ url: `${gatewayUrl}/signed-content` });
@@ -304,7 +338,36 @@ try {
   const target = "octo://drive/spaces/drive-space-b/folders/${targetParentId}/files/renamed%20name.md";
   const driveRead = await invoke(primary, "read", { path: source }, "drive-read-primary");
   if (driveRead.isError) throw new Error("Drive read failed: " + driveRead.text);
-  const driveContent = await invoke(primary, "read", { path: source + "/content" }, "drive-content-primary");
+  if (prompts.length) throw new Error("Unexpected approval for Drive metadata read");
+  const suffix = "?profile=${profile}";
+  const save = (name, callId) => invoke(primary, "write", { path: source + "/_actions/save-as" + suffix, content: JSON.stringify({ name, content: "另存为\\nnew body" }) }, callId);
+  const noContent = await save("missing.md", "missing-save");
+  const partial = await invoke(primary, "read", { path: source + "/content:1" + suffix }, "partial-content");
+  const afterPartial = await save("partial.md", "partial-save");
+  const driveContent = await invoke(primary, "read", { path: source + "/content" + suffix }, "drive-content-primary");
+  const shares = source + "/shares" + suffix;
+  const oldShares = await invoke(primary, "read", { path: shares }, "original-shares");
+  const savePromptsBefore = prompts.length;
+  const saved = await save("copy.md", "drive-save-as");
+  if (saved.isError) throw new Error("Drive save-as failed: " + saved.text);
+  const saveApprovals = prompts.length - savePromptsBefore;
+  const { verify: uri, original: originalUri } = JSON.parse(saved.text).links;
+  const newRead = await invoke(primary, "read", { path: uri }, "new-content");
+  const originalRead = await invoke(primary, "read", { path: originalUri }, "original-content");
+  const sharesAfter = await invoke(primary, "read", { path: shares }, "shares-after");
+  const lost = await save("lost.md", "drive-lost-save");
+  await invoke(primary, "read", { path: originalUri }, "baseline-before-race");
+  const saveGate = gate("drive-save-race");
+  const pendingSave = save("stale.md", "drive-save-race");
+  await waitForGate(saveGate, pendingSave, "Drive save-as");
+  await control("/__set-drive-text", { text: "concurrent edit" });
+  const concurrentRead = await invoke(primary, "read", { path: originalUri }, "concurrent-read");
+  saveGate.release.resolve();
+  const staleSave = await pendingSave;
+  await control("/__set-drive-node", { parent_id: "21" });
+  const movedSave = await save("moved.md", "drive-save-moved");
+  await control("/__set-drive-node", { parent_id: "17" });
+  prompts.length = 0;
   const crossSessionMove = await invoke(secondary, "edit", { input: movePatch(source, target) }, "drive-cross-session-move");
   const beforeIdentity = await stats();
   const driveGate = gate("drive-identity-race");
@@ -344,6 +407,7 @@ try {
   const finalTaskState = await (await fetch(gateway + "/__state")).json();
   const finalStats = await stats();
   console.log(JSON.stringify({
+    noContent, partial, afterPartial, saveApprovals, uri, originalUri, newRead, originalRead, oldShares, sharesAfter, lost, concurrentRead, staleSave, movedSave,
     driveRead, driveContent, crossSessionMove, beforeIdentity, identityRejectedMove, afterIdentity,
     driveReadAfterIdentity, successfulMove, driveVerified, nodeAfterMove, blobWrite, blobEdit, deletion,
     taskReadA, taskCreate, taskCreateSlash, createPrompts, createdTaskRead, taskUpdate, updatedTaskRead, sameSessionReadB,
@@ -363,6 +427,20 @@ try {
     expect({ exitCode, stderr }).toMatchObject({ exitCode: 0, stderr: "" });
     const result: unknown = JSON.parse(stdout.trim());
     expect(result).toMatchObject({
+      noContent: { isError: true },
+      partial: { isError: false, text: expect.stringContaining("Drive blob body remains read-only") },
+      afterPartial: { isError: true },
+      saveApprovals: 1,
+      uri: `octo://drive/files/901/content?profile=${profile}`,
+      originalUri: `octo://drive/files/${driveFileId}/content?profile=${profile}`,
+      oldShares: { isError: false, text: expect.stringContaining(oldShare.id) },
+      sharesAfter: { isError: false, text: expect.stringContaining(oldShare.id) },
+      newRead: { isError: false, text: expect.stringContaining("new body") },
+      originalRead: { isError: false, text: expect.stringContaining("Drive blob body remains read-only") },
+      lost: { isError: true, text: expect.stringMatching(/unknown.*do not retry/is) },
+      concurrentRead: { isError: false, text: expect.stringContaining("concurrent edit") },
+      staleSave: { isError: true, text: expect.stringMatching(/changed|stale/i) },
+      movedSave: { isError: true, text: expect.stringMatching(/changed|stale/i) },
       driveRead: { isError: false },
       driveContent: { isError: false, text: expect.stringContaining("Drive blob body remains read-only") },
       crossSessionMove: { isError: true },
@@ -409,6 +487,16 @@ try {
     expect(record.finalTaskState.tasks[secondTaskId]).toMatchObject({ title: "Second task" });
     expect(record.finalTaskState.tasks[taskId]).toMatchObject({ title: "Remote B" });
     expect(record.prompts).toEqual([]);
+    expect([...uploads.values()]).toEqual([
+      { name: "copy.md", text: "另存为\nnew body", confirmed: true },
+      { name: "lost.md", text: "另存为\nnew body", confirmed: true },
+    ]);
+    const preparations = calls.filter(call => call.path.endsWith("/prepare-upload"));
+    expect(preparations.map(call => [call.authorization, call.body?.space_id, String(call.body?.parent_id)])).toEqual([
+      [`Bearer ${tokenA}`, "drive-space-a", "17"], [`Bearer ${tokenA}`, "drive-space-a", "17"],
+    ]);
+    expect(calls.filter(call => call.path.endsWith("/confirm-upload"))).toHaveLength(2);
+    expect(calls.some(call => call.path.includes("/shares") && call.method !== "GET")).toBe(false);
 
     const moveCalls = calls.filter((call) => call.method === "POST" && (call.path.endsWith("/move") || call.path.endsWith("/rename")));
     expect(moveCalls.map((call) => call.path.endsWith("/move") ? "move" : "rename")).toEqual(["move", "rename"]);

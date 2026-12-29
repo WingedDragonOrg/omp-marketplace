@@ -30,6 +30,10 @@ type GatewayStats = {
 const WORKSPACE_ID = "11111111-1111-4111-8111-111111111111";
 const TASK_POSITIVE_ID = "22222222-2222-4222-8222-222222222222";
 const TASK_NEGATIVE_ID = "33333333-3333-4333-8333-333333333333";
+const PARENT = "44444444-4444-4444-8444-444444444444";
+const DIRECT = "55555555-5555-4555-8555-555555555555";
+const NESTED = "66666666-6666-4666-8666-666666666666";
+const UNRELATED = "77777777-7777-4777-8777-777777777777";
 const DRIVE_SPACE_ID = "drive-search-fixture-space";
 const DRIVE_POSITIVE_ID = "18446744073709551615";
 const DRIVE_NEGATIVE_ID = "18446744073709551614";
@@ -76,6 +80,7 @@ function profileFor(request: Request): Identity {
 }
 
 function docsText(id: string, identity: Identity): string[] | undefined {
+  if (id === "d_search_resumed") return [POSITIVE_REASON];
   if (id === "d_search_positive") {
     return [
       `Profile ${identity} launch decision.`,
@@ -193,7 +198,7 @@ function driveNodeMetadata(id: string): Record<string, unknown> | undefined {
   };
 }
 
-function startGateway() {
+function startGateway(group: IntegrationGroup) {
   const searches: SearchCall[] = [];
   const judgePrompts: Array<{ system: string; user: string }> = [];
   const judgeInstructionFailures: string[] = [];
@@ -203,6 +208,7 @@ function startGateway() {
   const loopReads: Array<{ identity: Identity; id: string }> = [];
   const driveReads: Array<{ identity: Identity; id: string; kind: "node" | "download" | "content" }> = [];
   const otherUriReads: string[] = [];
+  const lists: string[] = [];
   const docsContentCounts = new Map<string, number>();
   const loopTaskCounts = new Map<string, number>();
   const driveContentCounts = new Map<string, number>();
@@ -218,6 +224,7 @@ function startGateway() {
     loopReads,
     driveReads,
     otherUriReads,
+    lists,
     releaseCancel: () => cancelRelease.resolve(),
   };
 
@@ -363,6 +370,19 @@ function startGateway() {
         });
       }
 
+      if (request.method === "GET" && url.pathname === "/docs-html/v1/docs") {
+        lists.push(`html:${identity}`);
+        const data = ["standalone-positive", "standalone-negative"].map(slug => ({
+          slug, title: POSITIVE_REASON, latest: 1, updated: "2026-11-23T00:00:00Z",
+        }));
+        return Response.json({ data, pagination: { page: 1, page_size: 50, total: 2 } });
+      }
+      const source = /^\/docs-html\/v1\/docs\/(standalone-positive|standalone-negative)\/source$/.exec(url.pathname);
+      if (request.method === "GET" && source) {
+        const slug = source[1]!;
+        const html = `<p>${slug.endsWith("positive") ? POSITIVE_REASON : NEGATIVE_REASON}</p>`;
+        return Response.json({ data: { slug, version: 1, html } });
+      }
       if (request.method === "GET" && url.pathname === "/v1/bot/docs") {
         enumerations.push("docs-list");
         return Response.json({ error: "directory listing is forbidden in search integration" }, { status: 403 });
@@ -372,6 +392,12 @@ function startGateway() {
         const query = String(body.keyword ?? body.q ?? "");
         const cursor = String(body.cursor ?? url.searchParams.get("cursor") ?? "");
         searches.push({ domain: "docs", identity, query, ...(cursor ? { cursor } : {}) });
+        if (group === "resume") {
+          const doc = (docId: string) => ({ docId, title: docId, docType: "doc" });
+          return Response.json(cursor
+            ? { total: 3, items: [doc("d_search_positive"), doc("d_search_resumed")] }
+            : { total: 3, items: [doc("d_search_positive")], nextCursor: "docs-next" });
+        }
         if (identity === "task") {
           return Response.json({ error: { code: "credential_mode_restricted", message: "task credentials do not permit Docs search" } }, { status: 403 });
         }
@@ -472,6 +498,16 @@ function startGateway() {
       }
       const taskComments = url.pathname.match(/^\/fleet\/api\/v1\/tasks\/([0-9a-f-]+)\/comments$/i);
       if (request.method === "GET" && taskComments) {
+        if (group === "list-search" && taskComments[1] === TASK_POSITIVE_ID) {
+          lists.push(`comments:${identity}`);
+          const row = (comment_id: string, parent_id: string | null, content: string) =>
+            ({ comment_id, parent_id, content, task_id: TASK_POSITIVE_ID, attachments: [] });
+          const data = [
+            row(PARENT, null, NEGATIVE_REASON), row(DIRECT, PARENT, POSITIVE_REASON),
+            row(NESTED, DIRECT, POSITIVE_REASON), row(UNRELATED, PARENT, NEGATIVE_REASON),
+          ];
+          return Response.json({ data, pagination: { page: 1, page_size: 50, total: data.length } });
+        }
         return Response.json({ data: [], pagination: { page: 1, page_size: 20, total: 0 } });
       }
       const taskDetail = url.pathname.match(/^\/fleet\/api\/v1\/tasks\/([0-9a-f-]+)$/i);
@@ -618,6 +654,8 @@ function reportedIncomplete(result: { isError: boolean; text: string }): boolean
 }
 
 const integrationGroups = [
+  "resume",
+  "list-search",
   "docs",
   "loop",
   "drive-grep",
@@ -644,7 +682,7 @@ type IntegrationGroup = typeof integrationGroups[number];
 async function runIntegrationGroup(testGroup: IntegrationGroup) {
   const realCli = Bun.which("octo-cli");
   expect(realCli, "the integration requires the installed real octo-cli executable").toBeDefined();
-  const { server, gateway } = startGateway();
+  const { server, gateway } = startGateway(testGroup);
   const cwd = await mkdtemp(join(tmpdir(), "omp-octo-search-host-"));
   const home = await mkdtemp(join(tmpdir(), "omp-octo-search-home-"));
   const wrapperDir = join(cwd, "cli-wrapper");
@@ -932,6 +970,40 @@ try {
   const pattern = "release window";
   const localFixturePath = cwd + "/local-search-sentinel.txt";
 
+  if (isGroup("resume")) {
+    for (const kind of ["grep", "find"]) {
+      const params = kind === "grep" ? { pattern, path: docsRoot } :
+        { query: "Why was the product launch cancelled?", grep_keywords: [], path: docsRoot };
+      const updates = [];
+      const timer = new AbortController();
+      const timeout = AbortSignal.timeout;
+      // Only the isolated child clock changes; cut at a deterministic batch boundary.
+      const budget = kind === "grep" ? 30000 : 20000;
+      let first;
+      AbortSignal.timeout = ms => ms === budget ? timer.signal : timeout.call(AbortSignal, ms);
+      try {
+        first = await session.getToolByName(kind).execute(kind + "-first", params, undefined, update => {
+          updates.push(update);
+          if (update.details?.processed === 1) timer.abort(new DOMException("fixture deadline", "TimeoutError"));
+        });
+      } finally {
+        AbortSignal.timeout = timeout;
+      }
+      const path = first.details?.nextPath;
+      const second = path && await invokeWithDetails(kind, { ...params, path }, kind + "-second");
+      result[kind] = { first: { ...flatten(first), details: first.details }, second, updates };
+    }
+  }
+  if (isGroup("list-search")) {
+    const comments = "octo://loop/workspaces/${WORKSPACE_ID}/tasks/${TASK_POSITIVE_ID}/comments";
+    for (const [name, root] of [["html", "octo://html/"], ["comments", comments], ["replies", comments + "/${PARENT}/replies"]]) {
+      const path = root + "?profile=profile-a";
+      const grep = await invokeWithDetails("grep", { path, pattern }, name + "-grep");
+      const find = await invokeWithDetails("find", { path, query: "Why was the product launch cancelled?", grep_keywords: [] }, name + "-find");
+      const uri = grep.details?.files?.[0];
+      result[name] = { grep, find, read: uri && await invoke("read", { path: uri }, name + "-read") };
+    }
+  }
   if (isGroup("docs", "session-isolation", "identity-switch")) {
     result.grepDocs = await invoke("grep", { pattern, path: docsRoot, case: true }, "grep-docs", session);
   }
@@ -1345,6 +1417,45 @@ try {
       expect(loopUpdateCommands).toEqual([]);
     }
     expect(gateway.judgeInstructionFailures).toEqual([]);
+    if (testGroup === "resume") {
+      for (const kind of ["grep", "find"]) {
+        const { first, second, updates } = result[kind];
+        expect(first.isError, JSON.stringify(first)).toBe(false);
+        expect(first.details.timedOut).toBe(true);
+        expect(first.details.nextPath).toMatch(/^octo:\/\/docs\/\?resume=[\w-]+&profile=profile-a$/);
+        expect(first.text).toContain(first.details.nextPath);
+        expect(second.isError, JSON.stringify(second)).toBe(false);
+        expect(second.details.nextPath).toBeUndefined();
+        const uris = [first, second].flatMap(r => r.details.files ?? r.details.hits.map((h: { uri: string }) => h.uri));
+        expect(uris).toEqual([docsUri, "octo://docs/d_search_resumed?profile=profile-a"]);
+        expect(JSON.stringify(updates)).not.toContain(POSITIVE_REASON);
+      }
+      expect(gateway.docReads.filter(r => r.kind === "content").map(r => r.id)).toEqual([
+        "d_search_positive", "d_search_resumed", "d_search_positive", "d_search_resumed",
+      ]);
+      const terms = ["release", "window", "Why was the product launch cancelled?"];
+      expect(gateway.searches.map(({ query, cursor }) => [query, cursor])).toEqual(
+        terms.flatMap(term => [[term, undefined], [term, "docs-next"]]),
+      );
+    }
+    if (testGroup === "list-search") {
+      const comments = `octo://loop/workspaces/${WORKSPACE_ID}/tasks/${TASK_POSITIVE_ID}/comments/`;
+      const direct = `${comments}${DIRECT}?profile=profile-a`;
+      for (const [name, expected] of Object.entries({
+        html: ["octo://html/standalone-positive?profile=profile-a"],
+        comments: [direct, `${comments}${NESTED}?profile=profile-a`],
+        replies: [direct],
+      })) {
+        const { grep, find, read } = result[name];
+        expect(grep.details?.files, JSON.stringify(grep)).toEqual(expected);
+        expect(find.details?.hits?.map((hit: { uri: string }) => hit.uri), JSON.stringify(find)).toEqual(expected);
+        expect(read.isError, read.text).toBe(false);
+        expect(read.text).toContain("validation deadline");
+      }
+      expect(gateway.lists.filter(l => l === "html:profile-a")).toHaveLength(2);
+      expect(gateway.lists.filter(l => l === "comments:profile-a").length).toBeLessThanOrEqual(8);
+      expect(gateway.searches).toEqual([]);
+    }
 
     if (testGroup === "docs") {
       expect(result.grepDocs.isError, JSON.stringify(result.grepDocs)).toBe(false);

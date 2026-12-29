@@ -1,14 +1,13 @@
-import { constants, createWriteStream } from "node:fs";
-import { copyFile, link, lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { pipeline } from "node:stream/promises";
-import { isRecord } from "./backend.ts";
-import { readDriveNode } from "./drive-crud.ts";
+import { basename } from "node:path";
+import { isRecord, OctoCliError } from "./backend.ts";
+import { createDriveFile } from "./create-document.ts";
+import { readDriveContent, readDriveNode, type DriveTextContent } from "./drive-crud.ts";
+import { assertLoopCredentialPinCurrent, sameLoopIdentity } from "./loop-backend.ts";
 import { listEnd } from "./resource-query.ts";
 import { request, type ResourceContext, type ResourceMatcher, type ResourceRoute } from "./resource.ts";
+import { withDownloadFile, withUploadFile } from "./workspace-transfer.ts";
 
-function driveId(value: unknown, allowRoot = false): value is string {
+export function driveId(value: unknown, allowRoot = false): value is string {
   if (allowRoot && value === "0") return true;
   return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value) &&
     (value.length < 20 || value <= "18446744073709551615");
@@ -64,67 +63,44 @@ async function versions(ctx: ResourceContext, id: string) {
   }
 }
 
-async function workspacePath(cwd: string, path: string) {
-  const local = relative(cwd, resolve(cwd, path));
-  if (!local || local === ".." || local.startsWith(`..${sep}`) || isAbsolute(local) || path.endsWith(sep)) {
-    throw new Error("Drive transfer requires a file path inside the workspace");
+async function saveAs(ctx: ResourceContext, id: string, body: Record<string, unknown>, snapshot?: DriveTextContent) {
+  fields(body, ["name", "content"]);
+  const name = text(body.name, "name");
+  const content = body.content;
+  if (typeof content !== "string") throw new Error("Drive content must be a string");
+  if (!snapshot || snapshot.node.metadata.id !== id || snapshot.node.metadata.kind !== "blob") {
+    throw new Error("Read the full text blob at /content before using Drive save-as");
   }
-  const file = join(await realpath(cwd), local);
-  if (await realpath(dirname(file)) !== dirname(file)) throw new Error("Drive workspace path may not traverse symlinks");
-  return file;
-}
-
-async function upload(ctx: ResourceContext, path: string, name: string, space: string, parent: string) {
-  const file = await workspacePath(ctx.cwd, path);
-  const before = await lstat(file, { bigint: true });
-  if (!before.isFile()) throw new Error("Drive upload requires a regular file, not a symlink or directory");
-  const stage = await mkdtemp(join(tmpdir(), "octo-upload-"));
-  try {
-    // The CLI reopens by path during a transfer. Give it only an isolated copy of the opened inode.
-    const snapshot = join(stage, basename(file));
-    const source = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const opened = await source.stat({ bigint: true });
-      if (opened.ino !== before.ino || opened.dev !== before.dev || await realpath(file) !== file) {
-        throw new Error("Drive upload source changed before capture");
-      }
-      await pipeline(source.createReadStream({ autoClose: false }), createWriteStream(snapshot, { flags: "wx", mode: 0o600 }), { signal: ctx.signal });
-      const after = await source.stat({ bigint: true });
-      if (before.ctimeNs !== after.ctimeNs || before.size !== after.size) throw new Error("Drive upload source changed during capture");
-    } finally {
-      await source.close();
-    }
-    return (await request(ctx, ["drive", "upload", "file", snapshot, `--space-id=${space}`, `--parent-id=${parent}`, `--name=${name}`])).data;
-  } finally {
-    await rm(stage, { recursive: true, force: true });
+  const { credential: { pin, binding }, metadata: original } = snapshot.node;
+  if (name === original.name) throw new Error("Drive save-as requires a new name");
+  if (binding.manager !== ctx.binding.manager || binding.session !== ctx.binding.session ||
+      binding.generation !== ctx.binding.generation || pin.profile !== ctx.pin.profile ||
+      pin.gateway !== ctx.pin.gateway || !sameLoopIdentity(pin.identity, ctx.pin.identity)) {
+    throw new Error("Drive save-as identity or session changed; read /content again");
   }
-}
-
-async function download(ctx: ResourceContext, id: string, path: string) {
-  const destination = await workspacePath(ctx.cwd, path);
-  try {
-    await lstat(destination);
-    throw new Error("Drive download destination already exists");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  await assertLoopCredentialPinCurrent(pin, binding, ctx.signal);
+  const current = await readDriveContent(id, ctx, ctx.signal);
+  const node = current.node.metadata;
+  if (node.id !== original.id || node.kind !== original.kind || node.name !== original.name ||
+      node.spaceId !== original.spaceId || node.parentId !== original.parentId ||
+      node.mimeType !== original.mimeType || current.text !== snapshot.text) {
+    throw new Error("Drive source changed; read /content again before saving a copy");
   }
-  const stage = await mkdtemp(join(tmpdir(), "octo-download-"));
-  try {
-    const snapshot = join(stage, "file");
-    const { data } = await request(ctx, ["drive", "download", "file", id, `--output=${snapshot}`]);
-    ctx.signal?.throwIfAborted();
-    // Recheck the parent after network I/O. Publication must refuse even a newly created or dangling symlink.
-    if (await workspacePath(ctx.cwd, path) !== destination) throw new Error("Drive workspace changed during download");
-    try {
-      await link(snapshot, destination);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-      await copyFile(snapshot, destination, constants.COPYFILE_EXCL);
-    }
-    return { file_id: id, path, ...(isRecord(data) && typeof data.sha256 === "string" ? { sha256: data.sha256 } : {}) };
-  } finally {
-    await rm(stage, { recursive: true, force: true });
+  const suffix = ctx.pin.profile === undefined ? "" : `?profile=${encodeURIComponent(ctx.pin.profile)}`;
+  const originalUri = `octo://drive/files/${id}/content${suffix}`;
+  const result = await createDriveFile(node.spaceId, node.parentId, name, content, ctx, ctx.signal);
+  if (!result.ok) {
+    const target = result.fileId ? ` File ID: ${result.fileId}.` : "";
+    throw new OctoCliError(`Drive save-as ${result.outcome}: ${result.error}.${target} Original: ${originalUri}`,
+      result.outcome === "unknown" ? "unknown" : "rejected");
   }
+  if (!driveId(result.fileId) || result.fileId === id) {
+    throw new OctoCliError(`Drive save-as outcome unknown: no distinct valid file ID. Original: ${originalUri}`, "unknown");
+  }
+  return {
+    uri: `octo://drive/files/${result.fileId}/content${suffix}`, originalUri, fileId: result.fileId,
+    ...(result.warning ? { warning: result.warning } : {}),
+  };
 }
 
 export function driveFolderWrite(body: Record<string, unknown>, segments: readonly string[]): ResourceRoute | undefined {
@@ -148,7 +124,10 @@ export function driveFolderWrite(body: Record<string, unknown>, segments: readon
       fields(input, ["type", "path", "name"]);
       if (input.type !== "upload") throw new Error("Expected type: upload");
       const path = text(input.path, "path");
-      return upload(ctx, path, input.name === undefined ? basename(path) : text(input.name, "name"), text(space, "space ID"), parent);
+      const name = input.name === undefined ? basename(path) : text(input.name, "name");
+      const spaceId = text(space, "space ID");
+      return withUploadFile(ctx, path, async staged =>
+        (await request(ctx, ["drive", "upload", "file", staged, `--space-id=${spaceId}`, `--parent-id=${parent}`, `--name=${name}`])).data);
     },
   };
 }
@@ -156,13 +135,23 @@ export function driveFolderWrite(body: Record<string, unknown>, segments: readon
 export const matchDrive: ResourceMatcher = (segments) => {
   const [domain, files, id, resource, action] = segments;
   if (domain !== "drive" || files !== "files" || !driveId(id)) return;
+  if (segments.length === 5 && resource === "_actions" && action === "save-as") return {
+    operation: "action",
+    schema: { operations: [{ tool: "write", action: "save-as", fields: { name: "new name", content: "full UTF-8 text" },
+      required: ["name", "content"], example: { name: "notes-v2.txt", content: "Revised notes" },
+      effects: "Read the full blob /content first. Recheck the source and upload a new file in the same folder; the original and its shares remain unchanged." }] },
+    write: (ctx, body, snapshot) => saveAs(ctx, id, body, snapshot as DriveTextContent | undefined),
+  };
   if (segments.length === 5 && resource === "_actions" && action === "download") return {
     operation: "action", transfer: "download",
     schema: { operations: [{ tool: "write", action: "download", fields: { path: "new workspace file" }, required: ["path"],
       example: { path: "report.pdf" }, effects: "Download a Drive blob without overwriting existing files." }] },
     async write(ctx, body) {
       fields(body, ["path"]);
-      return download(ctx, id, text(body.path, "path"));
+      const path = text(body.path, "path");
+      const { data } = await withDownloadFile(ctx, path, staged =>
+        request(ctx, ["drive", "download", "file", id, `--output=${staged}`]));
+      return { file_id: id, path, ...(isRecord(data) && typeof data.sha256 === "string" ? { sha256: data.sha256 } : {}) };
     },
   };
   if (segments.length !== 4) return;

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { Judge, NoulQuestion } from "@oh-my-pi/pi-ai";
+import type { Judge, JudgmentRequest, NoulAnswer, NoulQuestion } from "@oh-my-pi/pi-ai";
 import { GrepOutputMode, grep as nativeGrep } from "@oh-my-pi/pi-natives";
 import { expandDelimitedPathEntries } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import {
@@ -16,6 +16,8 @@ import { DEFAULT_MAX_COLUMN, type ToolSession } from "@oh-my-pi/pi-coding-agent/
 import { isRecord, OctoCliError } from "./backend.ts";
 import { imChannel, imMessageUri, validMessageId, type ImChannel } from "./im-channels.ts";
 import {
+  createSearchCheckpoint,
+  type SearchCheckpoint,
   isDriveParentId,
   searchOctoCandidates,
   type OctoSearchCandidate,
@@ -45,6 +47,8 @@ export type SearchScope = {
   kind: OctoSearchKind;
   channel?: ImChannel;
   workspaceId?: string;
+  taskId?: string;
+  commentId?: string;
   spaceId?: string;
   folderId?: string;
   profile?: string;
@@ -82,6 +86,7 @@ export type SearchDependencies = {
     signal: AbortSignal,
     operation: OctoSearchOperation,
     imMessageSeq?: number,
+    comment?: { uri: string; content: string },
   ) => Promise<unknown>;
   searchCandidates?: typeof searchOctoCandidates;
   timeoutSignal?: (milliseconds: number) => AbortSignal;
@@ -107,10 +112,21 @@ type SearchSessionBindings = {
   readonly manager: object;
   readonly generation: number;
   readonly resources: Map<string, SearchReadBinding>;
+  readonly resumes: Map<string, SearchChain>;
 };
 
-const bindingsBySession = new WeakMap<ToolSession, SearchSessionBindings>();
-const sessionsByManager = new WeakMap<object, Set<ToolSession>>();
+// Native reads and search wrappers can be loaded by different OMP module graphs.
+const searchSlot = Symbol.for("omp.octo.search-bindings.v1");
+const searchHost = globalThis as typeof globalThis & {
+  [searchSlot]?: {
+    bindingsBySession: WeakMap<ToolSession, SearchSessionBindings>;
+    sessionsByManager: WeakMap<object, Set<ToolSession>>;
+  };
+};
+const { bindingsBySession, sessionsByManager } = searchHost[searchSlot] ??= {
+  bindingsBySession: new WeakMap<ToolSession, SearchSessionBindings>(),
+  sessionsByManager: new WeakMap<object, Set<ToolSession>>(),
+};
 const toolAvailability = new WeakMap<object, Map<"grep" | "find", string | undefined>>();
 const executeWrappers = new WeakMap<object, { original: Function; wrapped: Function; session: ToolSession; manager: object }>();
 
@@ -166,15 +182,31 @@ function isUuid(value: string | undefined): value is string {
   return value !== undefined && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
 }
 
+function searchPath(raw: string) {
+  const match = /^([^?#]+)\?resume=([\w-]+)(?:&(profile=[^&#]+))?$/.exec(raw);
+  return match
+    ? { path: match[1]! + (match[3] ? `?${match[3]}` : ""), token: match[2] }
+    : { path: raw, token: undefined };
+}
+
 function classifySinglePath(raw: string): OctoSearchPathClassification {
-  const parsedProfile = parseProfilePath(raw);
+  const parsedProfile = parseProfilePath(searchPath(raw).path);
   const uri = decodedSegments(parsedProfile.path);
-  if (!uri || !["docs", "loop", "drive", "im"].includes(uri.host)) return { kind: "other" };
+  if (!uri || !["docs", "html", "loop", "drive", "im"].includes(uri.host)) return { kind: "other" };
   const { host, segments } = uri;
   const profile = parsedProfile.profile;
   const explicitProfile = profile !== undefined;
   const profileFields = profile !== undefined ? { profile } : {};
   const unsupported = (reason: string): OctoSearchPathClassification => ({ kind: "unsupported", reason });
+
+  if (host === "html" || host === "loop") {
+    if (parsedProfile.error) return unsupported(parsedProfile.error);
+    if (parsedProfile.path.includes("//", "octo://".length)) return unsupported("Octo search paths cannot contain empty path segments");
+  }
+  if (host === "html") {
+    if (!segments.length) return { kind: "supported", scope: { kind: "html", ...profileFields, explicitProfile } };
+    return segments.length === 1 ? { kind: "other" } : unsupported("Use octo://html/ for independent HTML search");
+  }
 
   if (host === "im") {
     if (parsedProfile.error) return unsupported(parsedProfile.error);
@@ -243,12 +275,15 @@ function classifySinglePath(raw: string): OctoSearchPathClassification {
     if (segments[2] === "tasks" && isUuid(segments[3])) {
       if (segments.length === 4) return { kind: "other" };
       if (segments[4] === "comments" && segments.length === 5) {
-        return unsupported("Loop comment collection search is unsupported; search the workspace tasks instead");
+        return { kind: "supported", scope: { kind: "comments", workspaceId, taskId: segments[3].toLowerCase(), ...profileFields, explicitProfile } };
       }
       if (segments[4] === "comments" && isUuid(segments[5]) && segments.length >= 6) {
         if (segments.length === 6 || segments.length === 7 && segments[6] !== "replies") return { kind: "other" };
         if (segments[6] === "replies" && segments.length === 7) {
-          return unsupported("Loop reply collection search is unsupported");
+          return { kind: "supported", scope: {
+            kind: "replies", workspaceId, taskId: segments[3].toLowerCase(), commentId: segments[5].toLowerCase(),
+            ...profileFields, explicitProfile,
+          } };
         }
         return { kind: "other" };
       }
@@ -292,7 +327,7 @@ export async function classifyOctoSearchPath(rawPath: unknown, cwd: string): Pro
     return { kind: "unsupported", reason: "Octo collection search accepts exactly one collection path; mixed scopes are rejected" };
   }
   if (paths.some(path =>
-    /octo:\/\/(?:docs|im(?:\/(?:users|groups|threads)\/[^/?#;]+\/messages)?|drive(?:\/spaces\/[^/?#;]+(?:\/folders\/\d+)?)?|loop\/workspaces\/[0-9a-f-]{36})\/?(?:[?#][^;]*)?;/i.test(path),
+    /octo:\/\/(?:docs|html|im(?:\/(?:users|groups|threads)\/[^/?#;]+\/messages)?|drive(?:\/spaces\/[^/?#;]+(?:\/folders\/\d+)?)?|loop\/workspaces\/[0-9a-f-]{36}(?:\/tasks\/[0-9a-f-]{36}\/comments(?:\/[0-9a-f-]{36}\/replies)?)?)\/?(?:[?#][^;]*)?;/i.test(path),
   )) {
     return { kind: "unsupported", reason: "Octo collection paths cannot be safely combined with semicolon-delimited entries" };
   }
@@ -323,8 +358,13 @@ export function normalizeOctoResourceIdentity(rawUri: string): string | undefine
     return channel && imMessageUri(channel, uri.segments[3]);
   }
   if (uri.host === "docs" && uri.segments.length === 1) return `docs:${uri.segments[0]}`;
+  if (uri.host === "html" && uri.segments.length === 1) return `html:${uri.segments[0]}`;
   if (uri.host === "loop" && uri.segments[0] === "workspaces" && isUuid(uri.segments[1]) && uri.segments[2] === "tasks" && isUuid(uri.segments[3])) {
-    return `loop:${uri.segments[1]!.toLowerCase()}:${uri.segments[3]!.toLowerCase()}`;
+    const task = `loop:${uri.segments[1].toLowerCase()}:${uri.segments[3].toLowerCase()}`;
+    if (uri.segments.length === 4) return task;
+    if (uri.segments[4] === "comments" && isUuid(uri.segments[5]) && uri.segments.length === 6) {
+      return `${task}:comments:${uri.segments[5].toLowerCase()}`;
+    }
   }
   if (uri.host === "drive" && uri.segments[0] === "files" && uri.segments.length >= 2 && uri.segments.length <= 3 && (uri.segments.length === 2 || uri.segments[2] === "content")) {
     return `drive:${uri.segments[1]}`;
@@ -338,6 +378,7 @@ function stateFor(manager: object, session: ToolSession, generation: number, cre
   if (!create) return undefined;
   if (current) {
     current.resources.clear();
+    current.resumes.clear();
     if (current.manager !== manager) {
       const oldSessions = sessionsByManager.get(current.manager);
       oldSessions?.delete(session);
@@ -345,7 +386,7 @@ function stateFor(manager: object, session: ToolSession, generation: number, cre
     }
   }
   const previousSessions = sessionsByManager.get(manager);
-  const next: SearchSessionBindings = { manager, generation, resources: new Map() };
+  const next: SearchSessionBindings = { manager, generation, resources: new Map(), resumes: new Map() };
   bindingsBySession.set(session, next);
   const sessions = previousSessions ?? new Set<ToolSession>();
   sessions.add(session);
@@ -426,7 +467,10 @@ export async function assertOctoSearchReadBinding(
 
 /** Remove per-session URI pins when the owning native tools are restored. */
 export function clearOctoSearchBindingsForManager(manager: object): void {
-  for (const session of sessionsByManager.get(manager) ?? []) bindingsBySession.delete(session);
+  for (const session of sessionsByManager.get(manager) ?? []) {
+    bindingsBySession.get(session)?.resumes.clear();
+    bindingsBySession.delete(session);
+  }
   sessionsByManager.delete(manager);
   toolAvailability.delete(manager);
 }
@@ -711,7 +755,13 @@ function candidateMatchesScope(candidate: OctoSearchCandidate, scope: SearchScop
       (!scope.channel || id === imMessageUri(scope.channel, im.messageId));
   }
   if (scope.kind === "docs") return id.startsWith("docs:");
-  if (scope.kind === "loop") return id.startsWith(`loop:${scope.workspaceId?.toLowerCase()}:`);
+  if (scope.kind === "html") return id.startsWith("html:") && candidate.contentUri === undefined;
+  if (scope.kind === "loop") return id.startsWith(`loop:${scope.workspaceId}:`) && !id.includes(":comments:");
+  if (scope.kind === "comments" || scope.kind === "replies") {
+    return id.startsWith(`loop:${scope.workspaceId}:${scope.taskId}:comments:`) &&
+      candidate.contentUri === undefined && typeof candidate.commentText === "string" &&
+      (!scope.commentId || !id.endsWith(`:${scope.commentId}`));
+  }
   return id.startsWith("drive:");
 }
 function candidateForScope(candidate: OctoSearchCandidate, scope: SearchScope): OctoSearchCandidate {
@@ -1126,66 +1176,153 @@ async function assertSearchCurrent(
   signal.throwIfAborted();
 }
 
-/** Drain each batch before advancing the index or releasing the operation's credential pin. */
+type FindJudgeInput = {
+  candidate: OctoSearchCandidate;
+  text: string;
+  judgeText?: string;
+  truncated: boolean;
+  evidenceSource: "body" | "drive-node-metadata" | "im-preview";
+};
+type GrepHit = { candidate: OctoSearchCandidate; readPath: string; rows: MatchRow[]; preview: boolean };
+type Pending<T> = {
+  candidate: OctoSearchCandidate;
+  index: number;
+  body?: ReadBody;
+  ready?: T;
+  done?: boolean;
+};
+type Chain<T> = {
+  signature: string;
+  checkpoint: SearchCheckpoint;
+  proof?: SearchOctoCandidatesResult["assertCurrent"];
+  around?: SearchOctoCandidatesResult["around"];
+  pending: Pending<T>[];
+  recall: boolean;
+  skip: number;
+  nextIndex: number;
+};
+type FindChain = Chain<FindJudgeInput> & { kind: "find" };
+type GrepChain = Chain<GrepHit> & { kind: "grep"; tail: GrepHit[] };
+type SearchChain = FindChain | GrepChain;
+type Progress = (candidates: number, processed: number) => void;
+type OnUpdate = (value: AgentToolResult) => void;
+const MAX_PAUSED_SEARCHES = 8;
+const LISTED_KINDS: Partial<Record<OctoSearchKind, true>> = { html: true, comments: true, replies: true };
+
+function progressReporter(kind: SearchToolKind, update: OnUpdate | undefined, totals: () => {
+  read: number; matched: number; judged?: number;
+}): Progress {
+  let previous: { candidates: number; processed: number; read: number; matched: number; judged?: number } | undefined;
+  return (candidates, processed) => {
+    if (!update) return;
+    const { read, matched, judged } = totals();
+    if (previous && previous.candidates === candidates && previous.processed === processed && previous.read === read &&
+      previous.matched === matched && previous.judged === judged) return;
+    previous = { candidates, processed, read, matched, judged };
+    const status = judged === undefined ? "" : ` · 已判断 ${judged}`;
+    update(result(`Octo ${kind} · 已处理 ${processed}/${candidates} · 已读 ${read}${status} · 命中 ${matched}`, previous));
+  };
+}
+
+/** A page belongs to this queue as soon as onPage starts. Never infer a prefix from the count of settled reads. */
 async function consumeCandidates<T>(
   deps: SearchDependencies,
   scope: SearchScope,
   terms: string[],
   operation: OctoSearchOperation,
   signal: AbortSignal,
-  visit: (candidate: OctoSearchCandidate, index: number, backend: SearchOctoCandidatesResult) => Promise<T | undefined>,
-  commit: (batch: T[], backend: SearchOctoCandidatesResult) => Promise<void>,
+  chain: Chain<T>,
+  progress: Progress,
+  visit: (item: Pending<T>, backend: SearchOctoCandidatesResult) => Promise<T | undefined>,
+  commit: (batch: T[], backend: SearchOctoCandidatesResult) => Promise<void | Set<number>>,
 ) {
-  let current: SearchOctoCandidatesResult | undefined;
-  let count = 0;
+  let count = chain.pending.length;
   let processed = 0;
   const warnings = new Set<string>();
-  async function consume(page: SearchOctoCandidatesResult, offset = 0) {
-    current = page;
-    const base = count;
-    count += page.candidates.length - offset;
-    for (const warning of page.warnings) warnings.add(warning);
-    const visitAt = async (index: number) => {
+  const deferred: Pending<T>[] = [];
+  const report = () => { if (!operation.signal.aborted) progress(count, processed); };
+  async function drain(page: SearchOctoCandidatesResult) {
+    report();
+    const end = Math.min(chain.pending.length, MAX_CANDIDATES - processed);
+    for (let start = 0; start < end; start += READ_CONCURRENCY) {
       signal.throwIfAborted();
-      const candidate = candidateForScope(page.candidates[offset + index - base]!, scope);
-      return visit(candidate, index, page);
-    };
-    const end = Math.min(count, MAX_CANDIDATES);
-    for (let start = base; start < end; start += READ_CONCURRENCY) {
-      signal.throwIfAborted();
-      const work = [];
-      for (let index = start; index < Math.min(end, start + READ_CONCURRENCY); index++) {
-        work.push(visitAt(index));
-      }
+      const items = chain.pending.slice(start, Math.min(end, start + READ_CONCURRENCY));
+      const outcomes = await Promise.allSettled(items.map(async item => {
+        signal.throwIfAborted();
+        item.ready ??= await visit(item, page);
+        item.body = undefined;
+        if (!item.ready) item.done = true;
+        report();
+      }));
       const batch: T[] = [];
-      for (const outcome of await Promise.allSettled(work)) {
+      const ready: Pending<T>[] = [];
+      let gap = false;
+      for (const [index, outcome] of outcomes.entries()) {
         if (outcome.status === "rejected") {
           if (!isInterrupted(outcome.reason, signal)) throw outcome.reason;
+          gap = true;
           continue;
         }
-        processed++;
-        if (outcome.value !== undefined) batch.push(outcome.value);
+        const item = items[index]!;
+        if (!item.ready) processed++;
+        // While skip is outstanding, earlier unresolved siblings may still consume it.
+        else if (!gap || !chain.skip) {
+          batch.push(item.ready);
+          ready.push(item);
+        }
       }
-      if (batch.length) await commit(batch, page);
+      if (batch.length) {
+        const unanswered = await commit(batch, page);
+        for (const [i, item] of ready.entries()) item.done = !unanswered?.has(i);
+        processed += ready.length;
+      }
+      report();
       signal.throwIfAborted();
     }
+    // A missing judgment consumes this call's budget but is retried only on explicit resume.
+    for (let i = 0; i < end; i++) {
+      const item = chain.pending[i]!;
+      if (!item.done) deferred.push(item);
+    }
+    chain.pending.splice(0, end);
+  }
+  let streamed = 0;
+  async function enqueue(page: SearchOctoCandidatesResult, offset = 0) {
+    chain.proof ??= chain.checkpoint.assertCurrent ?? page.assertCurrent;
+    chain.around = page.around;
+    for (const warning of page.warnings) warnings.add(warning);
+    for (let i = offset; i < page.candidates.length; i++) {
+      chain.pending.push({ candidate: candidateForScope(page.candidates[i]!, scope), index: chain.nextIndex++ });
+      count++;
+      streamed++;
+    }
+    if (chain.pending.length) await drain(page);
   }
   try {
     signal.throwIfAborted();
-    const search = await (deps.searchCandidates ?? searchOctoCandidates)({
-      ...scope, terms, binding: operation.binding, signal, maxCandidates: MAX_CANDIDATES,
-      onPage: page => consume(page),
-    });
-    await consume(search, count);
-    await assertSearchCurrent(search, operation, signal);
+    if (chain.pending.length) {
+      await drain({ candidates: [], warnings: [], assertCurrent: chain.proof!, around: chain.around });
+    }
+    if (chain.recall && processed < MAX_CANDIDATES) {
+      report();
+      const search = await (deps.searchCandidates ?? searchOctoCandidates)({
+        ...scope, terms, binding: operation.binding, signal, maxCandidates: MAX_CANDIDATES - processed,
+        checkpoint: chain.checkpoint, onPage: page => enqueue(page),
+      });
+      chain.recall = false;
+      await enqueue(search, streamed);
+      await assertSearchCurrent(search, operation, signal);
+    }
   } catch (error) {
     if (operation.signal.aborted || !isInterrupted(error, signal)) throw error;
-    // A deadline can interrupt recall after earlier pages have already yielded evidence.
-    // Revalidate those pins without the expired deadline before returning any of it.
-    if (current) await assertSearchCurrent(current, operation, operation.signal);
-    else await operation.assertCurrent(operation.signal);
+    chain.pending = chain.pending.filter(item => !item.done);
   }
-  return { count, processed, timedOut: signal.aborted, warnings: [...warnings], current };
+  if (deferred.length) chain.pending.unshift(...deferred);
+  if (chain.checkpoint.assertCurrent) {
+    chain.proof ??= chain.checkpoint.assertCurrent;
+    chain.recall = chain.checkpoint.more;
+  }
+  return { count, processed, timedOut: signal.aborted, warnings: [...warnings] };
 }
 const GREP_SYNTAX_ESCAPES = new Set("dDsSwWbBnrt");
 const GREP_SYNTAX_META = new Set("^$\\.*+?()[]{}|/");
@@ -1314,12 +1451,14 @@ async function readCandidate(
   signal: AbortSignal,
   operation: OctoSearchOperation,
   imMessageSeq?: number,
+  commentText?: string,
 ): Promise<unknown> {
   signal.throwIfAborted();
   if (typeof deps.readCandidate !== "function") {
     throw new Error("The host-authorized native read path is unavailable; refusing to read an Octo candidate directly");
   }
-  const value = await deps.readCandidate(readPath, callId, candidateIndex, signal, operation, imMessageSeq);
+  const comment = commentText === undefined ? undefined : { uri: readPath, content: commentText };
+  const value = await deps.readCandidate(readPath, callId, candidateIndex, signal, operation, imMessageSeq, comment);
   if (isRecord(value) && value.isError === true && Array.isArray(value.content)) {
     const text = value.content.filter(isRecord).map(block => block.text).filter((item): item is string => typeof item === "string").join("\n");
     if (/Octo search identity is no longer current|different session generation|selected Octo profile changed since search/i.test(text)) {
@@ -1349,6 +1488,49 @@ export function createJudgeRequest(query: string, batch: readonly { key: string;
   return { state: { query, candidates }, questions };
 }
 
+function findAccounting(deps: SearchDependencies) {
+  const started = performance.now();
+  const stats = {
+    listed: 0, requests: 0, failed: 0, unanswered: 0, judged: 0, filesRead: 0, fileBytes: 0,
+    inputTokens: 0, outputTokens: 0, cost: 0, apiMs: 0, windowsJudged: 0, windowsPruned: 0, mapCards: 0,
+    failures: [] as string[],
+  };
+  let judge: Pick<Judge, "judge"> | undefined;
+  return {
+    stats,
+    async judge(request: JudgmentRequest<Record<string, NoulQuestion>>, signal: AbortSignal) {
+      const before = performance.now();
+      stats.requests++;
+      try {
+        judge ??= deps.createFindJudge?.(deps.session) ?? makeFindJudge(deps.session);
+        const reply = await judge.judge(request, { signal });
+        stats.inputTokens += reply.usage?.input ?? 0;
+        stats.outputTokens += reply.usage?.output ?? 0;
+        stats.cost += reply.usage?.cost?.total ?? 0;
+        return reply.answers;
+      } catch (error) {
+        stats.failed++;
+        if (!signal.aborted) stats.failures.push(`Judge: ${errorMessage(error)}`);
+        throw error;
+      } finally {
+        stats.apiMs += performance.now() - before;
+      }
+    },
+    details(keywords: string[], listed: number, filesRead: number, judged: number) {
+      stats.listed = listed;
+      stats.filesRead = filesRead;
+      stats.windowsJudged = judged;
+      return { stats, keywords, cwd: deps.session.cwd, threshold: FIND_THRESHOLD, elapsedMs: performance.now() - started };
+    },
+  };
+}
+
+function judgedLines(text: string): number {
+  let lines = text.endsWith("\n") ? 0 : 1;
+  for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) lines++;
+  return lines;
+}
+
 async function runDocumentFind(
   toolCallId: string,
   params: Record<string, unknown>,
@@ -1356,7 +1538,9 @@ async function runDocumentFind(
   deps: SearchDependencies,
   operation: OctoSearchOperation,
   signal: AbortSignal,
+  update?: OnUpdate,
 ): Promise<AgentToolResult> {
+  const accounting = findAccounting(deps);
   const query = typeof params.query === "string" ? params.query.trim() : "";
   if (!query) return result("`query` must be a non-empty description", { query, coverage: "none" }, true);
   const uri = String(params.path);
@@ -1372,6 +1556,11 @@ async function runDocumentFind(
   let totalLines: number | undefined;
   let readIndex = 0;
   let lastLineRead = 0;
+  let judged = 0;
+  let score = 0;
+  const progress = progressReporter("find", update, () => ({
+    read: chunks.length, judged, matched: Number(score >= FIND_THRESHOLD),
+  }));
   while (!signal.aborted) {
     await pin(signal);
     const readPath = nextLine === 1 ? uri : lineSelectorUri(uri, nextLine).replace(`:${nextLine}-${nextLine}`, `:${nextLine}-`);
@@ -1379,6 +1568,7 @@ async function runDocumentFind(
     await pin(signal);
     const body = bodyFromReadResult(value, candidate, scope);
     if (!body) throw new Error(driveReadFailureText(value) || "Document body could not be read");
+    accounting.stats.fileBytes += Buffer.byteLength(body.text);
     const details = isRecord(value) && isRecord(value.details) ? value.details : {};
     if (typeof details.totalLines === "number") totalLines = details.totalLines;
     for (const segment of body.segments) {
@@ -1389,6 +1579,7 @@ async function runDocumentFind(
     const numbers = body.lineNumbers?.filter((line): line is number => line !== null) ?? [];
     const last = numbers.at(-1);
     if (last !== undefined) lastLineRead = last;
+    progress(chunks.length, judged);
     if (body.complete || totalLines !== undefined && last === totalLines && numbers.length === totalLines - nextLine + 1) {
       complete = true;
       break;
@@ -1396,9 +1587,6 @@ async function runDocumentFind(
     if (last === undefined || last < nextLine || numbers.length !== last - nextLine + 1 || totalLines === undefined) break;
     nextLine = last + 1;
   }
-  const judge = chunks.length > 0 ? deps.createFindJudge?.(deps.session) ?? makeFindJudge(deps.session) : undefined;
-  let judged = 0;
-  let score = 0;
   let excerpt = "";
   let judgeError: string | undefined;
   for (let start = 0; start < chunks.length; start += FIND_BATCH_SIZE) {
@@ -1406,7 +1594,7 @@ async function runDocumentFind(
     await pin(signal);
     let answers: Record<string, { type: string; noul?: number }>;
     try {
-      answers = (await judge!.judge(createJudgeRequest(query, batch), { signal })).answers;
+      answers = await accounting.judge(createJudgeRequest(query, batch), signal);
     } catch (error) {
       if (signal.aborted) throw error;
       judgeError = errorMessage(error);
@@ -1415,19 +1603,29 @@ async function runDocumentFind(
     await pin(signal);
     for (const item of batch) {
       const answer = answers[item.key];
-      if (answer?.type !== "noul" || typeof answer.noul !== "number" || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) continue;
+      if (answer?.type !== "noul" || typeof answer.noul !== "number" || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) {
+        accounting.stats.unanswered++;
+        continue;
+      }
       judged++;
       if (answer.noul > score) {
         score = answer.noul;
         excerpt = item.text.slice(0, 600);
       }
     }
+    progress(chunks.length, judged);
   }
+  signal.throwIfAborted();
   const fullyJudged = complete && judged === chunks.length;
-  const hits = score >= FIND_THRESHOLD ? [{ uri, score, excerpt, fullTextRead: complete, evidenceSource: "body" }] : [];
+  const hits = score >= FIND_THRESHOLD ? [{
+    uri, score, excerpt, fullTextRead: complete, evidenceSource: "body",
+    rel: uri, contentScore: score, linesSeen: fullyJudged && lastLineRead ? lastLineRead : judgedLines(excerpt),
+    truncated: !fullyJudged, ranges: [],
+  }] : [];
   const coverage = fullyJudged ? "complete" : "partial";
   const status = fullyJudged ? "全文已判断" : "判断不完整，未判断内容仍可能相关";
   return result(`Octo find: ${query}\n${status} · 已判断 ${judged}/${chunks.length} 段 · 已读取至第 ${lastLineRead} 行${totalLines !== undefined ? `（共 ${totalLines} 行）` : ""}${judgeError ? `\nJudge 请求失败：${judgeError}` : ""}${hits.length ? `\n${uri}  ${score.toFixed(2)}\n${excerpt}` : ""}`, {
+    ...accounting.details([], 1, readIndex ? 1 : 0, judged),
     query, coverage, judged, chunks: chunks.length, lastLineRead, totalLines, hits, ...(judgeError ? { judgeError } : {}),
   });
 }
@@ -1439,6 +1637,8 @@ async function runFind(
   deps: SearchDependencies,
   operation: OctoSearchOperation,
   signal: AbortSignal,
+  chain: FindChain,
+  update?: OnUpdate,
 ): Promise<AgentToolResult> {
   const query = typeof params.query === "string" ? params.query.trim() : "";
   if (!query) return result("`query` must be a non-empty description", { query, coverage: "none", candidates: 0 }, true);
@@ -1446,25 +1646,23 @@ async function runFind(
     return result("`grep_keywords` must be an array of strings", { query, coverage: "none", candidates: 0 }, true);
   }
   const terms = searchTerms(query, params.grep_keywords as string[]);
-  const warnings = ["服务端索引仅召回候选，并非全量目录语义搜索；零命中不代表整个集合不存在相关内容。"];
+  const listed = LISTED_KINDS[scope.kind];
+  const warnings = [listed ? "仅按页判断指定集合的可读正文；零命中不代表其他范围不存在相关内容。" :
+    "服务端索引仅召回候选，并非全量目录语义搜索；零命中不代表整个集合不存在相关内容。"];
   let candidatesRead = 0;
   let metadataRead = 0;
   let metadataEvidenceCount = 0;
   let judged = 0;
   let unanswered = 0;
   let readFailures = 0;
+  let partialEvidence = false;
   let matched = 0;
-  type FindJudgeInput = {
-    candidate: OctoSearchCandidate;
-    text: string;
-    judgeText?: string;
-    truncated: boolean;
-    evidenceSource: "body" | "drive-node-metadata" | "im-preview";
-  };
   const hits: Array<FindJudgeInput & { score: number }> = [];
-  let judge: Pick<Judge, "judge"> | undefined;
+  const accounting = findAccounting(deps);
   let nextKey = 0;
-  const backend = await consumeCandidates<FindJudgeInput>(deps, scope, terms, operation, signal, async (candidate, index, backend) => {
+  const progress = progressReporter("find", update, () => ({ read: candidatesRead + metadataRead, judged, matched }));
+  const backend = await consumeCandidates<FindJudgeInput>(deps, scope, terms, operation, signal, chain, progress, async (item, backend) => {
+    const { candidate, index } = item;
     if (!candidateMatchesScope(candidate, scope)) {
       readFailures++;
       warnings.push("搜索索引返回了范围外或无法规范化的 URI；该候选已拒绝读取。");
@@ -1482,7 +1680,16 @@ async function runFind(
     let read: unknown;
     let contentFailure: unknown;
     try {
-      read = await readCandidate(deps, readPath, toolCallId, index, signal, operation, candidate.im?.messageSeq);
+      if (!item.body) {
+        read = await readCandidate(deps, readPath, toolCallId, index, signal, operation, candidate.im?.messageSeq, candidate.commentText);
+        if (!metadataOnly) {
+          item.body = bodyFromReadResult(read, candidate, scope);
+          if (item.body) {
+            candidatesRead++;
+            accounting.stats.fileBytes += Buffer.byteLength(item.body.text);
+          }
+        }
+      }
     } catch (error) {
       if (signal.aborted || error instanceof OctoSearchIdentityError) throw error;
       if (scope.kind === "drive" && !metadataOnly && isUnrenderableDriveContentFailure(error)) {
@@ -1508,7 +1715,7 @@ async function runFind(
       metadataEvidenceCount++;
       return { candidate, text: evidence, truncated: false, evidenceSource: "drive-node-metadata" };
     }
-    const body = bodyFromReadResult(read, candidate, scope);
+    const body = item.body;
     if (!body) {
       const nonTextFailure = contentFailure ??
         (scope.kind === "drive" && isUnrenderableDriveContentFailure(read) ? read : undefined);
@@ -1546,7 +1753,6 @@ async function runFind(
         : `候选 '${candidate.uri}' 未取得可验证的正文；标题和索引片段未用于语义判断。`);
       return;
     }
-    candidatesRead++;
     if (!body.text.trim()) {
       readFailures++;
       warnings.push(`候选 '${candidate.uri}' 没有可验证的完整正文行；未提交给语义判断。`);
@@ -1558,7 +1764,7 @@ async function runFind(
     const text = body.text.length > FIND_BODY_LIMIT ? body.text.slice(0, FIND_BODY_LIMIT) : body.text;
     if (scope.kind === "im") {
       if (!candidate.im || !backend.around) throw new Error("IM conversation context is unavailable");
-      const context = await backend.around(candidate.im);
+      const context = await backend.around(candidate.im, signal);
       await assertSearchCurrent(backend, operation, signal);
       const judgeText = `Target (${body.preview ? "index preview" : "message"}) | ${candidate.im.sender} · ${candidate.im.sentAt}: ${text}\nNearby index previews:\n${context}`;
       return { candidate, text, judgeText, truncated, evidenceSource: body.preview ? "im-preview" : "body" };
@@ -1566,29 +1772,32 @@ async function runFind(
     return { candidate, text, truncated, evidenceSource: "body" };
   }, async (batch, backend) => {
     signal.throwIfAborted();
-    judge ??= deps.createFindJudge?.(deps.session) ?? makeFindJudge(deps.session);
     const keyed = batch.map(entry => ({ ...entry, key: `c${String(nextKey++).padStart(3, "0")}` }));
     const request = scope.kind === "im"
       ? createJudgeRequest(`Judge the target message, using nearby messages only to interpret it. Query: ${query}`,
         keyed.map(entry => ({ key: entry.key, text: entry.judgeText! })))
       : createJudgeRequest(query, keyed);
     await assertSearchCurrent(backend, operation, signal);
-    let judgedResult: Awaited<ReturnType<NonNullable<typeof judge>["judge"]>>;
+    let answers: Record<string, NoulAnswer>;
     try {
-      judgedResult = await judge.judge(request, { signal });
+      answers = await accounting.judge(request, signal);
     } catch (error) {
       if (signal.aborted || error instanceof OctoSearchIdentityError) throw error;
       await assertSearchCurrent(backend, operation, signal);
       unanswered += batch.length;
       warnings.push(`Judge 请求失败：${errorMessage(error)}；该批候选保持未判断。`);
-      return;
+      return new Set(batch.keys());
     }
     await assertSearchCurrent(backend, operation, signal);
-    for (const entry of keyed) {
-      const answer = judgedResult.answers[entry.key];
+    let missing: Set<number> | undefined;
+    for (const [index, entry] of keyed.entries()) {
+      partialEvidence ||= entry.truncated || entry.evidenceSource !== "body";
+      const answer = answers[entry.key];
       const score = answer?.type === "noul" && Number.isFinite(answer.noul) ? answer.noul : undefined;
       if (score === undefined || score < 0 || score > 1) {
         unanswered++;
+        accounting.stats.unanswered++;
+        (missing ??= new Set()).add(index);
         continue;
       }
       judged++;
@@ -1603,6 +1812,7 @@ async function runFind(
         });
       }
     }
+    return missing;
   });
   const { count, processed, timedOut } = backend;
   warnings.push(...backend.warnings);
@@ -1616,10 +1826,10 @@ async function runFind(
   if (metadataEvidenceCount > 0) {
     warnings.push(`${metadataEvidenceCount} 个 Drive 候选仅以实际读取的节点元数据提交 judge（非正文；未生成正文行号）。`);
   }
-  if (!timedOut && count === 0) warnings.push("服务端返回零候选；索引覆盖不完整，不能据此断言集合中不存在匹配。");
+  if (!timedOut && count === 0) warnings.push("服务端返回零候选；覆盖不完整，不能据此断言集合中不存在匹配。");
 
   const readLabel = scope.kind === "im" ? "已读取消息或预览" : "已读取正文";
-  const lines = [`Octo find: ${query}`, `索引候选 ${count} · ${readLabel} ${candidatesRead} · 已读取节点元数据 ${metadataRead} · 已判断 ${judged} · 未判断 ${unjudgedCandidates}（judge 未答 ${unanswered}）· 相关 ${matched} · 阈值 ${FIND_THRESHOLD.toFixed(2)}`];
+  const lines = [`Octo find: ${query}`, `${listed ? "列表" : "索引"}候选 ${count} · ${readLabel} ${candidatesRead} · 已读取节点元数据 ${metadataRead} · 已判断 ${judged} · 未判断 ${unjudgedCandidates}（judge 未答 ${unanswered}）· 相关 ${matched} · 阈值 ${FIND_THRESHOLD.toFixed(2)}`];
   for (const hit of hits) {
     const excerpt = hit.text.replace(/\s+/g, " ").trim().slice(0, 600);
     const evidence = hit.evidenceSource === "drive-node-metadata"
@@ -1630,10 +1840,12 @@ async function runFind(
   }
   lines.push("", ...new Set(warnings).values());
   return result(lines.join("\n"), {
+    ...accounting.details(terms, count, candidatesRead + metadataRead, judged),
     query,
     candidates: count,
     processed,
     timedOut,
+    ...(timedOut ? { timeout: { verified: judged, passages: count } } : {}),
     read: candidatesRead,
     metadataRead,
     judged,
@@ -1641,15 +1853,17 @@ async function runFind(
     unanswered,
     hits: hits.map(hit => ({
       uri: hit.candidate.uri,
+      rel: hit.candidate.uri, contentScore: hit.score, linesSeen: judgedLines(hit.text),
+      truncated: hit.truncated, ranges: [],
       ...(hit.candidate.im ? { sender: hit.candidate.im.sender, sentAt: hit.candidate.im.sentAt } : {}),
       score: hit.score,
       excerpt: hit.text.slice(0, 600),
       fullTextRead: hit.evidenceSource === "body" && !hit.truncated,
       evidenceSource: hit.evidenceSource,
     })),
-    coverage: scope.kind === "im" || timedOut || unjudgedCandidates > 0 || metadataEvidenceCount > 0 || backend.warnings.length > 0
+    coverage: scope.kind === "im" || timedOut || chain.recall || unjudgedCandidates > 0 || partialEvidence || backend.warnings.length > 0
       ? "partial"
-      : "candidate-index-only",
+      : listed ? "listed-candidates-only" : "candidate-index-only",
     warnings: [...new Set(warnings)],
   });
 }
@@ -1661,6 +1875,8 @@ async function runGrep(
   deps: SearchDependencies,
   operation: OctoSearchOperation,
   signal: AbortSignal,
+  chain: GrepChain,
+  update?: OnUpdate,
 ): Promise<AgentToolResult> {
   const pattern = typeof params.pattern === "string" ? params.pattern : "";
   let terms: string[];
@@ -1682,9 +1898,11 @@ async function runGrep(
     if (signal.aborted) throw error;
     return result(`Invalid native grep pattern: ${errorMessage(error)}`, { coverage: "none", pattern }, true);
   }
-  const warnings = ["服务端索引仅召回关键词候选，并非全量正则搜索；零命中不代表整个集合不存在匹配。"];
-  type GrepHit = { candidate: OctoSearchCandidate; readPath: string; rows: MatchRow[]; preview: boolean };
+  const listed = LISTED_KINDS[scope.kind];
+  const warnings = [listed ? "仅按页匹配指定集合的可读正文；零命中不代表其他范围不存在匹配。" :
+    "服务端索引仅召回关键词候选，并非全量正则搜索；零命中不代表整个集合不存在匹配。"];
   const matchesByResource = new Map<string, GrepHit>();
+  const progress = progressReporter("grep", update, () => ({ read: candidatesRead, matched: matchesByResource.size }));
   let candidatesRead = 0;
   let readFailures = 0;
   let incompleteMatches = false;
@@ -1692,10 +1910,11 @@ async function runGrep(
   let scratch: string | undefined;
   let processingFailure: unknown;
   let cleanupFailure: unknown;
-  try {
+  async function matchCandidates() {
     scratch = await mkdtemp(path.join(tmpdir(), "omp-octo-grep-"));
     const directory = scratch;
-    backend = await consumeCandidates<GrepHit>(deps, scope, terms, operation, signal, async (candidate, index, backend) => {
+    return consumeCandidates<GrepHit>(deps, scope, terms, operation, signal, chain, progress, async (item, backend) => {
+      const { candidate, index } = item;
       if (!candidateMatchesScope(candidate, scope)) {
         readFailures++;
         warnings.push("搜索索引返回了范围外或无法规范化的 URI；该候选已拒绝读取。");
@@ -1709,9 +1928,12 @@ async function runGrep(
       }
       await assertSearchCurrent(backend, operation, signal);
       await bindCandidateUris(deps.manager, deps.session, operation.binding.generation, scope.profile, candidate, backend.assertCurrent, signal);
-      let read: unknown;
       try {
-        read = await readCandidate(deps, readPath, toolCallId, index, signal, operation, candidate.im?.messageSeq);
+        if (!item.body) {
+          const read = await readCandidate(deps, readPath, toolCallId, index, signal, operation, candidate.im?.messageSeq, candidate.commentText);
+          item.body = bodyFromReadResult(read, candidate, scope);
+          if (item.body) candidatesRead++;
+        }
       } catch (error) {
         if (signal.aborted || error instanceof OctoSearchIdentityError) throw error;
         readFailures++;
@@ -1719,13 +1941,12 @@ async function runGrep(
         return;
       }
       await assertSearchCurrent(backend, operation, signal);
-      const body = bodyFromReadResult(read, candidate, scope);
+      const body = item.body;
       if (!body) {
         readFailures++;
         warnings.push(`候选 '${candidate.uri}' 未取得可验证的正文；索引片段未用于匹配。`);
         return;
       }
-      candidatesRead++;
       if (!body.complete) {
         incompleteMatches = true;
         warnings.push(body.preview ? "仅匹配已授权读取的 IM 索引预览，非完整消息原文，覆盖不完整。" :
@@ -1753,6 +1974,11 @@ async function runGrep(
     }, async batch => {
       for (const hit of batch) matchesByResource.set(normalizeOctoResourceIdentity(hit.candidate.uri)!, hit);
     });
+  }
+  try {
+    backend = chain.tail.length
+      ? { count: 0, processed: 0, timedOut: false, warnings: [] }
+      : await matchCandidates();
   } catch (error) {
     processingFailure = error;
   } finally {
@@ -1774,28 +2000,31 @@ async function runGrep(
     throw new Error(`本地候选正文临时目录清理失败，敏感文本可能仍留在 ${scratch ?? "未知目录"}：${errorMessage(cleanupFailure)}`);
   }
 
-  if (backend.current) await assertSearchCurrent(backend.current, operation, operation.signal);
-  else operation.signal.throwIfAborted();
   const { count, processed, timedOut } = backend;
   warnings.push(...backend.warnings);
   if (count > MAX_CANDIDATES) warnings.push(`处理上限：${MAX_CANDIDATES}/${count} 个索引候选，后续正文未读取。`);
-  const hitFiles = [...matchesByResource.values()];
-  const page = hitFiles.slice(skip, skip + GREP_FILE_LIMIT);
-  const skipped = Math.min(skip, hitFiles.length);
+  const cached = chain.tail.length > 0;
+  const hitFiles = cached ? chain.tail : [...matchesByResource.values()];
+  const skipped = Math.min(chain.skip, hitFiles.length);
+  chain.skip -= skipped;
+  const page = hitFiles.slice(skipped, skipped + GREP_FILE_LIMIT);
+  chain.tail = hitFiles.slice(skipped + page.length);
+  if (cached) warnings.push("本页交付先前已核实的命中，未重新读取正文。");
   if (skip > 0) warnings.push(`grep skip=${skip} 按正文命中的资源分页；本次已跳过 ${skipped} 个匹配资源。`);
-  if (hitFiles.length > page.length + skipped) warnings.push(`本页显示 ${page.length} 个资源；仍有后续正文命中资源。`);
+  if (chain.tail.length) warnings.push(`本页显示 ${page.length} 个资源；仍有后续正文命中资源。`);
   if (timedOut) warnings.push(`搜索在 ${GREP_TIMEOUT_MS / 1000} 秒预算内未完成；已停止后续读取和匹配。`);
   if (readFailures > 0) warnings.push(`${readFailures} 个候选正文读取或验证失败。`);
-  if (!timedOut && count === 0) warnings.push("服务端返回零候选；索引覆盖不完整，不能据此断言集合中不存在匹配。");
+  if (!cached && !timedOut && count === 0) warnings.push("服务端返回零候选；覆盖不完整，不能据此断言集合中不存在匹配。");
   if (processed < Math.min(count, MAX_CANDIDATES)) warnings.push(`已处理 ${processed}/${count} 个候选；其余候选未读取或未匹配。`);
 
   const subject = scope.kind === "im" ? "消息或预览" : "正文";
-  const lines = [`Octo grep /${pattern}/`, `索引候选 ${count} · 已读取${subject} ${candidatesRead} · ${subject}命中资源 ${hitFiles.length} · 本页 ${page.length}`];
+  const numbered = scope.kind === "docs" || scope.kind === "drive";
+  const lines = [`Octo grep /${pattern}/`, `${listed ? "列表" : "索引"}候选 ${count} · 已读取${subject} ${candidatesRead} · ${subject}命中资源 ${hitFiles.length} · 本页 ${page.length}`];
   for (const entry of page) {
     const im = entry.candidate.im;
     lines.push(`\n${entry.candidate.uri}${im ? `  ${im.sender} · ${im.sentAt}${entry.preview ? " (索引预览)" : ""}` : ""}`);
     for (const row of entry.rows) {
-      const lineUri = row.lineNumber === undefined || scope.kind === "loop" || scope.kind === "im"
+      const lineUri = row.lineNumber === undefined || !numbered
         ? undefined
         : lineSelectorUri(entry.readPath, row.lineNumber);
       lines.push(lineUri ? `${lineUri}: ${row.line}` : `  ${row.line}`);
@@ -1813,17 +2042,71 @@ async function runGrep(
     matchingResources: hitFiles.length,
     matches: page.reduce((total, entry) => total + entry.rows.length, 0),
     skip,
-    truncated: timedOut || processed < count || incompleteMatches || readFailures > 0 || backend.warnings.length > 0 || hitFiles.length > page.length + skipped,
+    truncated: timedOut || chain.recall || processed < count || incompleteMatches || readFailures > 0 || backend.warnings.length > 0 || chain.tail.length > 0,
     files: page.map(entry => entry.candidate.uri),
     fileMatches: page.map(entry => ({ path: entry.candidate.uri, count: entry.rows.length })),
     matchesByFile: page.map(entry => ({
       uri: entry.candidate.uri,
       contentUri: entry.readPath,
       ...(entry.candidate.im ? { sender: entry.candidate.im.sender, sentAt: entry.candidate.im.sentAt, imPartial: entry.preview } : {}),
-      matches: entry.rows.map(row => ({ lineNumber: scope.kind === "loop" || scope.kind === "im" ? undefined : row.lineNumber, line: row.line })),
+      matches: entry.rows.map(row => ({ lineNumber: numbered ? row.lineNumber : undefined, line: row.line })),
     })),
     warnings: [...new Set(warnings)],
   });
+}
+
+async function runCollection(
+  kind: SearchToolKind,
+  toolCallId: string,
+  params: Record<string, unknown>,
+  scope: SearchScope,
+  deps: SearchDependencies,
+  operation: OctoSearchOperation,
+  signal: AbortSignal,
+  path: string,
+  token?: string,
+  update?: OnUpdate,
+): Promise<AgentToolResult> {
+  const signature = JSON.stringify([kind, scope, kind === "find"
+    ? [params.query, params.grep_keywords] : [params.pattern, params.case ?? true, params.skip ?? 0]]);
+  const state = stateFor(deps.manager, deps.session, operation.binding.generation, !token);
+  let chain: SearchChain;
+  if (token) {
+    const saved = state?.resumes.get(token);
+    if (!saved || saved.signature !== signature) {
+      throw new Error("Unknown, consumed or mismatched Octo resume path; use the original tool, parameters, collection and identity");
+    }
+    // Claim synchronously, before even the first credential check can yield.
+    state!.resumes.delete(token);
+    chain = saved;
+    await assertSearchCurrent({ assertCurrent: chain.proof! }, operation, signal);
+  } else {
+    const start = { signature, checkpoint: createSearchCheckpoint(), recall: true, nextIndex: 0 };
+    chain = kind === "find"
+      ? { ...start, kind, pending: [], skip: 0 }
+      : { ...start, kind, pending: [], skip: Math.floor(Number(params.skip ?? 0)), tail: [] };
+  }
+  const output = chain.kind === "find"
+    ? await runFind(toolCallId, params, scope, deps, operation, signal, chain, update)
+    : await runGrep(toolCallId, params, scope, deps, operation, signal, chain, update);
+  if (output.isError) return output;
+  operation.signal.throwIfAborted();
+  if (!chain.proof) {
+    signal.throwIfAborted();
+    throw new Error("Octo search did not establish an identity before the deadline; no results can be published");
+  }
+  await assertSearchCurrent({ assertCurrent: chain.proof }, operation, operation.signal);
+  if (!state || bindingsBySession.get(deps.session) !== state) throw new OctoSearchIdentityError("Octo search session changed");
+  if (!chain.recall && !chain.pending.length && !(chain.kind === "grep" && chain.tail.length)) return output;
+  if (state.resumes.size >= MAX_PAUSED_SEARCHES) state.resumes.delete(state.resumes.keys().next().value!);
+  const next = crypto.randomUUID();
+  state.resumes.set(next, chain);
+  const nextPath = `${path.split("?")[0]}?resume=${next}${scope.explicitProfile ? `&profile=${encodeURIComponent(scope.profile!)}` : ""}`;
+  // Native find cards display the scope rather than the tool's text, even on an empty page.
+  if (kind === "find") output.details.scopePath = `Octo · nextPath: ${nextPath}`;
+  const hint = `nextPath: ${nextPath}\n使用同一工具和原搜索条件继续，按资源 URI 合并结果。`;
+  return result(`${hint}\n${output.content.map(block => block.type === "text" ? block.text : "").join("\n")}`,
+    { ...output.details, nextPath });
 }
 
 async function executeOctoSearch(
@@ -1833,7 +2116,7 @@ async function executeOctoSearch(
   tool: object,
   args: unknown[],
 ): Promise<unknown> {
-  const [toolCallIdValue, paramsValue, externalSignal] = args;
+  const [toolCallIdValue, paramsValue, externalSignal, onUpdate] = args;
   const toolCallId = typeof toolCallIdValue === "string" ? toolCallIdValue : "";
   if (!isRecord(paramsValue)) return original.call(tool, ...args);
   let scope: SearchScope | undefined;
@@ -1847,7 +2130,8 @@ async function executeOctoSearch(
   if (!scope && document) scope = { kind: "docs", explicitProfile: false };
   if (!scope) return original.call(tool, ...args);
   if (!toolCallId) return result("Octo collection search requires a native tool call ID", { coverage: "none" }, true);
-  const selected = deps.selectProfile(String(paramsValue.path));
+  const { path, token } = searchPath(toPathList(String(paramsValue.path))[0]!);
+  const selected = deps.selectProfile(path);
   if (selected.error) return result(selected.error, { coverage: "none" }, true);
   if (scope.explicitProfile && (selected.profile !== scope.profile || !selected.explicitProfile)) {
     return result("The selected Octo profile does not match the requested search profile", { coverage: "none" }, true);
@@ -1864,11 +2148,10 @@ async function executeOctoSearch(
       const deadline = deps.timeoutSignal?.(timeoutMs) ?? AbortSignal.timeout(timeoutMs);
       signal = AbortSignal.any([operation.signal, deadline]);
       await operation.assertCurrent(signal);
+      const update = typeof onUpdate === "function" ? onUpdate as OnUpdate : undefined;
       return document
-        ? await runDocumentFind(toolCallId, paramsValue, scope, deps, operation, signal)
-        : kind === "find"
-          ? await runFind(toolCallId, paramsValue, scope, deps, operation, signal)
-          : await runGrep(toolCallId, paramsValue, scope, deps, operation, signal);
+        ? await runDocumentFind(toolCallId, paramsValue, scope, deps, operation, signal, update)
+        : await runCollection(kind, toolCallId, paramsValue, scope, deps, operation, signal, path, token, update);
     } catch (error) {
       if (isInterrupted(error, signal) || isInterrupted(error, callSignal)) {
         const cancelledByCaller = !!(operation?.signal.aborted || callSignal?.aborted);

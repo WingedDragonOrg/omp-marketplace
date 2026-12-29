@@ -6,12 +6,17 @@ import {
   captureLoopCredentialPin,
   LoopCredentialPinConfirmedResponseError,
   runLoopCliWithCredentialPin,
+  sameLoopIdentity,
   type LoopCredentialPin,
   type LoopCredentialPinBinding,
 } from "./loop-backend.ts";
+import { PAGE_SIZE, SearchPages, type SearchPage } from "./search-pages.ts";
 
 export interface SearchOctoCandidatesOptions {
-  readonly kind: "docs" | "loop" | "drive" | "im";
+  readonly kind: "docs" | "loop" | "drive" | "im" | "html" | "comments" | "replies";
+  readonly checkpoint?: SearchCheckpoint;
+  readonly taskId?: string;
+  readonly commentId?: string;
   readonly channel?: ImChannel;
   readonly terms: string[];
   readonly workspaceId?: string;
@@ -27,6 +32,7 @@ export interface SearchOctoCandidatesOptions {
 export interface OctoSearchCandidate {
   readonly uri: string;
   readonly im?: ImSearchMessage;
+  readonly commentText?: string;
   readonly contentUri?: string;
   readonly title?: string;
   readonly excerpt?: string;
@@ -39,24 +45,14 @@ export interface SearchOctoCandidatesResult {
   readonly candidates: OctoSearchCandidate[];
   readonly warnings: string[];
   readonly assertCurrent: (signal?: AbortSignal) => Promise<void>;
-  readonly around?: (message: ImSearchMessage) => Promise<string>;
+  readonly around?: (message: ImSearchMessage, signal?: AbortSignal) => Promise<string>;
 }
 
-const PAGE_SIZE = 50;
-const MAX_PAGES_PER_TERM = 100;
+const MAX_CANDIDATES = 100;
 const MAX_FOLDER_BROWSES = 100;
+const COMMENT_RECORD_LIMIT = 2_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const MAX_DRIVE_ID = "18446744073709551615";
-
-type SearchPage = {
-  readonly items: unknown[];
-  readonly total?: number;
-  readonly cursor?: string;
-  readonly truncated?: boolean;
-  readonly page?: number;
-  readonly pageSize?: number;
-  readonly hasMore?: boolean;
-};
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -278,8 +274,8 @@ function isIdentityFailure(error: unknown): boolean {
     (error instanceof OctoCliError && (error.name === "CredentialSnapshotError" || error.errorType === "CredentialSnapshotError"));
 }
 function assertTaskModeAllowsSearch(kind: SearchOctoCandidatesOptions["kind"]): void {
-  if (kind === "loop" || process.env.OCTO_CREDENTIAL_MODE !== "task") return;
-  const domain = kind === "docs" ? "Docs" : kind === "im" ? "IM" : "Drive";
+  if (kind === "loop" || kind === "comments" || kind === "replies" || process.env.OCTO_CREDENTIAL_MODE !== "task") return;
+  const domain = kind === "docs" ? "Docs" : kind === "im" ? "IM" : kind === "html" ? "HTML" : "Drive";
   throw new OctoCliError(
     `OCTO_CREDENTIAL_MODE=task only allows Loop commands; ${domain} search was not started.`,
     "rejected",
@@ -288,6 +284,8 @@ function assertTaskModeAllowsSearch(kind: SearchOctoCandidatesOptions["kind"]): 
 }
 
 function ensureCompleteSearchWarning(kind: SearchOctoCandidatesOptions["kind"]): string {
+  if (kind === "html") return "HTML search checks readable source from the current document listing only.";
+  if (kind === "comments" || kind === "replies") return `Loop ${kind} search checks comment content in the selected task only.`;
   const domain = kind === "loop" ? "Loop task" : kind === "docs" ? "Docs" : kind === "im" ? "IM" : "Drive";
   return `${domain} search returns indexed server-side candidates, not a complete scan; matching resources may be omitted.`;
 }
@@ -321,14 +319,25 @@ function validateOptions(options: SearchOctoCandidatesOptions): { terms: string[
     (options.kind !== "drive" || !options.spaceId || !isDriveParentId(options.folderId))) {
     throw new Error("Drive folder search requires a space ID and a decimal uint64 parent ID.");
   }
-  if (options.kind === "loop") {
+  const comments = options.kind === "comments" || options.kind === "replies";
+  if (comments ? !options.taskId || !UUID_PATTERN.test(options.taskId) : options.taskId !== undefined) {
+    throw new Error("Only Loop comment and reply searches accept and require a task UUID.");
+  }
+  if (options.kind === "replies" ? !options.commentId || !UUID_PATTERN.test(options.commentId) : options.commentId !== undefined) {
+    throw new Error("Only Loop reply searches accept and require a parent comment UUID.");
+  }
+  if (options.kind === "loop" || comments) {
     if (options.spaceId !== undefined) throw new Error("Loop task search does not accept a Drive space ID.");
     if (typeof options.workspaceId !== "string" || !UUID_PATTERN.test(options.workspaceId)) {
       throw new Error("Loop task search requires an explicit workspace UUID.");
     }
-    return { terms, workspaceId: options.workspaceId.toLowerCase() };
+    return { terms: comments ? [terms[0]!] : terms, workspaceId: options.workspaceId.toLowerCase() };
   }
   if (options.workspaceId !== undefined) throw new Error(`${options.kind} search does not accept a Loop workspace ID.`);
+  if (options.kind === "html") {
+    if (options.spaceId !== undefined) throw new Error("HTML search does not accept a Drive space ID.");
+    return { terms: [terms[0]!] };
+  }
   if (options.kind === "docs" && options.spaceId !== undefined) throw new Error("Docs search does not accept a Drive space ID.");
   if (options.kind === "drive" && options.spaceId !== undefined && (!options.spaceId || isControlText(options.spaceId))) {
     throw new Error("Drive space search requires a non-empty space ID without control characters.");
@@ -399,18 +408,24 @@ function driveArgs(term: string, spaceId: string | undefined, page: number): str
 
 // Search supports only all/space. Breadcrumbs are names, not IDs, and indexed
 // parent IDs can be stale. Intersect hits with live, verified directory edges.
+interface DriveTraversal {
+  readonly verified: Set<string>;
+  // Insertion order is the BFS queue. A folder stays pending if its request
+  // is aborted, but completed edges survive the next call's new signal.
+  readonly folders: Map<string, boolean>;
+}
+
 async function* browseDriveFolder(
   spaceId: string,
-  folderId: string,
-  verified: Set<string>,
+  { verified, folders }: DriveTraversal,
   warnings: Set<string>,
   options: SearchOctoCandidatesOptions,
   pin: LoopCredentialPin,
   assertCurrent: SearchOctoCandidatesResult["assertCurrent"],
 ): AsyncGenerator<void> {
-  const folders = new Set([folderId]);
   const invalid = "Drive browse returned invalid directory entries; coverage is incomplete.";
-  for (const parentId of folders) {
+  for (const [parentId, complete] of folders) {
+    if (complete) continue;
     let envelope: OctoCliEnvelope;
     try {
       envelope = await runPage(
@@ -420,8 +435,10 @@ async function* browseDriveFolder(
     } catch (error) {
       await handlePageFailure(error, options.signal, assertCurrent);
       warnings.add(`Drive browse failed; unverified candidates were omitted and coverage is incomplete (${responseErrorKind(error)}).`);
+      folders.set(parentId, true);
       continue;
     }
+    folders.set(parentId, true);
     const data = envelope.data;
     if (!isRecord(data) || !Array.isArray(data.entries)) {
       warnings.add(invalid);
@@ -444,42 +461,118 @@ async function* browseDriveFolder(
       }
       verified.add(scopedUri(`octo://drive/files/${entry.id}`, options.profile));
       if (entry.type !== "folder") continue;
-      if (folders.size < MAX_FOLDER_BROWSES) folders.add(entry.id);
+      if (folders.size < MAX_FOLDER_BROWSES) folders.set(entry.id, false);
       else warnings.add(`Drive browse reached the ${MAX_FOLDER_BROWSES}-folder limit; coverage is incomplete.`);
     }
     yield;
   }
 }
 
+interface SearchState {
+  owner?: LoopCredentialPinBinding;
+  pin?: LoopCredentialPin;
+  assertCurrent?: SearchOctoCandidatesResult["assertCurrent"];
+  key?: string;
+  pages?: SearchPages;
+  readonly warnings: Set<string>;
+  drive?: DriveTraversal;
+  readonly seen: Set<string>;
+  readonly pending: OctoSearchCandidate[];
+  readonly prefetched: Map<number, SearchPage | null>;
+  parentFound: boolean;
+}
+
+const progress = Symbol.for("oh-my-pi.octo.search-progress.v1");
+export interface SearchCheckpoint {
+  readonly more: boolean;
+  readonly assertCurrent?: SearchOctoCandidatesResult["assertCurrent"];
+  readonly [progress]: SearchState;
+}
+
+export function createSearchCheckpoint(): SearchCheckpoint {
+  const state: SearchState = {
+    warnings: new Set(), seen: new Set(), pending: [], prefetched: new Map(), parentFound: false,
+  };
+  return {
+    [progress]: state,
+    get more() { return state.pending.length > 0 || (state.pages?.more ?? true); },
+    get assertCurrent() { return state.assertCurrent; },
+  };
+}
+
+function htmlCandidate(item: unknown, profile?: string): OctoSearchCandidate {
+  if (!isRecord(item) || typeof item.slug !== "string" || !item.slug || isControlText(item.slug) ||
+    item.slug.trim() !== item.slug || /^_(help|schema)$/i.test(item.slug) ||
+    item.slug.startsWith("-") || item.slug === "." || item.slug === ".." || /[/\\?#]/.test(item.slug)) {
+    throw new Error("Invalid HTML document slug");
+  }
+  return { uri: scopedUri(`octo://html/${encodeURIComponent(item.slug)}`, profile), type: "html", contentAvailability: "not-fetched" };
+}
+
+function commentCandidate(
+  item: unknown, workspace: string, task: string, parent: string | undefined, profile: string | undefined, state: SearchState,
+): OctoSearchCandidate | undefined {
+  if (!isRecord(item) || typeof item.comment_id !== "string" || !UUID_PATTERN.test(item.comment_id) ||
+    typeof item.task_id !== "string" || item.task_id.toLowerCase() !== task ||
+    (item.workspace_id !== undefined && (typeof item.workspace_id !== "string" || item.workspace_id.toLowerCase() !== workspace)) ||
+    typeof item.content !== "string" || item.truncated === true ||
+    (item.parent_id !== null && (typeof item.parent_id !== "string" || !UUID_PATTERN.test(item.parent_id)))) {
+    throw new Error("Invalid Loop comment identity or content");
+  }
+  const id = item.comment_id.toLowerCase();
+  const parentId = item.parent_id?.toLowerCase();
+  if (id === parentId) throw new Error("Self-referencing Loop comment");
+  if (parent) {
+    if (id === parent) state.parentFound = true;
+    if (parentId !== parent) return;
+  }
+  return {
+    uri: scopedUri(`octo://loop/workspaces/${workspace}/tasks/${task}/comments/${id}`, profile),
+    type: "comment", commentText: item.content, contentAvailability: "content-addressable",
+  };
+}
+
 export async function searchOctoCandidates(options: SearchOctoCandidatesOptions): Promise<SearchOctoCandidatesResult> {
   const scope = validateOptions(options);
-  throwIfAborted(options.signal);
-  assertTaskModeAllowsSearch(options.kind);
-  const pin = await captureLoopCredentialPin(options.profile, options.binding, options.signal);
-  if (pin.profile !== options.profile) throw new Error("The Octo CLI did not preserve the requested profile selection.");
-  const assertCurrent = (signal?: AbortSignal): Promise<void> =>
-    assertLoopCredentialPinCurrent(pin, options.binding, signal);
-  await assertCurrent(options.signal);
-  assertTaskModeAllowsSearch(options.kind);
+  const { binding, signal, kind, profile } = options;
+  const task = options.taskId?.toLowerCase();
+  const parent = options.commentId?.toLowerCase();
+  const checkpoint = options.checkpoint ?? createSearchCheckpoint();
+  const state = checkpoint[progress];
+  const key = JSON.stringify([kind, options.terms, profile, scope.workspaceId, task, parent, scope.spaceId, options.folderId, options.channel]);
+  throwIfAborted(signal);
+  assertTaskModeAllowsSearch(kind);
+  if (state.owner && (state.key !== key || state.owner.manager !== binding.manager || state.owner.session !== binding.session ||
+    state.owner.generation !== binding.generation)) throw new Error("Different Octo search or session for checkpoint.");
+  await state.assertCurrent?.(signal);
+  const pin = await captureLoopCredentialPin(profile, binding, signal);
+  if (pin.profile !== profile || state.pin && (state.pin.gateway !== pin.gateway || !sameLoopIdentity(state.pin.identity, pin.identity))) {
+    throw new Error("The Octo identity, gateway, or credential snapshot changed during search; results were withheld.");
+  }
+  const assertCurrent = (currentSignal?: AbortSignal) => assertLoopCredentialPinCurrent(pin, binding, currentSignal);
+  state.owner = binding;
+  state.pin = pin;
+  state.key = key;
+  state.assertCurrent = assertCurrent;
+  await assertCurrent(signal);
+  assertTaskModeAllowsSearch(kind);
 
-  const candidates = new Map<string, OctoSearchCandidate>();
-  const warnings = new Set<string>([ensureCompleteSearchWarning(options.kind)]);
-  const reportFailure = async (termIndex: number, page: number, returned: number, error: unknown): Promise<void> => {
-    await handlePageFailure(error, options.signal, assertCurrent);
-    warnings.add(
-      `${options.kind} search term ${termIndex + 1} failed at page ${page} after returning ${returned} candidate rows; coverage is incomplete (${responseErrorKind(error)}).`,
-    );
-  };
-
-  if (options.kind === "im") {
+  const { warnings, pending, seen, prefetched } = state;
+  const pages = state.pages ??= new SearchPages(kind, scope.terms, warnings);
+  const candidates: OctoSearchCandidate[] = [];
+  const limit = Math.min(options.maxCandidates ?? MAX_CANDIDATES, MAX_CANDIDATES);
+  warnings.add(ensureCompleteSearchWarning(kind));
+  const messages = new WeakMap<ImSearchMessage, string>();
+  if (kind === "im") {
     if (pin.identity.bot_kind === "app_bot") throw new Error("App Bot credentials cannot search IM; use a User Bot or user API key.");
     if (pin.identity.bot_kind === "user_key") warnings.add("user_key 仅可搜索；只能读取索引预览，非完整消息原文，覆盖不完整。");
   }
-  const around = async (message: ImSearchMessage): Promise<string> => {
-    const uri = imMessageUri(message.channel, message.messageId, options.profile);
-    if (candidates.get(uri)?.im !== message) throw new Error("IM context requires a candidate from this search");
+  const around = async (message: ImSearchMessage, currentSignal = signal): Promise<string> => {
+    if (messages.get(message) !== imMessageUri(message.channel, message.messageId, profile)) {
+      throw new Error("IM context requires a candidate from this search");
+    }
     const args = ["message", "search", "around", ...imChannelArgs(message.channel), `--anchor-message-id=${message.messageId}`, "--page-size=3"];
-    const envelope = await runPage(args, pin, options.binding, options.signal);
+    const envelope = await runPage(args, pin, binding, currentSignal);
     return imContext(envelope.data, message);
   };
   const result = (rows: OctoSearchCandidate[]): SearchOctoCandidatesResult => ({
@@ -488,203 +581,134 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
     assertCurrent,
     ...(options.kind === "im" ? { around } : {}),
   });
-  const canContinue = (): boolean => {
-    throwIfAborted(options.signal);
-    if (candidates.size !== options.maxCandidates) return true;
-    warnings.add(`${options.kind} search reached the ${options.maxCandidates}-candidate limit; coverage is incomplete.`);
-    return false;
+
+  const getPage = async (index: number, number: number): Promise<SearchPage | null> => {
+    const term = scope.terms[index]!;
+    const run = (args: string[]) => runPage(args, pin, binding, signal);
+    try {
+      switch (kind) {
+        case "im": case "docs":
+          return cursorPage(await run(cursorArgs(kind, options.channel, term, pages.cursor)), kind);
+        case "drive":
+          return drivePage(await run(driveArgs(term, scope.spaceId, number)));
+        case "loop":
+          return loopPage(await run(loopArgs(term, scope.workspaceId!, number)));
+        case "html":
+          return cursorPage(await run(["html", "list", `--page=${number}`, `--page-size=${PAGE_SIZE}`]), "HTML");
+        case "comments": case "replies":
+          return loopPage(await run(["loop", "task", "comment", "list", task!, `--workspace-id=${scope.workspaceId}`,
+            `--page=${number}`, `--page-size=${PAGE_SIZE}`]));
+      }
+    } catch (error) {
+      await handlePageFailure(error, signal, assertCurrent);
+      warnings.add(`${kind} search term ${index + 1} failed at page ${number} after returning ${index === pages.term ? pages.returned : 0} candidate rows; coverage is incomplete (${responseErrorKind(error)}).`);
+      return null;
+    }
   };
 
+  const fetchPage = async (): Promise<SearchPage | null> => {
+    const index = pages.term;
+    if (!prefetched.has(index)) {
+      if (kind !== "loop" || pages.number !== 1 || !/^[\w-]+-\d+$/.test(scope.terms[index]!)) {
+        return getPage(index, pages.number);
+      }
+      // Buffer only a single wave of first pages. Never leave a request running
+      // while handing off candidates, including on cancellation or auth errors.
+      const wave: Promise<void>[] = [];
+      const width = Math.min(4, limit - candidates.length);
+      for (let i = index; i < scope.terms.length && i < index + width && /^[\w-]+-\d+$/.test(scope.terms[i]!); i++) {
+        if (!prefetched.has(i)) wave.push(getPage(i, 1).then(page => { prefetched.set(i, page); }));
+      }
+      for (const settled of await Promise.allSettled(wave)) {
+        if (settled.status === "rejected") throw settled.reason;
+      }
+    }
+    const page = prefetched.get(index)!;
+    prefetched.delete(index);
+    return page;
+  };
+
+  const convert = (item: unknown): OctoSearchCandidate | undefined => {
+    switch (kind) {
+      case "im":
+        if (!options.channel && isRecord(item) && item.result_type === "file") return;
+        return imCandidate(item, options.channel, profile);
+      case "docs": return docsCandidate(item, profile);
+      case "drive": return driveCandidate(item, profile, scope.spaceId);
+      case "loop": return loopCandidate(item, scope.workspaceId!, profile);
+      case "html": return htmlCandidate(item, profile);
+      case "comments": case "replies": return commentCandidate(item, scope.workspaceId!, task!, parent, profile, state);
+    }
+  };
   // Resume one traversal across index pages, only until the next hit is verified.
-  const verified = options.folderId === undefined ? undefined : new Set<string>();
-  let folders = verified && browseDriveFolder(scope.spaceId!, options.folderId!, verified, warnings, options, pin, assertCurrent);
-  const acceptPage = async (
-    items: unknown[],
-    convert: (value: unknown) => OctoSearchCandidate,
-    context: string,
-  ): Promise<void> => {
-    const added: OctoSearchCandidate[] | undefined = options.onPage ? [] : undefined;
-    for (const item of items) {
-      if (!canContinue()) break;
-      if (options.kind === "im" && !options.channel && isRecord(item) && item.result_type === "file") continue;
-      let candidate: OctoSearchCandidate;
-      try {
-        candidate = convert(item);
-      } catch (error) {
-        warnings.add(`${context}: one candidate was omitted because its resource identity or scope was invalid (${responseErrorKind(error)}).`);
+  const drive = options.folderId === undefined ? undefined : state.drive ??= {
+    verified: new Set<string>(), folders: new Map([[options.folderId, false]]),
+  };
+  let folders = drive && browseDriveFolder(scope.spaceId!, drive, warnings, options, pin, assertCurrent);
+  while (checkpoint.more && candidates.length < limit) {
+    throwIfAborted(signal);
+    // Drain any already-fetched identifiers in order, so duplicate and empty
+    // results don't create a spurious continuation at the exact batch limit.
+    while (pages.more && (!pending.length || (parent && !state.parentFound) || prefetched.has(pages.term))) {
+      const page = await fetchPage();
+      if (!page) {
+        pages.finishTerm();
         continue;
       }
-      if (candidates.has(candidate.uri)) continue;
-      if (verified) {
-        while (folders && !verified.has(candidate.uri)) {
+      const context = pages.context;
+      const commentCount = task ? pages.returned + page.items.length : 0;
+      if (task && Math.max(page.total ?? 0, commentCount) >= COMMENT_RECORD_LIMIT) {
+        warnings.add(`Loop comment pagination reached the CLI's ${COMMENT_RECORD_LIMIT}-record limit; truncation is possible and coverage is incomplete.`);
+      }
+      if (!pages.advance(page)) continue;
+      if (commentCount >= COMMENT_RECORD_LIMIT && pages.more) pages.finishTerm();
+      for (const item of page.items) {
+        try {
+          const candidate = convert(item);
+          if (!candidate || seen.has(candidate.uri)) continue;
+          seen.add(candidate.uri);
+          pending.push(candidate);
+        } catch (error) {
+          warnings.add(`${context}: one candidate was omitted because its resource identity or scope was invalid (${responseErrorKind(error)}).`);
+        }
+      }
+    }
+    // Replies may precede their parent, even by several pages.
+    if (parent && !state.parentFound) {
+      throw new Error(`The parent Loop comment could not be verified in the selected task; coverage is incomplete. ${[...warnings].join(" ")}`);
+    }
+
+    const batch: OctoSearchCandidate[] = [];
+    let consumed = 0;
+    for (const candidate of pending) {
+      if (batch.length + candidates.length >= limit) break;
+      // Don't hold already verified matches behind another browse request.
+      if (batch.length && folders && !drive!.verified.has(candidate.uri)) break;
+      consumed++;
+      if (drive) {
+        while (folders && !drive.verified.has(candidate.uri)) {
           if ((await folders.next()).done) folders = undefined;
         }
-        if (!verified.has(candidate.uri)) continue;
+        if (!drive.verified.has(candidate.uri)) continue;
       }
-      candidates.set(candidate.uri, candidate);
-      added?.push(candidate);
+      if (candidate.im) messages.set(candidate.im, candidate.uri);
+      batch.push(candidate);
     }
-    if (added?.length && options.onPage) {
-      throwIfAborted(options.signal);
-      await options.onPage(result(added));
-      throwIfAborted(options.signal);
+    throwIfAborted(signal);
+    candidates.push(...batch);
+    // Ownership transfers at invocation, not promise settlement. In particular,
+    // an interrupted judge may have already finished non-adjacent batch items.
+    let handedOff: Promise<void> | undefined;
+    try {
+      if (batch.length) handedOff = options.onPage?.(result(batch));
+    } finally {
+      pending.splice(0, consumed);
     }
-  };
-
-  if (options.kind === "docs" || options.kind === "im") {
-    const domain = options.kind === "im" ? "IM" : "Docs";
-    const convert = options.kind === "im"
-      ? (item: unknown) => imCandidate(item, options.channel, options.profile)
-      : (item: unknown) => docsCandidate(item, options.profile);
-    cursorTerms: for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
-      const term = scope.terms[termIndex]!;
-      let cursor: string | undefined;
-      let returned = 0;
-      let expectedTotal: number | undefined;
-      const seenCursors = new Set<string>();
-      for (let pageNumber = 1; pageNumber <= MAX_PAGES_PER_TERM; pageNumber++) {
-        if (!canContinue()) break cursorTerms;
-        let page: SearchPage;
-        try {
-          const args = cursorArgs(options.kind, options.channel, term, cursor);
-          page = cursorPage(await runPage(args, pin, options.binding, options.signal), domain);
-        } catch (error) {
-          await reportFailure(termIndex, pageNumber, returned, error);
-          break;
-        }
-        if (page.total !== undefined) {
-          if (expectedTotal !== undefined && expectedTotal !== page.total) {
-            warnings.add(`${domain} search term ${termIndex + 1} changed its declared total between pages; coverage is incomplete.`);
-            break;
-          }
-          expectedTotal = page.total;
-        }
-        if (page.truncated === true) {
-          warnings.add(`${domain} search term ${termIndex + 1} reports truncated results at page ${pageNumber}; coverage is incomplete.`);
-        }
-        returned += page.items.length;
-        await acceptPage(page.items, convert, `${domain} search term ${termIndex + 1}`);
-        if (page.cursor === undefined || options.kind === "im" && page.hasMore === false) {
-          if (expectedTotal !== undefined && returned < expectedTotal) {
-            warnings.add(`${domain} search term ${termIndex + 1} returned ${returned} of ${expectedTotal} declared candidates without a next cursor; coverage is incomplete.`);
-          } else if (options.kind === "im" && page.hasMore === true) {
-            warnings.add(`IM search term ${termIndex + 1} reported more results without a next cursor; coverage is incomplete.`);
-          } else if (page.items.length >= PAGE_SIZE && !(options.kind === "im" && page.hasMore === false)) {
-            warnings.add(`${domain} search term ${termIndex + 1} returned a full page without a next cursor; coverage is incomplete.`);
-          }
-          break;
-        }
-        if (seenCursors.has(page.cursor)) {
-          warnings.add(`${domain} search term ${termIndex + 1} repeated a cursor at page ${pageNumber}; pagination stopped with incomplete coverage.`);
-          break;
-        }
-        seenCursors.add(page.cursor);
-        cursor = page.cursor;
-        if (pageNumber === MAX_PAGES_PER_TERM) {
-          warnings.add(`${domain} search term ${termIndex + 1} reached the ${MAX_PAGES_PER_TERM}-page safety limit; coverage is incomplete.`);
-        }
-      }
-    }
-  } else if (options.kind === "loop") {
-    const workspaceId = scope.workspaceId!;
-    const convert = (item: unknown) => loopCandidate(item, workspaceId, options.profile);
-    loopTerms: for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
-      const term = scope.terms[termIndex]!;
-      let returned = 0;
-      let firstTotal: number | undefined;
-      let firstPageSize: number | undefined;
-      for (let pageNumber = 1; pageNumber <= MAX_PAGES_PER_TERM; pageNumber++) {
-        if (!canContinue()) break loopTerms;
-        let page: SearchPage;
-        try {
-          const envelope = await runPage(loopArgs(term, workspaceId, pageNumber), pin, options.binding, options.signal);
-          page = loopPage(envelope);
-        } catch (error) {
-          await reportFailure(termIndex, pageNumber, returned, error);
-          break;
-        }
-        if (page.page !== pageNumber || page.pageSize === undefined || page.pageSize < 1 || page.total === undefined) {
-          warnings.add(`Loop search term ${termIndex + 1} returned invalid page metadata at page ${pageNumber}; coverage is incomplete.`);
-          break;
-        }
-        if ((firstTotal !== undefined && page.total !== firstTotal) ||
-          (firstPageSize !== undefined && page.pageSize !== firstPageSize)) {
-          warnings.add(`Loop search term ${termIndex + 1} changed pagination metadata between pages; coverage is incomplete.`);
-          break;
-        }
-        firstTotal ??= page.total;
-        firstPageSize ??= page.pageSize;
-        const expectedLength = Math.min(page.pageSize, Math.max(0, page.total - (pageNumber - 1) * page.pageSize));
-        if (page.items.length !== expectedLength) {
-          warnings.add(`Loop search term ${termIndex + 1} returned ${page.items.length} rows at page ${pageNumber}, expected ${expectedLength}; coverage is incomplete.`);
-        }
-        if (page.truncated === true) {
-          warnings.add(`Loop search term ${termIndex + 1} reports truncated results at page ${pageNumber}; coverage is incomplete.`);
-        }
-        returned += page.items.length;
-        await acceptPage(page.items, convert, `Loop search term ${termIndex + 1}`);
-        const pageCount = page.total === 0 ? 1 : Math.ceil(page.total / page.pageSize);
-        if (pageNumber >= pageCount) {
-          if (returned !== page.total) {
-            warnings.add(`Loop search term ${termIndex + 1} returned ${returned} of ${page.total} declared candidates; coverage is incomplete.`);
-          }
-          break;
-        }
-        if (page.items.length === 0) {
-          warnings.add(`Loop search term ${termIndex + 1} ended early at page ${pageNumber}; coverage is incomplete.`);
-          break;
-        }
-        if (pageNumber === MAX_PAGES_PER_TERM) {
-          warnings.add(`Loop search term ${termIndex + 1} reached the ${MAX_PAGES_PER_TERM}-page safety limit; coverage is incomplete.`);
-        }
-      }
-    }
-  } else {
-    const spaceId = scope.spaceId;
-    const convert = (item: unknown) => driveCandidate(item, options.profile, spaceId);
-    driveTerms: for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
-      const term = scope.terms[termIndex]!;
-      let returned = 0;
-      for (let pageNumber = 0; pageNumber < MAX_PAGES_PER_TERM; pageNumber++) {
-        if (!canContinue()) break driveTerms;
-        let page: SearchPage;
-        try {
-          const envelope = await runPage(driveArgs(term, spaceId, pageNumber), pin, options.binding, options.signal);
-          page = drivePage(envelope);
-        } catch (error) {
-          await reportFailure(termIndex, pageNumber, returned, error);
-          break;
-        }
-        if (page.page !== undefined && page.page !== pageNumber) {
-          warnings.add(`Drive search term ${termIndex + 1} returned unexpected page index ${page.page}; coverage is incomplete.`);
-          break;
-        }
-        if (page.truncated === true) warnings.add(`Drive search term ${termIndex + 1} reports truncated index results at page ${pageNumber}; coverage is incomplete.`);
-        returned += page.items.length;
-        await acceptPage(page.items, convert, `Drive search term ${termIndex + 1}`);
-        const explicitMore = page.hasMore;
-        const effectivePageSize = page.pageSize && page.pageSize > 0 ? page.pageSize : PAGE_SIZE;
-        const totalHasMore = page.total !== undefined && returned < page.total;
-        const inferredMore = page.items.length >= effectivePageSize || totalHasMore;
-        const hasMore = explicitMore ?? inferredMore;
-        if (!hasMore) {
-          if (page.total !== undefined && returned < page.total) {
-            warnings.add(`Drive search term ${termIndex + 1} returned ${returned} rows below its estimated total ${page.total}; the estimate does not establish complete coverage.`);
-          }
-          break;
-        }
-        if (page.items.length === 0) {
-          warnings.add(`Drive search term ${termIndex + 1} reported more pages after an empty page ${pageNumber}; pagination stopped with incomplete coverage.`);
-          break;
-        }
-        if (pageNumber === MAX_PAGES_PER_TERM - 1) {
-          warnings.add(`Drive search term ${termIndex + 1} reached the ${MAX_PAGES_PER_TERM}-page safety limit; coverage is incomplete.`);
-        }
-      }
-    }
+    await handedOff;
   }
-
-  throwIfAborted(options.signal);
-  await assertCurrent(options.signal);
-  return result([...candidates.values()]);
+  throwIfAborted(signal);
+  await assertCurrent(signal);
+  const output = result(candidates);
+  if (checkpoint.more) output.warnings.push(`${kind} search reached the ${limit}-candidate limit; coverage is incomplete.`);
+  return output;
 }

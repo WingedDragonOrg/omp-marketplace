@@ -49,18 +49,38 @@ export function imCandidate(item: unknown, scope?: ImChannel, profile?: string):
   return { uri: imMessageUri(im.channel, im.messageId, profile), im, type: "message", contentAvailability: "content-addressable" };
 }
 
-export function imContext(data: unknown, target: ImSearchMessage): string {
-  if (!isRecord(data) || messageHit(data.anchor, target.channel).messageId !== target.messageId) {
+export function imWindow(data: unknown, channel: ImChannel, id: string, profile?: string) {
+  function snippet(row: unknown) {
+    const hit = messageHit(row, channel);
+    return {
+      message_id: hit.messageId, sender: hit.sender, sent_at: hit.sentAt,
+      snippet: isRecord(row) && typeof row.snippet === "string" ? row.snippet : "",
+      uri: imMessageUri(channel, hit.messageId, profile),
+    };
+  }
+  if (!isRecord(data) || !isRecord(data.anchor) || data.anchor.message_id !== id) {
     throw new Error("IM context did not identify the requested anchor message");
   }
+  const anchor = snippet(data.anchor);
+  function neighbors(value: unknown) {
+    if (value == null) return [];
+    if (!Array.isArray(value)) throw new Error("Invalid IM context window");
+    return value.map(snippet).filter(hit => hit.message_id !== id);
+  }
+  return {
+    ...channel, source: "message search around", partial: true, editable: false,
+    before: neighbors(data.before), anchor, after: neighbors(data.after),
+  };
+}
+
+export function imContext(data: unknown, target: ImSearchMessage): string {
+  const window = imWindow(data, target.channel, target.messageId);
   const lines: string[] = [];
   for (const side of ["before", "after"] as const) {
-    const rows = data[side] ?? [];
-    if (!Array.isArray(rows)) throw new Error("Invalid IM context window");
-    for (const row of side === "before" ? rows.slice(-3) : rows.slice(0, 3)) {
-      const hit = messageHit(row, target.channel);
-      if (hit.messageId === target.messageId || !isRecord(row) || typeof row.snippet !== "string" || !row.snippet.trim()) continue;
-      lines.push(`${side} | ${hit.sender} · ${hit.sentAt}: ${row.snippet.slice(0, 320)}`);
+    const rows = window[side];
+    for (const hit of side === "before" ? rows.slice(-3) : rows.slice(0, 3)) {
+      if (!hit.snippet.trim()) continue;
+      lines.push(`${side} | ${hit.sender} · ${hit.sent_at}: ${hit.snippet.slice(0, 320)}`);
     }
   }
   return lines.join("\n");
