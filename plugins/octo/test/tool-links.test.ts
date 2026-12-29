@@ -54,7 +54,7 @@ afterEach(() => {
 });
 
 test("native read keeps the stock card, expansion and source bytes, tagging only routed targets", () => {
-  const args = { path: "octo://_help/" };
+  const args = { path: "octo://_help" };
   const text = [`${doc}，${list}. octo://docs/d_1/_schema`, ...Array(14).fill("line"), doc].join("\n");
   const stock = card("read", args, text);
   const collapsed = plain(stock());

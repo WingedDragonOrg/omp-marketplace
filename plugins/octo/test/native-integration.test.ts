@@ -208,6 +208,7 @@ const settings = Settings.isolated({
   "tools.approvalMode": "write",
   "tools.xdev": true,
   "edit.mode": "hashline",
+  "find.enabled": "on",
   "plan.enabled": true,
 });
 const created = await createAgentSession({
@@ -369,12 +370,15 @@ try {
   result.octo.httpsAfterEdit = await invoke("read", { path: "https://im.deepminer.com.cn/d/d_octouri" }, "octo-https-after-edit");
   result.octo.writeApproval = tier("write", { path: "octo://docs/d_write", content: "Whole replacement\\n\\nKeep me" });
   result.octo.write = await invoke("write", { path: "octo://docs/d_write", content: "Whole replacement\\n\\nKeep me" }, "octo-write");
-  result.help = {};
-  result.help.canonical = await invoke("read", { path: "octo://_help/docs" }, "help-docs-canonical");
-  result.help.docsAlias = await invoke("read", { path: "octo://docs/_help/" }, "help-docs-alias");
-  result.help.driveAlias = await invoke("read", { path: "octo://drive/_help/" }, "help-drive-alias");
-  result.help.loopAlias = await invoke("read", { path: "octo://loop/_help/" }, "help-loop-alias");
-  result.help.write = await invoke("write", { path: "octo://docs/_help/", content: "must be denied" }, "help-write");
+  result.help = { guides: {}, deprecated: {} };
+  result.help.index = await invoke("read", { path: "octo://_help" }, "help-index");
+  for (const domain of ["docs", "html", "drive", "loop", "im"]) {
+    result.help.guides[domain] = await invoke("read", { path: "octo://" + domain + "/_help" }, "help-" + domain);
+    result.help.deprecated[domain] = await invoke("read", { path: "octo://_help/" + domain }, "old-help-" + domain);
+  }
+  result.help.nested = await invoke("read", { path: "octo://docs/_help/loop" }, "help-nested");
+  result.help.profile = await invoke("read", { path: "octo://im/_help?profile=work" }, "help-profile");
+  result.help.write = await invoke("write", { path: "octo://html/_help", content: "must be denied" }, "help-write");
   result.profile = {};
   result.profile.path = "octo://docs/d_profile_native?profile=profile-a";
   result.profile.read = await invoke("read", { path: result.profile.path }, "profile-read-a");
@@ -500,16 +504,26 @@ try {
     writeBuiltin: deviceOnly.hasBuiltInTool("write"),
   };
   const octoSetting = settingRegistry.lookup("octo.enabled");
+  const descriptions = () => Object.fromEntries(["read", "write", "edit", "glob", "grep", "find"].map(name =>
+    [name, session.getToolByName(name).description]));
+  const enabled = descriptions();
   result.toggle = { entry: settingsUi.createSettingsHost().entries.find(entry => entry.path === "octo.enabled") || null };
   if (octoSetting) {
     result.toggle.before = await invoke("read", { path: "octo://docs/d_toggle" }, "toggle-before");
     octoSetting.set(settings, false);
+    const disabled = descriptions();
     result.toggle.readOff = await invoke("read", { path: "octo://docs/d_toggle" }, "toggle-read-off");
     result.toggle.writeOff = await invoke("write", { path: "octo://docs/d_toggle", content: "Disabled bypass" }, "toggle-write-off");
     result.toggle.editOff = await invoke("edit", { input: patch(header(result.toggle.before.text), 1, "Disabled edit bypass") }, "toggle-edit-off");
     result.toggle.localOff = await invoke("read", { path: cwd + "/ordinary.md" }, "toggle-local-off");
     octoSetting.set(settings, true);
     result.toggle.readOn = await invoke("read", { path: "octo://docs/d_toggle" }, "toggle-read-on");
+    const restored = descriptions();
+    result.guidance = Object.fromEntries(Object.entries(enabled).map(([name, text]) => [name, {
+      nativePreserved: text.startsWith(disabled[name]) && !disabled[name].includes("octo://"),
+      hint: text.slice(disabled[name].length),
+      restored: restored[name] === text,
+    }]));
   }
 
 
@@ -633,11 +647,29 @@ try {
     expect(result.octo.writeApproval).toBe("write");
     expect(result.octo.write.isError).toBe(false);
     expect(result.octo.write.text).toContain("octo://docs/d_write");
-    expect(result.help.canonical.isError).toBe(false);
-    expect(result.help.canonical.text).toContain("octo://docs/<docId>");
-    expect(result.help.docsAlias.text).toContain("octo://_help/docs");
-    expect(result.help.driveAlias.text).toContain("octo://_help/drive");
-    expect(result.help.loopAlias.text).toContain("octo://_help/loop");
+    expect(result.help.index.isError).toBe(false);
+    for (const [name, topic] of Object.entries({
+      read: "octo://_help", write: "/messages", edit: "hashline", glob: "octo://im/groups/*",
+      grep: "regex", find: "grep_keywords",
+    })) {
+      const guide = result.guidance[name];
+      expect(guide.nativePreserved, name).toBe(true);
+      expect(guide.hint, name).toContain(topic);
+      expect(guide.hint.match(/Octo:/g), name).toHaveLength(1);
+      expect(guide.restored, name).toBe(true);
+    }
+    for (const [name, topic] of Object.entries({
+      docs: "sheets", html: "parent_id", drive: "_actions/download", loop: "assignee_octo_uid", im: "messages",
+    })) {
+      const uri = `octo://${name}/_help`;
+      expect(result.help.index.text).toContain(uri);
+      expect(result.help.guides[name].isError).toBe(false);
+      expect(result.help.guides[name].text).toContain(uri);
+      expect(result.help.guides[name].text).toContain(topic);
+      expect(result.help.deprecated[name].isError).toBe(true);
+    }
+    expect(result.help.nested.isError).toBe(true);
+    expect(result.help.profile.isError).toBe(true);
     expect(result.help.write.isError).toBe(true);
     expect(result.profile.read.isError).toBe(false);
     expect(result.profile.read.text).toContain(result.profile.path);

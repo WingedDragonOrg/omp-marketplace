@@ -115,7 +115,10 @@ export class OctoCliError extends Error {
   }
 }
 
-function mutationResource(args: readonly string[]): "document" | "comment" | "task" | "drive" | "drive-mount" | undefined {
+type MutationResource = "document" | "comment" | "task" | "drive" | "drive-mount" | "message";
+
+function mutationResource(args: readonly string[]): MutationResource | undefined {
+  if (args[0] === "message" && (args[1] === "send" || args[1] === "edit")) return "message";
   if (
     (args[0] === "docs" && (
       args[1] === "create" ||
@@ -160,7 +163,7 @@ function mutationResource(args: readonly string[]): "document" | "comment" | "ta
 function canceledError(
   signal: AbortSignal,
   mutationStarted = false,
-  resource?: "document" | "comment" | "task" | "drive" | "drive-mount",
+  resource?: MutationResource,
   diagnostics = "",
 ): Error {
   const reason = signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted.");
@@ -169,6 +172,12 @@ function canceledError(
     return new OctoCliError(`${reason.message}; the write was not started.`, "rejected", undefined, "AbortError");
   }
   const detail = diagnostics ? ` CLI diagnostics: ${diagnostics}` : "";
+  if (resource === "message") {
+    return new OctoCliError(
+      `${reason.message}${detail}; the message mutation may have been submitted; check the conversation before retrying.`,
+      "unknown", undefined, "AbortError",
+    );
+  }
   if (resource === "document") {
     return new OctoCliError(
       `${reason.message}${detail}; the write may have been written; re-read the document to verify its current state.`,
@@ -211,7 +220,7 @@ function canceledError(
 
 function throwIfAborted(
   signal?: AbortSignal,
-  resource?: "document" | "comment" | "task" | "drive" | "drive-mount",
+  resource?: MutationResource,
 ): void {
   if (signal?.aborted) throw canceledError(signal, false, resource);
 }
@@ -244,6 +253,11 @@ function cliFailure(
     ? "\nChoose another identity with ?profile=<name> in the Octo URI or change octo.profile in Settings → Tools."
     : "";
   return new OctoCliError(diagnostics + profileHint, mutation && !confirmedRejection ? "unknown" : "rejected", errorType);
+}
+
+// octo-cli emits int64 IDs as JSON numbers. Use the token, not the rounded JS number, for subsequent edits.
+function preserveMessageId(key: string, value: unknown, context?: { source: string }) {
+  return (key === "message_id" || key === "source_message_id") && typeof value === "number" ? context!.source : value;
 }
 
 export function runOctoCliEnvelope(
@@ -351,7 +365,7 @@ export function runOctoCliEnvelope(
     const errors = stderrParts.join("");
     let envelope: unknown;
     try {
-      envelope = JSON.parse(output);
+      envelope = args[0] === "message" || args[0] === "thread" ? JSON.parse(output, preserveMessageId) : JSON.parse(output);
     } catch {
       const diagnostic = code === 0
         ? [`octo-cli returned invalid JSON: ${output}`, errors].filter(Boolean).join("\n")

@@ -1,6 +1,6 @@
 # octo
 
-使用 Oh My Pi 的 `read`、`write` 和 `edit` 操作 Octo 文档、HTML/Drive 资源及 Loop 任务和评论。安装后启动新会话：
+使用 Oh My Pi 的 `read`、`write`、`edit`、`glob`、`grep` 和 `find` 操作 Octo 聊天消息、文档、HTML、Drive 资源及 Loop 任务和评论。安装后启动新会话：
 
 ```sh
 omp plugin marketplace add WingedDragonOrg/omp-marketplace
@@ -36,6 +36,13 @@ omp plugin install octo@winged-dragon-org
 
 | 路径 | `read` 结果 |
 | --- | --- |
+| `octo://im/` | 聊天入口和操作路径 |
+| `octo://im/groups` | 当前机器人已加入的群聊 |
+| `octo://im/groups/<groupId>/members` 或 `.../threads` | 群成员或群内话题 |
+| `octo://im/users/<uid>/messages` | 与指定用户的单聊记录 |
+| `octo://im/groups/<groupId>/messages` | 群聊记录 |
+| `octo://im/threads/<threadId>/messages` | 话题记录，`threadId` 是完整的 `<groupId>____<shortId>` |
+| `.../messages/<messageId>` | 单条消息正文 |
 | `octo://docs/` | 当前身份可访问的文档 |
 | `octo://html/` | HTML 文档列表 |
 | `octo://docs/<docId>` | Markdown 正文或 HTML 源码 |
@@ -61,9 +68,9 @@ omp plugin install octo@winged-dragon-org
 
 ### 本地帮助与身份选择
 
-读取 `octo://_help/` 查看全部操作说明。对 Docs、HTML 集合和实例、Drive 文件夹和文件节点、Loop 各集合和实例，使用 `read <路径>/_schema` 查看本地 JSON：`operations` 数组列出可用操作，`fields`、`example` 和 `effects` 说明字段、示例和副作用。例如 `octo://docs/_schema?profile=work`、`octo://drive/spaces/shared%3Aabc/folders/0/_schema`、`octo://loop/workspaces/<workspaceId>/tasks/_schema`。返回的路径保留显式 profile。目录和操作说明不请求服务端，不能证明访问权限，也不能代替更新前的实例读取。
+用 `read octo://_help` 查看全部操作说明，或按域读取 `octo://docs/_help`、`octo://html/_help`、`octo://drive/_help`、`octo://loop/_help`、`octo://im/_help`。帮助只读，在本地生成，不带 profile。
 
-使用原生 `read` 查看本地 URL 帮助：`octo://_help/docs`、`octo://_help/drive` 或 `octo://_help/loop`。URI 的最后一段指定 Docs、Drive 或 Loop 帮助；帮助内容不访问服务端。
+要确认具体路径接受哪些操作和字段，用 `read <路径>/_schema`。例如 `octo://docs/_schema?profile=work`、`octo://drive/spaces/shared%3Aabc/folders/0/_schema`、`octo://loop/workspaces/<workspaceId>/tasks/_schema`。返回本地 JSON，`operations` 列出可用操作，`fields`、`example` 和 `effects` 说明字段、示例和副作用。操作说明保留显式 profile，不能证明访问权限，也不能代替更新前的实例读取。
 
 `?profile=<name>` 放在完整路径末尾，包括 `/_schema` 之后。HTTPS Docs 别名在规范化为原生 Docs 路径后也支持此参数。
 
@@ -71,9 +78,24 @@ omp plugin install octo@winged-dragon-org
 
 在线表格从 `octo://docs/<docId>/sheets` 选择工作表，读取 `.../sheets/default/ranges/A1:F20` 后向同一路径写 `{"cells":{"default!0:0":{"v":"示例"},"default!19:5":null}}`。键为工作表 ID 和绝对零基行列；`null` 删除指定单元格，未列出的单元格保持不变。
 
-`grep` 和 `find` 可搜索 `octo://docs/`、`octo://loop/workspaces/<workspaceId>`、`octo://drive/`、`octo://drive/spaces/<spaceId>` 和 `.../folders/<folderId>`。先通过服务端索引召回候选；文件夹搜索再核对候选是否在子树内，最多浏览 100 个目录。`grep` 正则需含可召回的必要文字；`find` 使用当前会话的 judge 判断相关性。索引可能遗漏结果，零命中不代表资源不存在；截断和覆盖不完整会在结果中报告。
+`grep` 和 `find` 可搜索 `octo://docs/`、`octo://loop/workspaces/<workspaceId>`、`octo://drive/`、`octo://drive/spaces/<spaceId>`、`.../folders/<folderId>`，以及 `octo://im/` 或单个会话的消息集合。先通过服务端索引召回候选；文件夹搜索再核对候选是否在子树内，最多浏览 100 个目录。`grep` 正则需含可召回的必要文字；`find` 使用当前会话的 judge 判断相关性。索引可能遗漏结果，零命中不代表资源不存在；截断和覆盖不完整会在结果中报告。
 
 单篇文档可用 `find` 对正文进行语义判断，也可直接使用 `grep`；长文档分段判断，读取或判断不完整时会报告覆盖情况。Loop 评论可直接使用 `grep`。`glob octo://docs/*` 列出可读取的普通文档和 HTML 文档；也可用 `octo://docs/*?profile=<name>` 指定身份。表格和白板不包含在 glob 结果中。
+
+### 聊天消息
+
+先用 `glob octo://im/groups/*` 找群，再用 `read octo://im/groups/<groupId>/messages?limit=20` 读最近消息。消息默认取最新 50 条，可用 `offset` 向前翻页；`sort` 仅对本次读取的近期记录排序。群成员、话题和三类消息集合加 `/*` 可用 `glob` 枚举实例 URI；`limit` 控制返回数量，`?profile=<name>` 放在通配符后。话题用群内 `threads` 返回的完整频道 ID，单聊使用对方的 UID。
+
+| 工具 | 用法 |
+| --- | --- |
+| `write` | 向目标 `messages` 集合写入 `{"content":"明天见"}` 立即发送文本；也可传 `{"payload":{"type":1,"content":"明天见"}}`。频道由路径指定，写前可读 `.../messages/_schema`。 |
+| `edit` | 用 `read` 读取自己发送的消息实例，复制返回的 `[路径#快照]` 标头，用 hashline 修改这一条消息。文本直接编辑正文，结构化消息保留原类型。 |
+| `grep` | 在消息集合上按正则检索，例如对 `octo://im/groups/<groupId>/messages` 搜 `上线\s*时间`。 |
+| `find` | 在消息集合上用自然语言检索，例如 `query` 为“为什么推迟上线？”，`grep_keywords` 为 `["上线","延期"]`。当前会话的 judge 会结合候选及附近消息判断相关性。 |
+
+`grep`、`find` 的范围也可以是 `octo://im/`，表示跨会话检索。服务器按关键词返回候选，索引可能遗漏消息。User Bot 可在有权限的单聊、群聊、话题中操作；App Bot 消息限已建立关系的单聊，无法搜索。用户 API Key 可搜索和读取索引预览，预览可能截断。任务凭据只用于 Loop。
+
+发送成功后，使用回执中的 `uri` 继续读取，保留完整的十进制消息 ID。编辑前会重新读取，快照或身份变化时停止。服务端没有文本版本锁，消息同步也可能仍返回原始正文。发送或编辑结果为 `unknown` 时，先在会话中核实，避免重复发送。
 
 ### 新建文档和 Drive 资源
 

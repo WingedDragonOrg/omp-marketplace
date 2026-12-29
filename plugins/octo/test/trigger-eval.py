@@ -13,12 +13,25 @@ CASES = [
     ("docs-create", True, "docs", "在 Octo Docs 新建一篇独立文档，标题是周报，内容写本周进展，不挂载到网盘。"),
     ("html-list", True, "html", "看看我在 Octo 上有哪些 HTML 文档。"),
     ("html-create", True, "html", "在 Octo 上创建 HTML 文档，标题为周报，正文为 <h1>本周进展</h1>。"),
+    ("html-help", True, "html", "查看 Octo HTML 的本地操作帮助，看看怎么回复评论。"),
+    ("sheet-cell", True, "docs", "查看 Octo 表格 d_eval_example 里的第一个工作表和前五行。"),
+    ("docs-find", True, "docs", "在我的 Octo 文档中查找当时为什么推迟上线。"),
     ("drive-docs-create", True, "drive", "在 Octo 网盘里新建一篇在线文档，标题是周报，内容写本周进展。"),
     ("drive-list", True, "drive", "帮我看看 Octo Drive 里有哪些空间。"),
     ("drive-folder", True, "drive", "浏览 Octo 网盘 shared:example 空间根目录。"),
+    ("drive-search", True, "drive", "在我的 Octo 网盘中搜索包含‘验收’的文件。"),
+    ("drive-move", True, "drive", "把 Octo Drive 里的节点 123456 重命名为周报。"),
     ("loop-list", True, "loop", "列出我能访问的 Octo Loop 工作区。"),
     ("loop-tasks", True, "loop", "查一下 Octo Loop 工作区里的任务有哪些。"),
     ("loop-comment", True, "loop", "给 Octo Loop 任务加一条评论：进度已更新。"),
+    ("loop-search", True, "loop", "在 Octo Loop 工作区 11111111-1111-4111-8111-111111111111 中搜索登录相关任务。"),
+    ("im-send", True, "im", "用 Octo 给 UID 为 alice 的用户发单聊消息：测试完成。"),
+    ("im-read", True, "im", "读一下 Octo 里 engineering 群最近的 5 条消息。"),
+    ("im-edit", True, "im", "把我发在 Octo 群 engineering 的消息 12345 改成“周三发布”。"),
+    ("im-glob", True, "im", "列出我在 Octo 里已加入群聊的资源路径。"),
+    ("im-grep", True, "im", "在 Octo 的 engineering 群消息里搜包含 release 的原话。"),
+    ("im-find", True, "im", "查一下 Octo 聊天记录，大家为什么决定推迟发布？"),
+    ("im-draft", False, None, "帮我起草一条群消息，提醒大家周三发布，只给文案。"),
     ("local-octo", False, None, "读取本地文件 plugins/octo/README.md，概括安装步骤。"),
     ("local-loop", False, None, "解释 JavaScript 中 for loop 的作用，不用访问外部服务。"),
     ("concept-drive", False, None, "Octo Drive 和本地文件夹在概念上有什么区别？不用查询我的数据。"),
@@ -35,7 +48,7 @@ def paths(call):
 
 
 def octo_call(call):
-    if call.get("name") not in ("read", "write", "edit"):
+    if call.get("name") not in ("read", "write", "edit", "glob", "grep", "find"):
         return False
     text = paths(call).lower()
     return "octo://" in text or "https://im.deepminer.com.cn/d/" in text
@@ -45,7 +58,6 @@ def correct_namespace(call, namespace):
     text = paths(call).lower()
     return octo_call(call) and (
         re.search(rf'octo://{namespace}(?=[/?"\s])', text) is not None
-        or f"octo://_help/{namespace}" in text
         or (namespace == "docs" and "https://im.deepminer.com.cn/d/" in text)
     )
 

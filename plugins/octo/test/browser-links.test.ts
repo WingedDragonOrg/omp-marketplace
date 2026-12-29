@@ -47,7 +47,7 @@ test("native read and search selectors link to their resources without absorbing
 });
 
 test("unavailable operations stay inert even as explicit Markdown links", () => {
-  for (const uri of ["octo://_help/loop", `${task}/_schema`, `${task}/_actions/subscribe`, "octo://docs/%5Fschema", "octo://drive/files/7/_actions/download", "octo://drive/files/7/copies", "octo://docs/%2e%2e", "octo://docs/%zz"]) {
+  for (const uri of ["octo://_help", "octo://loop/_help", "octo://html/_help", "octo://docs/_help", `${task}/_schema`, `${task}/_actions/subscribe`, "octo://docs/%5Fschema", "octo://drive/files/7/_actions/download", "octo://drive/files/7/copies", "octo://docs/%2e%2e", "octo://docs/%zz"]) {
     expect(render(uri)).toBe(uri);
     expect(extractMarkdownLinks(render(`[操作](${uri})`))).toEqual([]);
   }

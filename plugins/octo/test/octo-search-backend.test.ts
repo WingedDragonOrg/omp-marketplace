@@ -395,3 +395,54 @@ test("searches Docs, Loop, and Drive via controlled octo-cli pages with pinned i
     await rm(home, { recursive: true, force: true });
   }
 }, 120_000);
+
+test("IM search follows mixed cursors, enforces channel identity and rejects app bots before HTTP", async () => {
+  const home = await mkdtemp(join(tmpdir(), "omp-octo-im-search-"));
+  const requests: Record<string, unknown>[] = [];
+  const hit = { channel_id: "g____t", channel_type: 5, message_id: "918273645012345678" };
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const body = await request.json() as Record<string, unknown>;
+      requests.push(body);
+      if (new URL(request.url).pathname.endsWith("/_search_global_messages")) {
+        return Response.json(body.cursor ? {
+          data: [hit, hit, { ...hit, channel_type: 1 }].map(message => ({ result_type: "message", message })),
+          pagination: { has_more: false },
+        } : {
+          data: [{ result_type: "file", file: { ...hit, message_id: "123" } }],
+          pagination: { has_more: true, next_cursor: "second" },
+        });
+      }
+      return Response.json({
+        data: [{ ...hit, channel_type: undefined }, { ...hit, channel_type: 2, message_id: "17" }, { ...hit, channel_id: "g____other" }],
+        pagination: { has_more: false },
+      });
+    },
+  });
+  try {
+    const env = {
+      ...clearedEnvironment(), HOME: home, OCTO_CONFIG_DIR: join(home, ".octo-cli"),
+      OCTO_API_BASE_URL: `http://127.0.0.1:${server.port}`, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
+      OCTO_TOKEN: "uk_search_fixture",
+    };
+    const options = { kind: "im", terms: ["release"] };
+    const global = await searchInChild(env, options);
+    expect(global.error).toBeUndefined();
+    expect(global.candidates.map(row => row.uri)).toEqual([
+      `octo://im/threads/g____t/messages/${hit.message_id}`, `octo://im/users/g____t/messages/${hit.message_id}`,
+    ]);
+    expect(global.warnings.join(" ")).toContain("user_key");
+    expect(requests[1]?.cursor).toBe("second");
+    const channel = { channel_id: hit.channel_id, channel_type: hit.channel_type };
+    const scoped = await searchInChild({ ...env, OCTO_TOKEN: "bf_search_fixture" }, { ...options, channel });
+    expect(scoped.candidates.map(row => row.uri)).toEqual([`octo://im/threads/g____t/messages/${hit.message_id}`]);
+    expect(requests[2]).toMatchObject(channel);
+    const blocked = await searchInChild({ ...env, OCTO_TOKEN: "app_search_fixture" }, options);
+    expect(blocked.error?.message).toMatch(/app_bot|app bot/i);
+    expect(requests).toHaveLength(3);
+  } finally {
+    server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+}, 30_000);

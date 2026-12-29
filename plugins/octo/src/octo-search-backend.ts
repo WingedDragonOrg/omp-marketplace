@@ -1,4 +1,6 @@
 import { isRecord, OctoCliError, type OctoCliEnvelope } from "./backend.ts";
+import { imMessageUri, type ImChannel } from "./im-channels.ts";
+import { imCandidate, imChannelArgs, imContext, searchChannel, type ImSearchMessage } from "./im-search.ts";
 import {
   assertLoopCredentialPinCurrent,
   captureLoopCredentialPin,
@@ -9,7 +11,8 @@ import {
 } from "./loop-backend.ts";
 
 export interface SearchOctoCandidatesOptions {
-  readonly kind: "docs" | "loop" | "drive";
+  readonly kind: "docs" | "loop" | "drive" | "im";
+  readonly channel?: ImChannel;
   readonly terms: string[];
   readonly workspaceId?: string;
   readonly spaceId?: string;
@@ -21,6 +24,7 @@ export interface SearchOctoCandidatesOptions {
 
 export interface OctoSearchCandidate {
   readonly uri: string;
+  readonly im?: ImSearchMessage;
   readonly contentUri?: string;
   readonly title?: string;
   readonly excerpt?: string;
@@ -33,6 +37,7 @@ export interface SearchOctoCandidatesResult {
   readonly candidates: OctoSearchCandidate[];
   readonly warnings: string[];
   readonly assertCurrent: (signal?: AbortSignal) => Promise<void>;
+  readonly around?: (message: ImSearchMessage) => Promise<string>;
 }
 
 const PAGE_SIZE = 50;
@@ -131,8 +136,8 @@ function pageMetadata(page: SearchPage, record: Record<string, unknown> | undefi
   };
 }
 
-function docsPage(envelope: OctoCliEnvelope): SearchPage {
-  const result = collectionPage(envelope, "Docs");
+function cursorPage(envelope: OctoCliEnvelope, domain: string): SearchPage {
+  const result = collectionPage(envelope, domain);
   const metadata = { ...result.pagination, ...result.body };
   return pageMetadata({ items: result.items }, metadata);
 }
@@ -273,7 +278,7 @@ function isIdentityFailure(error: unknown): boolean {
 }
 function assertTaskModeAllowsSearch(kind: SearchOctoCandidatesOptions["kind"]): void {
   if (kind === "loop" || process.env.OCTO_CREDENTIAL_MODE !== "task") return;
-  const domain = kind === "docs" ? "Docs" : "Drive";
+  const domain = kind === "docs" ? "Docs" : kind === "im" ? "IM" : "Drive";
   throw new OctoCliError(
     `OCTO_CREDENTIAL_MODE=task only allows Loop commands; ${domain} search was not started.`,
     "rejected",
@@ -299,7 +304,7 @@ function addCandidate(
 
 
 function ensureCompleteSearchWarning(kind: SearchOctoCandidatesOptions["kind"]): string {
-  const domain = kind === "loop" ? "Loop task" : kind === "docs" ? "Docs" : "Drive";
+  const domain = kind === "loop" ? "Loop task" : kind === "docs" ? "Docs" : kind === "im" ? "IM" : "Drive";
   return `${domain} search returns indexed server-side candidates, not a complete scan; matching resources may be omitted.`;
 }
 
@@ -309,7 +314,8 @@ function validateOptions(options: SearchOctoCandidatesOptions): { terms: string[
   const seenTerms = new Set<string>();
   for (const raw of options.terms) {
     if (typeof raw !== "string") throw new Error("Octo search terms must be an array of strings.");
-    const term = raw.trim();
+    let term = raw.trim();
+    if (options.kind === "im" && term.length > 64) term = Array.from(term).slice(0, 64).join("");
     if (!term) continue;
     if (isControlText(term)) throw new Error("Octo search terms cannot contain control characters.");
     if (!seenTerms.has(term)) {
@@ -319,6 +325,11 @@ function validateOptions(options: SearchOctoCandidatesOptions): { terms: string[
   }
   if (terms.length === 0) throw new Error("Octo search requires at least one non-empty search term.");
 
+  if (options.channel !== undefined &&
+    (options.kind !== "im" || !searchChannel(options.channel.channel_type, options.channel.channel_id))) {
+    throw new Error("IM search requires a valid conversation scope.");
+  }
+  if (options.kind === "im" && options.spaceId !== undefined) throw new Error("IM search does not accept a Drive space ID.");
   if (options.folderId !== undefined &&
     (options.kind !== "drive" || !options.spaceId || !isDriveParentId(options.folderId))) {
     throw new Error("Drive folder search requires a space ID and a decimal uint64 parent ID.");
@@ -366,9 +377,9 @@ async function handlePageFailure(
   await assertCurrent(signal);
 }
 
-function docsArgs(term: string, cursor: string | undefined): string[] {
+function cursorArgs(kind: "docs" | "im", channel: ImChannel | undefined, term: string, cursor: string | undefined): string[] {
   return [
-    "docs", "search", `--keyword=${term}`, `--page-size=${PAGE_SIZE}`,
+    kind === "im" ? "message" : "docs", "search", ...imChannelArgs(channel), `--keyword=${term}`, `--page-size=${PAGE_SIZE}`,
     ...(cursor !== undefined ? [`--cursor=${cursor}`] : []),
   ];
 }
@@ -474,7 +485,15 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
     );
   };
 
-  if (options.kind === "docs") {
+  if (options.kind === "im") {
+    if (pin.identity.bot_kind === "app_bot") throw new Error("App Bot credentials cannot search IM; use a User Bot or user API key.");
+    if (pin.identity.bot_kind === "user_key") warnings.add("user_key 仅可搜索；只能读取索引预览，非完整消息原文，覆盖不完整。");
+  }
+  if (options.kind === "docs" || options.kind === "im") {
+    const domain = options.kind === "im" ? "IM" : "Docs";
+    const convert = options.kind === "im"
+      ? (item: unknown) => imCandidate(item, options.channel, options.profile)
+      : (item: unknown) => docsCandidate(item, options.profile);
     for (let termIndex = 0; termIndex < scope.terms.length; termIndex++) {
       const term = scope.terms[termIndex]!;
       let cursor: string | undefined;
@@ -484,42 +503,45 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
       for (let pageNumber = 1; pageNumber <= MAX_PAGES_PER_TERM; pageNumber++) {
         let page: SearchPage;
         try {
-          const envelope = await runPage(docsArgs(term, cursor), pin, options.binding, options.signal);
-          page = docsPage(envelope);
+          const args = cursorArgs(options.kind, options.channel, term, cursor);
+          page = cursorPage(await runPage(args, pin, options.binding, options.signal), domain);
         } catch (error) {
           await reportFailure(termIndex, pageNumber, returned, error);
           break;
         }
         if (page.total !== undefined) {
           if (expectedTotal !== undefined && expectedTotal !== page.total) {
-            warnings.add(`Docs search term ${termIndex + 1} changed its declared total between pages; coverage is incomplete.`);
+            warnings.add(`${domain} search term ${termIndex + 1} changed its declared total between pages; coverage is incomplete.`);
             break;
           }
           expectedTotal = page.total;
         }
         if (page.truncated === true) {
-          warnings.add(`Docs search term ${termIndex + 1} reports truncated results at page ${pageNumber}; coverage is incomplete.`);
+          warnings.add(`${domain} search term ${termIndex + 1} reports truncated results at page ${pageNumber}; coverage is incomplete.`);
         }
         returned += page.items.length;
         for (const item of page.items) {
-          addCandidate(item, (value) => docsCandidate(value, options.profile), candidates, warnings, `Docs search term ${termIndex + 1}`);
+          if (options.kind === "im" && !options.channel && isRecord(item) && item.result_type === "file") continue;
+          addCandidate(item, convert, candidates, warnings, `${domain} search term ${termIndex + 1}`);
         }
-        if (page.cursor === undefined) {
+        if (page.cursor === undefined || options.kind === "im" && page.hasMore === false) {
           if (expectedTotal !== undefined && returned < expectedTotal) {
-            warnings.add(`Docs search term ${termIndex + 1} returned ${returned} of ${expectedTotal} declared candidates without a next cursor; coverage is incomplete.`);
-          } else if (page.items.length >= PAGE_SIZE) {
-            warnings.add(`Docs search term ${termIndex + 1} returned a full page without a next cursor; coverage is incomplete.`);
+            warnings.add(`${domain} search term ${termIndex + 1} returned ${returned} of ${expectedTotal} declared candidates without a next cursor; coverage is incomplete.`);
+          } else if (options.kind === "im" && page.hasMore === true) {
+            warnings.add(`IM search term ${termIndex + 1} reported more results without a next cursor; coverage is incomplete.`);
+          } else if (page.items.length >= PAGE_SIZE && !(options.kind === "im" && page.hasMore === false)) {
+            warnings.add(`${domain} search term ${termIndex + 1} returned a full page without a next cursor; coverage is incomplete.`);
           }
           break;
         }
         if (seenCursors.has(page.cursor)) {
-          warnings.add(`Docs search term ${termIndex + 1} repeated a cursor at page ${pageNumber}; pagination stopped with incomplete coverage.`);
+          warnings.add(`${domain} search term ${termIndex + 1} repeated a cursor at page ${pageNumber}; pagination stopped with incomplete coverage.`);
           break;
         }
         seenCursors.add(page.cursor);
         cursor = page.cursor;
         if (pageNumber === MAX_PAGES_PER_TERM) {
-          warnings.add(`Docs search term ${termIndex + 1} reached the ${MAX_PAGES_PER_TERM}-page safety limit; coverage is incomplete.`);
+          warnings.add(`${domain} search term ${termIndex + 1} reached the ${MAX_PAGES_PER_TERM}-page safety limit; coverage is incomplete.`);
         }
       }
     }
@@ -631,5 +653,14 @@ export async function searchOctoCandidates(options: SearchOctoCandidatesOptions)
     candidates: [...candidates.values()],
     warnings: [...warnings],
     assertCurrent,
+    ...(options.kind === "im" ? {
+      around: async (message: ImSearchMessage) => {
+        const uri = imMessageUri(message.channel, message.messageId, options.profile);
+        if (candidates.get(uri)?.im !== message) throw new Error("IM context requires a candidate from this search");
+        const args = ["message", "search", "around", ...imChannelArgs(message.channel), `--anchor-message-id=${message.messageId}`, "--page-size=3"];
+        const envelope = await runPage(args, pin, options.binding, options.signal);
+        return imContext(envelope.data, message);
+      },
+    } : {}),
   };
 }

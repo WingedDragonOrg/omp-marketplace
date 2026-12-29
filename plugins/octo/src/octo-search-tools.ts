@@ -14,6 +14,7 @@ import {
 import { DEFAULT_MAX_COLUMN, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 import { isRecord } from "./backend.ts";
+import { imChannel, imMessageUri, validMessageId, type ImChannel } from "./im-channels.ts";
 import {
   isDriveParentId,
   searchOctoCandidates,
@@ -40,6 +41,7 @@ const FIND_THRESHOLD = 0.5;
 
 export type SearchScope = {
   kind: OctoSearchKind;
+  channel?: ImChannel;
   workspaceId?: string;
   spaceId?: string;
   folderId?: string;
@@ -77,6 +79,7 @@ export type SearchDependencies = {
     candidateIndex: number,
     signal: AbortSignal,
     operation: OctoSearchOperation,
+    imMessageSeq?: number,
   ) => Promise<unknown>;
   searchCandidates?: typeof searchOctoCandidates;
   createFindJudge?: (session: ToolSession) => Pick<ReturnType<typeof resolveJudge>, "judge">;
@@ -163,12 +166,24 @@ function isUuid(value: string | undefined): value is string {
 function classifySinglePath(raw: string): OctoSearchPathClassification {
   const parsedProfile = parseProfilePath(raw);
   const uri = decodedSegments(parsedProfile.path);
-  if (!uri || !["docs", "loop", "drive"].includes(uri.host)) return { kind: "other" };
+  if (!uri || !["docs", "loop", "drive", "im"].includes(uri.host)) return { kind: "other" };
   const { host, segments } = uri;
   const profile = parsedProfile.profile;
   const explicitProfile = profile !== undefined;
   const profileFields = profile !== undefined ? { profile } : {};
   const unsupported = (reason: string): OctoSearchPathClassification => ({ kind: "unsupported", reason });
+
+  if (host === "im") {
+    if (parsedProfile.error) return unsupported(parsedProfile.error);
+    if (parsedProfile.path.includes("//", "octo://".length)) return unsupported("IM search paths cannot contain empty path segments");
+    if (segments.length === 0) return { kind: "supported", scope: { kind: "im", ...profileFields, explicitProfile } };
+    const channel = imChannel(segments[0]!, segments[1] ?? "");
+    if (channel && segments[2] === "messages") {
+      if (segments.length === 3) return { kind: "supported", scope: { kind: "im", channel, ...profileFields, explicitProfile } };
+      if (segments.length === 4 && validMessageId(segments[3])) return { kind: "other" };
+    }
+    return unsupported("Use octo://im/ or octo://im/{users|groups|threads}/<id>/messages for IM search");
+  }
 
   if (host === "docs") {
     if (segments.length === 0) {
@@ -274,7 +289,7 @@ export async function classifyOctoSearchPath(rawPath: unknown, cwd: string): Pro
     return { kind: "unsupported", reason: "Octo collection search accepts exactly one collection path; mixed scopes are rejected" };
   }
   if (paths.some(path =>
-    /octo:\/\/(?:docs|drive(?:\/spaces\/[^/?#;]+(?:\/folders\/\d+)?)?|loop\/workspaces\/[0-9a-f-]{36})\/?(?:[?#][^;]*)?;/i.test(path),
+    /octo:\/\/(?:docs|im(?:\/(?:users|groups|threads)\/[^/?#;]+\/messages)?|drive(?:\/spaces\/[^/?#;]+(?:\/folders\/\d+)?)?|loop\/workspaces\/[0-9a-f-]{36})\/?(?:[?#][^;]*)?;/i.test(path),
   )) {
     return { kind: "unsupported", reason: "Octo collection paths cannot be safely combined with semicolon-delimited entries" };
   }
@@ -300,6 +315,10 @@ export function normalizeOctoResourceIdentity(rawUri: string): string | undefine
   let uriPath = parsedProfile.path.replace(/:(?:raw|conflicts|img|\d[\d,.+\-]*(?::raw)?)$/i, "");
   const uri = decodedSegments(uriPath);
   if (!uri) return undefined;
+  if (uri.host === "im" && uri.segments.length === 4 && uri.segments[2] === "messages" && validMessageId(uri.segments[3])) {
+    const channel = imChannel(uri.segments[0]!, uri.segments[1]!);
+    return channel && imMessageUri(channel, uri.segments[3]);
+  }
   if (uri.host === "docs" && uri.segments.length === 1) return `docs:${uri.segments[0]}`;
   if (uri.host === "loop" && uri.segments[0] === "workspaces" && isUuid(uri.segments[1]) && uri.segments[2] === "tasks" && isUuid(uri.segments[3])) {
     return `loop:${uri.segments[1]!.toLowerCase()}:${uri.segments[3]!.toLowerCase()}`;
@@ -519,18 +538,28 @@ export function bodyFromReadResult(value: unknown, candidate: OctoSearchCandidat
   const safeText = `${safeLines.join("\n")}${trailingNewline ? "\n" : ""}`;
   const actualLines = lineNumbers?.filter((line): line is number => line !== null).length;
   const beginsAtStart = displayStart === undefined || displayStart === 1;
-  const complete = !details.truncation && !meta.truncation && !columnTruncated && !details.summary &&
+  const preview = scope.kind === "im" && details.imPartial === true;
+  const complete = !preview && !details.truncation && !meta.truncation && !columnTruncated && !details.summary &&
     !excludedAny && !invalidLineMap && beginsAtStart &&
     (typeof details.totalLines !== "number" || actualLines === details.totalLines);
+  const segments = makeSegments(safeText, lineNumbers, {
+    complete,
+    startLine: displayStart,
+    totalLines: typeof details.totalLines === "number" ? details.totalLines : undefined,
+  });
+  if (preview) {
+    // The index window can start and end mid-line. Its ellipses are not message text.
+    for (const segment of segments) {
+      segment.startsAtFileStart = segment.endsAtFileEnd = false;
+      segment.text = segment.text.replace(/^…|…$/g, "");
+    }
+  }
   return {
     text: safeText,
+    preview,
     lineNumbers,
     complete,
-    segments: makeSegments(safeText, lineNumbers, {
-      complete,
-      startLine: displayStart,
-      totalLines: typeof details.totalLines === "number" ? details.totalLines : undefined,
-    }),
+    segments,
   };
 }
 
@@ -541,7 +570,7 @@ type TextSegment = {
   endsAtFileEnd: boolean;
 };
 type SegmentSourceBounds = { complete: boolean; startLine?: number; totalLines?: number };
-type ReadBody = { text: string; lineNumbers?: Array<number | null>; complete: boolean; segments: TextSegment[] };
+type ReadBody = { text: string; lineNumbers?: Array<number | null>; complete: boolean; preview: boolean; segments: TextSegment[] };
 
 function makeSegments(
   text: string,
@@ -671,6 +700,12 @@ function lineSelectorUri(uri: string, lineNumber: number): string {
 function candidateMatchesScope(candidate: OctoSearchCandidate, scope: SearchScope): boolean {
   const id = normalizeOctoResourceIdentity(candidate.uri);
   if (!id) return false;
+  if (scope.kind === "im") {
+    const im = candidate.im;
+    return !!im && candidate.contentUri === undefined &&
+      id === imMessageUri(im.channel, im.messageId) &&
+      (!scope.channel || id === imMessageUri(scope.channel, im.messageId));
+  }
   if (scope.kind === "docs") return id.startsWith("docs:");
   if (scope.kind === "loop") return id.startsWith(`loop:${scope.workspaceId?.toLowerCase()}:`);
   return id.startsWith("drive:");
@@ -1179,11 +1214,12 @@ async function readCandidate(
   candidateIndex: number,
   signal: AbortSignal,
   operation: OctoSearchOperation,
+  imMessageSeq?: number,
 ): Promise<unknown> {
   if (typeof deps.readCandidate !== "function") {
     throw new Error("The host-authorized native read path is unavailable; refusing to read an Octo candidate directly");
   }
-  const value = await deps.readCandidate(readPath, callId, candidateIndex, signal, operation);
+  const value = await deps.readCandidate(readPath, callId, candidateIndex, signal, operation, imMessageSeq);
   if (isRecord(value) && value.isError === true && Array.isArray(value.content)) {
     const text = value.content.filter(isRecord).map(block => block.text).filter((item): item is string => typeof item === "string").join("\n");
     if (/Octo search identity is no longer current|different session generation|selected Octo profile changed since search/i.test(text)) {
@@ -1313,6 +1349,7 @@ async function runFind(
   const search = await (deps.searchCandidates ?? searchOctoCandidates)({
     kind: scope.kind,
     terms,
+    ...(scope.channel ? { channel: scope.channel } : {}),
     ...(scope.workspaceId !== undefined ? { workspaceId: scope.workspaceId } : {}),
     ...(scope.spaceId !== undefined ? { spaceId: scope.spaceId } : {}),
     ...(scope.folderId !== undefined ? { folderId: scope.folderId } : {}),
@@ -1340,8 +1377,9 @@ async function runFind(
   type FindJudgeInput = {
     candidate: OctoSearchCandidate;
     text: string;
+    judgeText?: string;
     truncated: boolean;
-    evidenceSource: "body" | "drive-node-metadata";
+    evidenceSource: "body" | "drive-node-metadata" | "im-preview";
   };
   const judgeInputs: FindJudgeInput[] = [];
   for (let index = 0; index < eligible.length; index++) {
@@ -1365,7 +1403,7 @@ async function runFind(
     let read: unknown;
     let contentFailure: unknown;
     try {
-      read = await readCandidate(deps, readPath, toolCallId, index, signal, operation);
+      read = await readCandidate(deps, readPath, toolCallId, index, signal, operation, candidate.im?.messageSeq);
     } catch (error) {
       if (error instanceof OctoSearchIdentityError) throw error;
       if (signal.aborted) {
@@ -1451,18 +1489,21 @@ async function runFind(
       continue;
     }
     const truncated = body.text.length > FIND_BODY_LIMIT || !body.complete;
-    if (truncated) warnings.push(`候选 '${candidate.uri}' 的实际正文读取不完整或超出判断预算；只判断已读文本。`);
+    if (body.preview) warnings.push("仅判断已授权读取的 IM 索引预览，非完整消息原文。");
+    else if (truncated) warnings.push(`候选 '${candidate.uri}' 的实际正文读取不完整或超出判断预算；只判断已读文本。`);
     const text = body.text.length > FIND_BODY_LIMIT ? body.text.slice(0, FIND_BODY_LIMIT) : body.text;
+    if (scope.kind === "im") {
+      if (!candidate.im || !backend.around) throw new Error("IM conversation context is unavailable");
+      const context = await backend.around(candidate.im);
+      await assertSearchCurrent(backend, operation, signal);
+      const judgeText = `Target (${body.preview ? "index preview" : "message"}) | ${candidate.im.sender} · ${candidate.im.sentAt}: ${text}\nNearby index previews:\n${context}`;
+      judgeInputs.push({ candidate, text, judgeText, truncated, evidenceSource: body.preview ? "im-preview" : "body" });
+      continue;
+    }
     judgeInputs.push({ candidate, text, truncated, evidenceSource: "body" });
   }
 
-  const hits: Array<{
-    candidate: OctoSearchCandidate;
-    score: number;
-    text: string;
-    truncated: boolean;
-    evidenceSource: "body" | "drive-node-metadata";
-  }> = [];
+  const hits: Array<FindJudgeInput & { score: number }> = [];
   const judge = judgeInputs.length > 0 && !signal.aborted
     ? deps.createFindJudge?.(deps.session) ?? makeFindJudge(deps.session)
     : undefined;
@@ -1471,7 +1512,10 @@ async function runFind(
     if (!judge) break;
     const batch = judgeInputs.slice(start, start + FIND_BATCH_SIZE);
     const keyed = batch.map((entry, index) => ({ ...entry, key: `c${String(start + index).padStart(3, "0")}` }));
-    const request = createJudgeRequest(query, keyed);
+    const request = scope.kind === "im"
+      ? createJudgeRequest(`Judge the target message, using nearby messages only to interpret it. Query: ${query}`,
+        keyed.map(entry => ({ key: entry.key, text: entry.judgeText! })))
+      : createJudgeRequest(query, keyed);
     await assertSearchCurrent(backend, operation, signal);
     let judgedResult: Awaited<ReturnType<NonNullable<typeof judge>["judge"]>>;
     try {
@@ -1518,13 +1562,15 @@ async function runFind(
   if (backend.candidates.length === 0) warnings.push("服务端返回零候选；索引覆盖不完整，不能据此断言集合中不存在匹配。");
   await assertSearchCurrent(backend, operation, signal);
 
-  const lines = [`Octo find: ${query}`, `索引候选 ${backend.candidates.length} · 已读取正文 ${candidatesRead} · 已读取节点元数据 ${metadataRead} · 已判断 ${judged} · 未判断 ${unjudgedCandidates}（judge 未答 ${unanswered}）· 相关 ${matched} · 阈值 ${FIND_THRESHOLD.toFixed(2)}`];
+  const readLabel = scope.kind === "im" ? "已读取消息或预览" : "已读取正文";
+  const lines = [`Octo find: ${query}`, `索引候选 ${backend.candidates.length} · ${readLabel} ${candidatesRead} · 已读取节点元数据 ${metadataRead} · 已判断 ${judged} · 未判断 ${unjudgedCandidates}（judge 未答 ${unanswered}）· 相关 ${matched} · 阈值 ${FIND_THRESHOLD.toFixed(2)}`];
   for (const hit of hits) {
     const excerpt = hit.text.replace(/\s+/g, " ").trim().slice(0, 600);
     const evidence = hit.evidenceSource === "drive-node-metadata"
       ? "  (Drive 节点元数据，非正文)"
-      : hit.truncated ? "  (正文部分读取)" : "";
-    lines.push(`\n${hit.candidate.uri}  ${hit.score.toFixed(2)}${evidence}\n${excerpt}`);
+      : hit.evidenceSource === "im-preview" ? "  (索引预览)" : hit.truncated ? "  (正文部分读取)" : "";
+    const im = hit.candidate.im;
+    lines.push(`\n${hit.candidate.uri}  ${hit.score.toFixed(2)}${evidence}${im ? `  ${im.sender} · ${im.sentAt}` : ""}\n${excerpt}`);
   }
   lines.push("", ...new Set(warnings).values());
   return result(lines.join("\n"), {
@@ -1537,12 +1583,13 @@ async function runFind(
     unanswered,
     hits: hits.map(hit => ({
       uri: hit.candidate.uri,
+      ...(hit.candidate.im ? { sender: hit.candidate.im.sender, sentAt: hit.candidate.im.sentAt } : {}),
       score: hit.score,
       excerpt: hit.text.slice(0, 600),
       fullTextRead: hit.evidenceSource === "body" && !hit.truncated,
       evidenceSource: hit.evidenceSource,
     })),
-    coverage: timedOut || unjudgedCandidates > 0 || metadataEvidenceCount > 0 || backend.warnings.length > 0
+    coverage: scope.kind === "im" || timedOut || unjudgedCandidates > 0 || metadataEvidenceCount > 0 || backend.warnings.length > 0
       ? "partial"
       : "candidate-index-only",
     warnings: [...new Set(warnings)],
@@ -1580,6 +1627,7 @@ async function runGrep(
   const search = await (deps.searchCandidates ?? searchOctoCandidates)({
     kind: scope.kind,
     terms,
+    ...(scope.channel ? { channel: scope.channel } : {}),
     ...(scope.workspaceId !== undefined ? { workspaceId: scope.workspaceId } : {}),
     ...(scope.spaceId !== undefined ? { spaceId: scope.spaceId } : {}),
     ...(scope.folderId !== undefined ? { folderId: scope.folderId } : {}),
@@ -1593,7 +1641,7 @@ async function runGrep(
   };
   await assertSearchCurrent(backend, operation, signal);
   const warnings = ["服务端索引仅召回关键词候选，并非全量正则搜索；零命中不代表整个集合不存在匹配。", ...backend.warnings];
-  const matchesByResource = new Map<string, { candidate: OctoSearchCandidate; readPath: string; rows: MatchRow[] }>();
+  const matchesByResource = new Map<string, { candidate: OctoSearchCandidate; readPath: string; rows: MatchRow[]; preview: boolean }>();
   let candidatesRead = 0;
   let readFailures = 0;
   let incompleteMatches = false;
@@ -1626,7 +1674,7 @@ async function runGrep(
       await bindCandidateUris(deps.manager, deps.session, operation.binding.generation, scope.profile, candidate, backend.assertCurrent, signal);
       let read: unknown;
       try {
-        read = await readCandidate(deps, readPath, toolCallId, index, signal, operation);
+        read = await readCandidate(deps, readPath, toolCallId, index, signal, operation, candidate.im?.messageSeq);
       } catch (error) {
         if (error instanceof OctoSearchIdentityError) throw error;
         if (signal.aborted) {
@@ -1653,7 +1701,8 @@ async function runGrep(
       candidatesRead++;
       if (!body.complete) {
         incompleteMatches = true;
-        warnings.push(`候选 '${candidate.uri}' 的正文读取不完整；仅报告真实读取片段中的匹配。`);
+        warnings.push(body.preview ? "仅匹配已授权读取的 IM 索引预览，非完整消息原文，覆盖不完整。" :
+          `候选 '${candidate.uri}' 的正文读取不完整；仅报告真实读取片段中的匹配。`);
       }
       let nativeMatches: Awaited<ReturnType<typeof grepSegments>>;
       try {
@@ -1683,7 +1732,7 @@ async function runGrep(
       const rows = nativeMatches.rows.slice(0, GREP_MATCHES_PER_FILE);
       if (rows.some(row => row.truncated)) warnings.push(`候选 '${candidate.uri}' 存在超长匹配行，输出按 native grep 列宽截断。`);
       const identity = normalizeOctoResourceIdentity(candidate.uri)!;
-      if (rows.length > 0) matchesByResource.set(identity, { candidate, readPath, rows });
+      if (rows.length > 0) matchesByResource.set(identity, { candidate, readPath, rows, preview: body.preview });
     }
   } catch (error) {
     processingFailed = true;
@@ -1719,11 +1768,13 @@ async function runGrep(
   if (processedCandidates < eligible.length) warnings.push(`已处理 ${processedCandidates}/${eligible.length} 个候选；其余候选未读取或未匹配。`);
   await assertSearchCurrent(backend, operation, signal);
 
-  const lines = [`Octo grep /${pattern}/`, `索引候选 ${backend.candidates.length} · 已读取正文 ${candidatesRead} · 正文命中资源 ${hitFiles.length} · 本页 ${page.length}`];
+  const subject = scope.kind === "im" ? "消息或预览" : "正文";
+  const lines = [`Octo grep /${pattern}/`, `索引候选 ${backend.candidates.length} · 已读取${subject} ${candidatesRead} · ${subject}命中资源 ${hitFiles.length} · 本页 ${page.length}`];
   for (const entry of page) {
-    lines.push(`\n${entry.candidate.uri}`);
+    const im = entry.candidate.im;
+    lines.push(`\n${entry.candidate.uri}${im ? `  ${im.sender} · ${im.sentAt}${entry.preview ? " (索引预览)" : ""}` : ""}`);
     for (const row of entry.rows) {
-      const lineUri = row.lineNumber === undefined || scope.kind === "loop"
+      const lineUri = row.lineNumber === undefined || scope.kind === "loop" || scope.kind === "im"
         ? undefined
         : lineSelectorUri(entry.readPath, row.lineNumber);
       lines.push(lineUri ? `${lineUri}: ${row.line}` : `  ${row.line}`);
@@ -1744,7 +1795,8 @@ async function runGrep(
     matchesByFile: page.map(entry => ({
       uri: entry.candidate.uri,
       contentUri: entry.readPath,
-      matches: entry.rows.map(row => ({ lineNumber: scope.kind === "loop" ? undefined : row.lineNumber, line: row.line })),
+      ...(entry.candidate.im ? { sender: entry.candidate.im.sender, sentAt: entry.candidate.im.sentAt, imPartial: entry.preview } : {}),
+      matches: entry.rows.map(row => ({ lineNumber: scope.kind === "loop" || scope.kind === "im" ? undefined : row.lineNumber, line: row.line })),
     })),
     warnings: [...new Set(warnings)],
   });
@@ -1773,6 +1825,9 @@ async function executeOctoSearch(
   if (!toolCallId) return result("Octo collection search requires a native tool call ID", { coverage: "none" }, true);
   const selected = deps.selectProfile(String(paramsValue.path));
   if (selected.error) return result(selected.error, { coverage: "none" }, true);
+  if (scope.explicitProfile && (selected.profile !== scope.profile || !selected.explicitProfile)) {
+    return result("The selected Octo profile does not match the requested search profile", { coverage: "none" }, true);
+  }
   scope.profile = selected.profile;
   scope.explicitProfile = selected.explicitProfile;
   return deps.withProfile(scope.profile, async () => {

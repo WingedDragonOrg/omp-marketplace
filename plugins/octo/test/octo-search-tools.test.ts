@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { imCandidate, imContext } from "../src/im-search.ts";
 
 import {
   bodyFromReadResult,
@@ -675,4 +676,91 @@ test("single document find reports unjudged content and rejects unrelated text",
   const incomplete = await execute.call(tool, "document-unanswered", params) as { details: { coverage: string; hits: unknown[] } };
   expect(incomplete.details.coverage).toBe("partial");
   expect(incomplete.details.hits).toEqual([]);
+});
+
+test("IM scopes cannot widen through invalid channels, profile changes or mixed paths", async () => {
+  for (const path of ["octo://im/groups", "octo://im/threads/t/messages", "octo://im/users//messages",
+    "octo://im/threads/g____--profile/messages", "octo://im/groups/g/messages/1e5",
+    "octo://im/users/a/messages?profile=x&profile=y", "octo://im/;local://notes"]) {
+    expect((await classifyOctoSearchPath(path, cwd)).kind).toBe("unsupported");
+  }
+  expect(await classifyOctoSearchPath("octo://im/users/alice/messages?profile=work", cwd)).toMatchObject({
+    kind: "supported", scope: { kind: "im", channel: { channel_type: 1, channel_id: "alice" }, profile: "work" },
+  });
+  const deps = searchDependencies();
+  const tool = {};
+  const grep = createOctoSearchExecutor("grep", tool, () => ({ native: true }), deps);
+  let reads = 0;
+  deps.readCandidate = async () => { reads++; };
+  deps.searchCandidates = async () => ({
+    candidates: [{ uri: "octo://im/users/alice/messages/7?profile=other" }] as never,
+    warnings: [], assertCurrent: async () => {},
+  });
+  expect((await grep.call(tool, "profile", { path: "octo://im/", pattern: "release" })).isError).toBe(true);
+  expect(reads).toBe(0);
+});
+
+test("IM grep verifies only the authorized body, not the sender, and treats previews as fragments", async () => {
+  const path = "octo://im/users/alice/messages";
+  const uri = `${path}/7`;
+  const reads: string[] = [];
+  const deps = searchDependencies();
+  deps.searchCandidates = async () => ({
+    candidates: ["alice", "bob"].map(channel_id => imCandidate({
+      channel_id, message_id: "7", message_seq: 56, sender_name: "Helper", sent_at: "2026-01-01",
+    }, { channel_id, channel_type: 1 })),
+    warnings: [], assertCurrent: async () => {},
+  });
+  deps.readCandidate = async (readPath, _call, _index, _signal, _operation, seq) => {
+    reads.push(`${readPath}@${seq}`);
+    return { content: [], details: { imPartial: true, totalLines: 1, displayContent: { text: "release", startLine: 1 } } };
+  };
+  const tool = {};
+  const grep = createOctoSearchExecutor("grep", tool, () => ({}), deps);
+  const run = (pattern: string) => grep.call(tool, pattern, { path, pattern });
+  expect((await run("Helper")).details.files).toEqual([]);
+  expect((await run("^release$")).details.files).toEqual([]);
+  const match = await run("release");
+  expect(match.details).toMatchObject({ files: [uri], truncated: true });
+  expect(match.content[0].text).toMatch(/Helper.*2026-01-01/);
+  expect(match.content[0].text).toContain("索引预览");
+  expect(match.details.matchesByFile[0].matches[0].lineNumber).toBeUndefined();
+  expect(reads).toEqual(Array(3).fill(`${uri}@56`));
+});
+
+test("denied IM reads never fetch nearby messages or submit search snippets to Judge", async () => {
+  const deps = searchDependencies();
+  let around = 0;
+  let reads = 0;
+  deps.searchCandidates = async () => ({
+    candidates: [{
+      uri: "octo://im/groups/g/messages/7", type: "message", contentAvailability: "content-addressable",
+      im: { channel: { channel_id: "g", channel_type: 2 }, messageId: "7", messageSeq: 42, sender: "Helper", sentAt: "2026-01-01" },
+    }],
+    warnings: [], assertCurrent: async () => {},
+    around: async () => { around++; return "private context"; },
+  });
+  deps.readCandidate = async (_path, _call, _index, _signal, _operation, seq) => {
+    if (seq === 42) reads++;
+    return { isError: true, content: [], details: { displayContent: { text: "private message" } } };
+  };
+  const tool = {};
+  const find = createOctoSearchExecutor("find", tool, () => ({}), deps);
+  const output = await find.call(tool, "find-denied", { path: "octo://im/", query: "release", grep_keywords: [] });
+  expect(output.details).toMatchObject({ judged: 0, hits: [] });
+  expect(reads).toBe(1);
+  expect(around).toBe(0);
+});
+
+test("IM context requires the exact anchor and rejects neighboring hits from other conversations", () => {
+  const channel = { channel_type: 2, channel_id: "g" } as const;
+  const anchor = { channel_id: "g", message_id: "7", message_seq: 0xffffffff };
+  const target = imCandidate(anchor, channel).im!;
+  expect(target.messageSeq).toBe(0xffffffff);
+  expect(imCandidate({ ...anchor, message_seq: 0x100000000 }, channel).im?.messageSeq).toBeUndefined();
+  const neighbor = { ...anchor, message_id: "8", snippet: "nearby" };
+  expect(imContext({ anchor, after: [neighbor] }, target)).toContain("nearby");
+  expect(() => imContext({ anchor: neighbor }, target)).toThrow(/anchor/);
+  expect(() => imContext({ anchor, before: [{ ...neighbor, channel_type: 1 }] }, target)).toThrow(/conversation/);
+  expect(() => imContext({ anchor, after: [{ ...neighbor, channel_id: "other" }] }, target)).toThrow(/conversation/);
 });

@@ -13,6 +13,7 @@
 7. “出一个完整的方案，不确定是否可以可行的，做最小可行性验证”。
 8. 确认使用业务搜索召回、候选正文匹配与 judge 判断的整体方案；`grep` 无法提取搜索关键词时明确报错，不遍历目录。
 9. 针对 Octo `grep` 的 `gitignore` 参数和命中结果导致的界面崩溃：“1. 这个用不用都应该不影响支持，也不报错 2. 修复这个问题”。
+10. 就 IM 消息补充“find 呢？”并确认“那就把这六个工具都支持一下”，包括 `grep` 和 `find`。
 
 ## 目标与范围
 
@@ -34,8 +35,12 @@ OMP 的 URI `enumerate`/`readDirectory` 接口拿不到搜索条件，不能单�
 | `octo://drive` | 当前身份可访问的 Drive 空间 | `octo-cli drive search --scope all` |
 | `octo://drive/spaces/<spaceId>` | 指定 Drive 空间 | `octo-cli drive search --scope space --space-id <spaceId>` |
 | `octo://drive/spaces/<spaceId>/folders/<folderId>` | 指定文件夹子树 | 空间搜索后以同一身份浏览至多 100 个目录验证归属，排除未确认候选并报告覆盖不完整 |
+| `octo://im/` | 当前身份可搜索的会话 | `octo-cli message search`，仅取混合结果中的消息 |
+| `octo://im/{users,groups,threads}/<id>/messages` | 指定单聊、群聊或话题 | `octo-cli message search`，指定频道 ID 和类型 |
 
 Loop 的 workspace 必须显式提供完整 UUID；不可从当前目录或其他 workspace 推断。不支持的集合路径明确报错，不向外部 HTTP 回退。单篇 Docs 文档的 `find` 对可读取正文分段进行语义判断并报告覆盖范围。单篇资源的 `grep`、Loop 评论和其他单资源搜索继续使用原生行为。本地路径及其他 URI 仍使用原生工具，保持 builtin 身份和权限机制。
+
+IM 搜索按频道类型、频道 ID、十进制消息 ID 定位单条消息。User Bot 用授权 `read` 核对正文；用户 API Key 只能通过 `message search around` 取得索引预览，须明确标注来源和覆盖限制。`grep` 只匹配目标消息，不把关键词高亮或邻近消息算作命中。`find` 使用同一频道中锚点匹配的上下文辅助判断，命中返回消息 URI、发送者、时间和相关内容。搜索内部读取不产生编辑快照。
 
 `find` 拒绝空白查询，不发送服务端或 judge 请求。使用用户 `query` 和 `grep_keywords` 构造各 CLI 支持的关键词查询；服务端提供候选，judge 依据原始自然语言查询作筛选。不同域的关键词匹配、索引覆盖和分页语义不同，不能将服务端排序分数当作 judge 评分。去重以域及资源稳定 ID 为键；跨域不同资源不能因标题相同被合并。
 
@@ -66,6 +71,7 @@ Octo 集合 grep 的 `gitignore` 接受 `true`、`false` 或不提供；这些�
 5. 对 Docs、Loop、Drive 和 Drive 指定空间的集合路径，受控网关观察到对应 search 请求且不发生全目录列表或逐篇遍历；Docs 和可读取的 Drive 正文匹配返回可复现的行号和可读取 URI，Loop 返回真实正文匹配与可读取任务 URI，不返回无法使用的行范围。必要字面关键词不可提取的正则明确报错；分词差异、索引漏召回、候选正文不匹配、不可读正文和零命中均不伪称完整。（需求 5、8）
 6. 每个受控域提供已知正负候选，验证 `find` 的 judge 接收原始查询和候选正文，最终结果包含正例的正确 URI、不包含负例，并报告判断与覆盖状态；judge 不可用、未回答、部分结果及超时如实报告。空白查询不触发服务端和 judge 请求。原生工具身份、本地及其他 URI 行为不变；Octo 搜索免插件审批，多会话、关闭或切换时不影响其他会话，绑定失败时 Octo 集合搜索被独立拦截而不回退遍历。真实 OMP 和真实 CLI 接入、会话身份贯穿分页和候选读取。（需求 5、6、8）
 7. 空间过滤、显式 profile、task mode、取消、分页异常、Drive 估计总量和截断分别验证；非默认 profile 的结果 URI 保留该 profile，后续节点、正文及行范围读取均校验同一身份。没有权威文件夹范围过滤时拒绝该文件夹搜索，不扩大范围。（需求 5、6、8）
+8. 真实 CLI 与受控服务覆盖 IM 指定频道和全局检索、混合文件过滤、锚点上下文参与判断、消息 URI 回读及身份隔离。索引预览不能冒充完整原文。（需求 10）
 
 ## 最小可行性验证
 

@@ -22,7 +22,7 @@ omp plugin install wtm@winged-dragon-org
 | `omfg` | skill | `omfg` — author a TTSR stream rule that catches the class of failure behind a complaint, with a corpus that scores it; manual invocation only (`/skill:omfg`) |
 | `managed-skill-manager` | skill | `managed-skill-merge` — 清点平铺和分组库里的技能，对叶子技能做重叠排名、合并及链接校验 |
 | `octo-developer` | extension + skill | `octo_pr` + `octo-pr` — 监听 Mininglamp-OSS/octo-server PR review，按当前 head 两票门禁完成安全修复并交由有权限人员合并 |
-| `octo` | extension | 在 `read`、`write`、`edit` 中访问 Octo 文档，使用 `octo-cli` 的身份和版本保护 |
+| `octo` | extension | 通过 `read`、`write`、`edit`、`glob`、`grep`、`find` 收发和检索 Octo 消息，操作文档、Drive 与 Loop 资源 |
 | `auto-learn-scope` | extension | `learn` / `manage_skill` — 分组管理全局 managed skill、渐进加载和 project scope；memory 始终走 native backend |
 | `delegate` | extension | `/delegate <work>` — 使用原生 `/tan` 后台生命周期，但从纯净对话上下文启动 |
 | `ptc` | extension | `/ptc <任务>` — 以 eval 优先的 Programmatic Tool Calling 工作流执行任务 |

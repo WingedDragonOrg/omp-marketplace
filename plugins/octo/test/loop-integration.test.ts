@@ -1239,7 +1239,7 @@ try {
       expect(result.reads.profileDirectory.text).toContain(`${root}/${name}?profile=work`);
     }
     expect(result.reads.unknownCollection.isError).toBe(true);
-    expect(result.reads.unknownCollection.text).toContain("octo://_help/loop");
+    expect(result.reads.unknownCollection.text).toContain("octo://loop/_help");
     for (const name of ["task", "comment", "reply"]) {
       expect(result.reads[name + "Legacy"].isError, name).toBe(true);
       expect(result.writes[name + "Legacy"].isError, name).toBe(true);

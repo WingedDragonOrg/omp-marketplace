@@ -2,6 +2,7 @@ import { isRecord } from "./backend.ts";
 import { matchDocs } from "./docs-resources.ts";
 import { matchDrive, driveFolderWrite } from "./drive-resources.ts";
 import { matchHtml } from "./html-resources.ts";
+import { matchIm } from "./im-resources.ts";
 import { matchLoop } from "./loop-resources.ts";
 import { matchSheets } from "./sheet-resources.ts";
 import { scopedPath, type ResourceRoute } from "./resource.ts";
@@ -28,7 +29,7 @@ export function localDirectory(path: string, profile?: string) {
   const suffix = profile ? `?profile=${encodeURIComponent(profile)}` : "";
   if (/^octo:\/\/\/?$/i.test(path)) return {
     docs: `octo://docs/${suffix}`, html: `octo://html/${suffix}`, drive: `octo://drive/spaces/${suffix}`,
-    loop: `octo://loop/workspaces/${suffix}`, help: "octo://_help/",
+    loop: `octo://loop/workspaces/${suffix}`, im: `octo://im/${suffix}`, help: "octo://_help",
   };
   const task = /^octo:\/\/loop\/workspaces\/([^/]+)\/tasks\/([^/]+)\/$/.exec(path);
   if (task && uuid.test(task[1]!) && uuid.test(task[2]!)) {
@@ -41,6 +42,7 @@ function match(segments: readonly string[], content?: string): ResourceRoute | u
   switch (segments[0]) {
     case "docs": return matchSheets(segments) ?? matchDocs(segments);
     case "html": return matchHtml(segments);
+    case "im": return matchIm(segments);
     case "loop": return matchLoop(segments);
     case "drive": {
       if (segments.length === 5 && segments[1] === "spaces" && segments[3] === "folders" && /^\d+$/.test(segments[4]!) && content !== undefined) {
@@ -61,10 +63,10 @@ export interface ResourceTarget {
 // Parse only paths belonging to the additional resources. Existing text documents
 // and hashline selectors retain their own URL grammar.
 export function resourceTarget(raw: string, configured?: string, content?: string): ResourceTarget | undefined {
-  if (!/^octo:\/\/(docs|html|loop|drive)\//i.test(raw)) return;
+  if (!/^octo:\/\/(?:(?:docs|html|loop|drive)\/|im(?=\/|\?|$))/i.test(raw)) return;
   const [base, query] = raw.split(/\?/, 2);
   const parts = base!.slice(7).replace(/\/$/, "").split("/");
-  if (parts.length < 3) return;
+  if (parts.length < 3 && parts[0]!.toLowerCase() !== "im") return;
   const segments = parts.map(part => decodeURIComponent(part));
   if (segments.some(part => !part || /[/?#\\\u0000-\u001f\u007f]/.test(part) || part === "." || part === "..")) return;
   segments[0] = segments[0]!.toLowerCase();

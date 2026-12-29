@@ -95,11 +95,12 @@ import { loopBrowserTarget } from "./loop-browser-links.ts";
 import { resourceBrowserTarget } from "./resource-browser-links.ts";
 import { installOctoToolLinks } from "./tool-links.ts";
 import { createDriveFile, createMountedDocument, createStandaloneDocument, mountExistingDocument } from "./create-document.ts";
-import { getNativeHelp, type NativeHelpNamespace } from "./native-help.ts";
+import { getNativeHelp, isNativeHelpNamespace, octoToolHints, type NativeHelpNamespace } from "./native-help.ts";
 import { commentFields, parseCreationBody, resourceSchema, type SchemaResource } from "./native-schema.ts";
 import { applyListQuery, type ListQuery } from "./resource-query.ts";
 import { linksFor, listRequest, localDirectory, receipt, resourceTarget, type ResourceTarget } from "./resource-router.ts";
 import type { ResourceContext } from "./resource.ts";
+import { imGlob } from "./im-resources.ts";
 import {
   assertOctoSearchReadBinding,
   clearOctoSearchBindingsForManager,
@@ -117,7 +118,7 @@ const octoEnabled = lookup("octo.enabled") ?? register({
     tab: "tools",
     group: "Available Tools",
     label: "Octo",
-    description: "Enable Octo document access through native read, write, and edit",
+    description: "Use read, write, edit, glob, grep and find with Octo Docs, HTML, Drive, Loop and IM",
   },
 });
 const ordered = orderedSettings() as Array<typeof octoEnabled>;
@@ -142,6 +143,8 @@ type OctoSearchReadRequest = Readonly<{
   generation: number;
   profile?: string;
   binding: LoopCredentialPinBinding;
+  imMessageSeq?: number;
+  assertBinding: typeof assertOctoSearchReadBinding;
 }>;
 
 function octoSearchReadRequest(): OctoSearchReadRequest | undefined {
@@ -498,6 +501,7 @@ type OperationLease = GenerationRef & {
   release(): void;
 };
 type LoopTaskReadSnapshot = LoopRead<Readonly<Record<string, unknown>>>;
+type ResourceSnapshot = { pin: LoopCredentialPin; binding: LoopCredentialPinBinding; data: unknown };
 type OctoSessionState = {
   session: ToolSession;
   manager: object;
@@ -513,8 +517,9 @@ type OctoSessionState = {
   loopTaskFiles: Map<string, string>;
   htmlDocuments: Map<string, HtmlDocumentSnapshot>;
   htmlFiles: Map<string, string>;
+  imFiles: Map<string, string>;
   driveNodes: Map<string, DriveNodeSnapshot>;
-  resources: Map<string, { pin: LoopCredentialPin; data: unknown }>;
+  resources: Map<string, ResourceSnapshot>;
   pendingWrites: Set<Promise<void>>;
   rootPromise?: Promise<string>;
 };
@@ -714,9 +719,10 @@ const HASHLINE_HEADER = /^\s*\[([^\]]+)#([0-9a-f]{4})\]\s*$/i;
 const WRAPPED_WRITE_PATH = /^\[([^\]]+)#([0-9a-f]{4})\]$/i;
 const PATCH_FILE_HEADER = /^(\*\*\*\s+(?:Update|Add|Delete) File:\s*)([^\r\n]+)$/i;
 const PATCH_MOVE_HEADER = /^(\*\*\*\s+Move to:\s*)([^\r\n]+)$/i;
+const IM_MOVE_TARGET = /^\s*MV\s+["']?octo:\/\/im(?:[/?#]|$)/i;
 const SESSION_MANAGER_CALL_LIMIT = 128;
 const EXTENSION_SESSION_PROMPT =
-  "Use native read, write and edit for Octo. Read octo:// for entry points and octo://_help/ for guides. Read collections to list, write JSON to writable collections to create, read an instance before updating. Append /_schema before ?profile= for operations and examples. Lists support limit, offset, fields, sort and order. Read octo://loop/workspaces/<workspaceId>/ and .../tasks/<taskId>/ for links, .../_actions for explicit actions. Use octo://docs/<id>, octo://html/<ref> and octo://drive/spaces/<spaceId>/folders/<folderId>. Never repeat an unknown write.";
+  "Use native tools for Octo Docs, HTML, Drive, Loop and IM. Read octo:// for entry points, octo://_help for all guides or octo://<domain>/_help for one. Read <path>/_schema for operations and examples; read the actual instance before updating. Keep ?profile=<name> last. Verify unknown writes instead of retrying.";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -866,7 +872,7 @@ function parseSchemaPath(rawPath: string): ParsedHelpPath {
   if (html.kind === "html") return schema(html.route.canonicalPath, html.route.kind === "collection" ? "html" : "document");
   const doc = parseDocumentPath(target);
   if (doc.kind === "octo" && !doc.target.selector) return schema(doc.target.canonicalPath, "document");
-  return { kind: "invalid", message: `Unsupported Octo schema path '${rawPath}'; read octo://_help/` };
+  return { kind: "invalid", message: `Unsupported Octo schema path '${rawPath}'; read octo://_help` };
 }
 
 function parseHelpPath(rawPath: string): ParsedHelpPath {
@@ -877,36 +883,22 @@ function parseHelpPath(rawPath: string): ParsedHelpPath {
     const directory = localDirectory(parsed.path, parsed.profile);
     if (directory) return { kind: "help", canonicalPath: rawPath, schema: JSON.stringify(directory, null, 2) };
   }
-  if (/^octo:\/\//i.test(nativePath) && /\/_schema\/?$/.test(nativePath)) return parseSchemaPath(rawPath);
-  const matches = /^octo:\/\/(?:_help|docs\/_help|drive\/_help|loop\/_help)(?:\/([^/?#]+))?\/?$/i.exec(nativePath);
-  if (!matches) return { kind: "other" };
+  const match = /^octo:\/\/(?:([^/]+)\/)?_help(\/.*)?$/i.exec(nativePath);
+  if (!match) {
+    if (/^octo:\/\//i.test(nativePath) && /\/_schema\/?$/.test(nativePath)) return parseSchemaPath(rawPath);
+    return { kind: "other" };
+  }
+  const namespace = match[1]?.toLowerCase();
+  if ((match[2] && match[2] !== "/") || (namespace !== undefined && !isNativeHelpNamespace(namespace))) {
+    return { kind: "invalid", message: `Unsupported Octo help path '${rawPath}'; read octo://_help or octo://<domain>/_help` };
+  }
   const parsedUrl = parseProfileUrl(rawPath, false);
   if (parsedUrl.kind === "invalid") return { kind: "invalid", message: parsedUrl.message };
   if (parsedUrl.profile !== undefined) {
     return { kind: "invalid", message: "Local Octo help URLs do not accept a profile selector" };
   }
-  const normalizedPath = parsedUrl.path.toLowerCase().replace(/\/+$/, "");
-  const namespaceSuffix = matches[1]?.toLowerCase();
-  if (namespaceSuffix && namespaceSuffix !== "docs" && namespaceSuffix !== "drive" && namespaceSuffix !== "loop") {
-    return { kind: "invalid", message: `Unsupported Octo help namespace '${matches[1]}'` };
-  }
-  if (normalizedPath.startsWith("octo://docs/_help")) return { kind: "help", namespace: "docs", canonicalPath: "octo://_help/docs" };
-  if (normalizedPath.startsWith("octo://drive/_help")) return { kind: "help", namespace: "drive", canonicalPath: "octo://_help/drive" };
-  if (normalizedPath.startsWith("octo://loop/_help")) return { kind: "help", namespace: "loop", canonicalPath: "octo://_help/loop" };
-  return {
-    kind: "help",
-    ...(namespaceSuffix ? { namespace: namespaceSuffix as NativeHelpNamespace } : {}),
-    canonicalPath: namespaceSuffix ? `octo://_help/${namespaceSuffix}` : "octo://_help",
-  };
+  return { kind: "help", namespace, canonicalPath: namespace ? `octo://${namespace}/_help` : "octo://_help" };
 }
-
-function nativeHelpText(namespace?: NativeHelpNamespace): string {
-  if (namespace) return getNativeHelp(namespace);
-  return (["docs", "drive", "loop"] as const)
-    .map(section => `# ${section[0].toUpperCase()}${section.slice(1)}\n\n${getNativeHelp(section)}`)
-    .join("\n\n");
-}
-
 
 function cliEnvironmentForProfile(profile?: string): { values: Record<string, never>; profile: string } | undefined {
   return profile === undefined ? undefined : { values: {}, profile };
@@ -1242,7 +1234,7 @@ function parseLoopPath(rawPath: string): ParsedLoopPath {
 
   const fail = (): ParsedLoopPath => ({
     kind: "invalid",
-    message: `Unsupported Loop URI '${rawPath}'; read octo://_help/loop for supported paths`,
+    message: `Unsupported Loop URI '${rawPath}'; read octo://loop/_help for supported paths`,
   });
   if (segments.length === 1 && segments[0] === "workspaces") {
     return { kind: "loop", route: { kind: "workspaces", canonicalPath: withProfile("octo://loop/workspaces"), ...routeProfile } };
@@ -1369,8 +1361,13 @@ function isLoopPathLike(value: string): boolean {
   return parseLoopPath(value).kind !== "other";
 }
 
+function isImPath(value: string): boolean {
+  return /^octo:\/\/im(?:[/?#]|$)/i.test(value);
+}
+
 function isRemoteOctoPathLike(value: string): boolean {
   return (
+    isImPath(value) ||
     isDocsPathLike(value) ||
     isLoopPathLike(value) ||
     parseDrivePath(value).kind !== "other" ||
@@ -1591,7 +1588,12 @@ function toolSessionOfWrite(tool: WriteTool): ToolSession {
 
 
 class OctoNativeRuntime {
-  readonly nativeToolCallContext = new AsyncLocalStorage<{ callId: string; sourcePath?: string }>();
+  readonly nativeToolCallContext = new AsyncLocalStorage<{
+    callId: string;
+    sourcePath?: string;
+    searchRead?: OctoSearchReadRequest;
+    message?: { path: string; partial?: boolean; snapshot?: ResourceSnapshot };
+  }>();
   #managerStates = new WeakMap<object, ManagerState>();
   #liveManagers = new Set<object>();
   #toolStates = new WeakMap<ToolSession, OctoSessionState>();
@@ -1834,6 +1836,7 @@ class OctoNativeRuntime {
         loopTaskFiles: new Map(),
         htmlDocuments: new Map(),
         htmlFiles: new Map(),
+        imFiles: new Map(),
         driveNodes: new Map(),
         pendingWrites: new Set(),
       };
@@ -1912,6 +1915,21 @@ class OctoNativeRuntime {
     const state = await this.sessionState(session, ref, signal);
     const match = findLoopSnapshot(state.loopComments, workspaceId, taskId, commentId, profile);
     return match ? state.loopFiles.get(match.key) : undefined;
+  }
+
+  async recordImBody(state: OctoSessionState, key: string, text: string, lease: OperationLease): Promise<string> {
+    this.assertCurrent(lease);
+    state.rootPromise ??= mkdtemp(path.join(os.tmpdir(), "omp-octo-native-")).then(root => realpath(root).catch(() => root));
+    const root = await state.rootPromise;
+    this.assertCurrent(lease);
+    let filePath = state.imFiles.get(key);
+    if (!filePath) {
+      filePath = path.join(root, `im-${randomUUID()}.txt`);
+      state.imFiles.set(key, filePath);
+    }
+    await this.#writeFile(state, filePath, text, lease);
+    getEditStore(state.session).recordSnapshot(filePath, text);
+    return filePath;
   }
 
   async recordHtmlDocument(
@@ -2221,6 +2239,7 @@ class OctoNativeRuntime {
     for (const filePath of state.loopFiles.values()) getEditStore(state.session).invalidate(filePath);
     for (const filePath of state.loopTaskFiles.values()) getEditStore(state.session).invalidate(filePath);
     for (const filePath of state.htmlFiles.values()) getEditStore(state.session).invalidate(filePath);
+    for (const filePath of state.imFiles.values()) getEditStore(state.session).invalidate(filePath);
     if (this.#toolStates.get(state.session) === state) this.#toolStates.delete(state.session);
     state.documents.clear();
     state.readDocuments.clear();
@@ -2232,6 +2251,7 @@ class OctoNativeRuntime {
     state.loopTaskFiles.clear();
     state.htmlDocuments.clear();
     state.htmlFiles.clear();
+    state.imFiles.clear();
     state.driveNodes.clear();
     state.resources.clear();
     await Promise.allSettled([...state.pendingWrites]);
@@ -2288,7 +2308,7 @@ async function resolveLoopResource(
         read: Object.fromEntries([...LOOP_COLLECTIONS, "tasks"].map(name => [name, link(name)])),
         write: { createTask: link("tasks"), createLabel: link("labels") },
         schema: Object.fromEntries([...LOOP_COLLECTIONS, "tasks"].map(name => [name, link(`${name}/_schema`)])),
-        help: "octo://_help/loop",
+        help: "octo://loop/_help",
       });
     }
     case "collection":
@@ -2354,6 +2374,10 @@ async function resolveLoopResource(
   }
 }
 
+function imFileKey(path: string, pin: LoopCredentialPin): string {
+  return JSON.stringify([path, pin.profile, pin.gateway, toolArgsFingerprint(pin.identity)]);
+}
+
 async function readResource(
   target: ResourceTarget, session: ToolSession, state: OctoSessionState, lease: OperationLease,
   callId: string, query?: ListQuery,
@@ -2365,11 +2389,27 @@ async function readResource(
     data = route.localRead(path);
   } else {
     if (!route.read) throw new Error("Write-only resource; read its _schema for the contract");
-    const binding = nativeLoopBinding(lease, callId);
+    const call = runtime.nativeToolCallContext.getStore();
+    const binding = call?.searchRead?.binding ?? nativeLoopBinding(lease, callId);
     const pin = await captureLoopCredentialPin(profile, binding, lease.signal);
-    data = await route.read({ path, pin, binding, cwd: session.cwd, signal: lease.signal });
+    data = await route.read({
+      path, pin, binding, cwd: session.cwd, signal: lease.signal, query, imMessageSeq: call?.searchRead?.imMessageSeq,
+    });
     runtime.assertCurrent(lease);
-    if (route.operation === "update") state.resources.set(path, { pin, data });
+    if (route.messageView) {
+      const { text, editable, partial } = route.messageView(data);
+      let sourcePath: string | undefined;
+      if (call) {
+        if (!call.searchRead && editable && !partial) {
+          sourcePath = await runtime.recordImBody(state, imFileKey(path, pin), text, lease);
+          call.sourcePath = sourcePath;
+        }
+        // Publish the update snapshot only after the host has successfully rendered the read.
+        call.message = { path, partial, snapshot: sourcePath ? { pin, binding, data } : undefined };
+      }
+      return { url: path, content: text, contentType: "text/plain", size: Buffer.byteLength(text), sourcePath, immutable: false };
+    }
+    if (!call?.searchRead && route.operation === "update") state.resources.set(path, { pin, binding, data });
   }
   const content = JSON.stringify(query ? applyListQuery(data, query) : data, null, 2);
   return { url: path, content, contentType: "application/json", size: Buffer.byteLength(content), immutable: false };
@@ -2444,7 +2484,7 @@ const octoProtocol: ProtocolHandler = {
     const help = parseHelpPath(rawPath);
     if (help.kind === "invalid") throw new Error(help.message);
     if (help.kind === "help") {
-      const content = help.schema ?? nativeHelpText(help.namespace);
+      const content = help.schema ?? getNativeHelp(help.namespace);
       return {
         url: help.canonicalPath,
         content,
@@ -2455,8 +2495,10 @@ const octoProtocol: ProtocolHandler = {
     }
     const session = context?.session;
     if (!session) throw new Error("Octo read requires an active tool session");
-    const callId = runtime.nativeToolCallContext.getStore()?.callId ?? "";
-    const searchRead = octoSearchReadContext.getStore();
+    const call = runtime.nativeToolCallContext.getStore();
+    const callId = call?.callId ?? "";
+    // The process-wide URL handler can belong to another extension module instance.
+    const searchRead = call?.searchRead ?? octoSearchReadContext.getStore();
     return withOctoProfile(session, async () => {
       let lease = runtime.operationForSignal(session, context?.signal);
       const ownedLease = !lease;
@@ -2465,7 +2507,7 @@ const octoProtocol: ProtocolHandler = {
       runtime.assertCurrent(lease);
       if (searchRead) {
         assertOctoSearchReadGeneration(searchRead, lease, session, rawPath);
-        const bound = await assertOctoSearchReadBinding(
+        const bound = await searchRead.assertBinding(
           session,
           lease.manager,
           lease.generation,
@@ -2883,6 +2925,22 @@ function openRemoteEdit(
     remoteEditPolicy(tool, rawInput, signal),
     onPreview,
     async (_error, url): Promise<EditUrlResolution> => {
+      if (isImPath(url)) {
+        try {
+          runtime.assertRefCurrent(ref, signal);
+          const target = resourceTarget(url, configuredOctoProfileForSession(session));
+          if (!target?.route.messageView) return { error: "Edit one IM message at a time", planWritable: false };
+          const current = await runtime.sessionState(session, ref, signal);
+          const snapshot = current.resources.get(target.path);
+          const file = snapshot && current.imFiles.get(imFileKey(target.path, snapshot.pin));
+          if (!snapshot || !file) return { error: `Read '${target.path}' before editing it`, planWritable: false };
+          await assertLoopCredentialPinCurrent(snapshot.pin, snapshot.binding, signal);
+          runtime.assertRefCurrent(ref, signal);
+          return { path: file, planWritable: true };
+        } catch (error) {
+          return { error: errorText(error), planWritable: false };
+        }
+      }
       const loop = parseLoopPath(url);
       if (loop.kind === "invalid") return { error: loop.message, planWritable: false };
       if (loop.kind === "loop") {
@@ -3242,6 +3300,7 @@ function isNativeWriteMutationArgs(args: unknown): boolean {
   const rawPath = pathString(args);
   if (!rawPath) return false;
   const path = unwrapWritePath(rawPath).path;
+  if (isImPath(path)) return true;
   if (resourceTarget(path, profileContext.getStore())?.route.write) return true;
   const html = parseHtmlPath(path);
   const drive = parseDrivePath(path);
@@ -3312,6 +3371,9 @@ async function prepareNativeWriteMutation(
   if (!rawPath) return undefined;
   const path = unwrapWritePath(rawPath).path;
   const target = resourceTarget(path, profileContext.getStore(), typeof params.content === "string" ? params.content : undefined);
+  if (isImPath(path) && (!target?.route.collection || target.route.operation !== "create")) {
+    throw new Error("Write to an IM messages collection to send; read and hashline-edit an individual message");
+  }
   if (target) {
     if (!target.route.write || !target.route.operation) throw new Error("Read-only resource: " + path);
     const body: unknown = JSON.parse(String(params.content));
@@ -3488,6 +3550,7 @@ function isNativeEditApprovalArgs(args: unknown): boolean {
   if (!isRecord(args)) return false;
   const directPath = pathString(args);
   if (directPath && (
+    isImPath(unwrapWritePath(directPath).path) ||
     parseHtmlPath(directPath).kind !== "other" ||
     parseDrivePath(directPath).kind !== "other" ||
     (() => {
@@ -3498,6 +3561,7 @@ function isNativeEditApprovalArgs(args: unknown): boolean {
   const input = inputString(args);
   const sections = hashlineSections(input);
   if (sections?.sections.some(section => {
+    if (isImPath(section.path)) return true;
     const html = parseHtmlPath(section.path);
     const drive = parseDrivePath(section.path);
     const loop = parseLoopPath(section.path);
@@ -3505,8 +3569,10 @@ function isNativeEditApprovalArgs(args: unknown): boolean {
       (loop.kind === "loop" && isLoopTaskMutation(loop.route));
   })) return true;
   return input.split(/\r?\n/).some(line => {
+    if (IM_MOVE_TARGET.test(line)) return true;
     const header = PATCH_FILE_HEADER.exec(line) ?? PATCH_MOVE_HEADER.exec(line);
     if (!header) return false;
+    if (isImPath(header[2]!.trim())) return true;
     const html = parseHtmlPath(header[2]!.trim());
     const drive = parseDrivePath(header[2]!.trim());
     const loop = parseLoopPath(header[2]!.trim());
@@ -3602,6 +3668,10 @@ async function prepareNativeEditMutation(
     return match ? [{ index, match }] : [];
   });
   const patchPaths = [...fileHeaders, ...moveHeaders].map(header => header.match[2]!.trim());
+  if (isImPath(unwrapWritePath(directPath).path) || patchPaths.some(isImPath) ||
+      lines.some(line => IM_MOVE_TARGET.test(line))) {
+    throw new Error("IM edits require one message hashline target; file operations are not supported");
+  }
   const drivePatch = patchPaths.some(path => parseDrivePath(path).kind !== "other");
 
   if (drivePatch) {
@@ -3665,6 +3735,10 @@ async function prepareNativeEditMutation(
 
   const sections = hashlineSections(input);
   if (!sections) return undefined;
+  if (sections.sections.some(section => isImPath(section.path)) &&
+      (directPath || sections.sections.length !== 1 || patchPaths.length || lines.some(line => /^\s*(?:MV\s+|REM\s*$)/i.test(line)))) {
+    throw new Error("IM edits require one message hashline target; mixed patches, moves and removals are rejected");
+  }
   if (directPath || sections.sections.length !== 1 || hasNonHashlinePatchTarget(input)) {
     if (hasRemoteTargetInInput(input)) {
       throw new Error("Native HTML and Loop task edits require one whole-resource hashline target; mixed or multi-target edits are rejected");
@@ -3672,6 +3746,39 @@ async function prepareNativeEditMutation(
     return undefined;
   }
   const section = sections.sections[0]!;
+  if (isImPath(section.path)) {
+    const target = resourceTarget(section.path, profileContext.getStore());
+    if (tool.mode !== "hashline" || !target?.route.messageView || target.route.operation !== "update") {
+      throw new Error("Use hashline edit on a single previously read IM message");
+    }
+    const { path, profile } = target;
+    const lease = runtime.beginOperation(session);
+    try {
+      const binding = nativeLoopBinding(lease, callId);
+      await enforcePlanModeWrite(session, path, { op: "update", signal: lease.signal });
+      const pin = await captureLoopCredentialPin(profile, binding, lease.signal);
+      const state = await runtime.sessionState(session, lease);
+      const previous = state.resources.get(path);
+      const file = state.imFiles.get(imFileKey(path, pin));
+      if (!file || !previous || previous.pin.gateway !== pin.gateway || previous.pin.profile !== pin.profile ||
+          !sameLoopIdentity(previous.pin.identity, pin.identity)) {
+        throw new Error(`Read '${path}' under the current identity before editing it`);
+      }
+      const before = target.route.messageView(previous.data).text;
+      const content = await prepareNativeHashlineReplacement(
+        tool, session, input, path, file, before,
+        url => resourceTarget(url, profileContext.getStore())?.path === path, lease,
+      );
+      if (content === before) throw new Error("IM edit contains no changes; no mutation was prepared");
+      return {
+        kind: "resource", session, toolName: "edit", callId, routePath: path, profile, pin, binding,
+        requestFingerprint, effectiveArgs: params, callerArgs, callerFingerprint, target,
+        body: { content }, snapshot: previous.data,
+      };
+    } finally {
+      lease.release();
+    }
+  }
   const html = parseHtmlPath(section.path);
   const loop = parseLoopPath(section.path);
   const drive = parseDrivePath(section.path);
@@ -3998,7 +4105,7 @@ function createSearchDependencies(session: ToolSession, manager: object): Search
         release: () => lease.release(),
       };
     },
-    readCandidate: async (readPath, toolCallId, candidateIndex, signal, operation) => {
+    readCandidate: async (readPath, toolCallId, candidateIndex, signal, operation, imMessageSeq?: number) => {
       if (
         operation.binding.manager !== manager ||
         operation.binding.session !== session
@@ -4019,6 +4126,8 @@ function createSearchDependencies(session: ToolSession, manager: object): Search
         generation: operation.binding.generation,
         profile: selectedOctoReadProfile(session, readPath),
         binding: operation.binding,
+        imMessageSeq,
+        assertBinding: assertOctoSearchReadBinding,
       };
       const current = runtime.generationRef(session);
       assertOctoSearchReadGeneration(request, current, session, readPath);
@@ -4070,7 +4179,7 @@ const executeReadWithProfile: typeof ReadTool.prototype.execute = async function
   const help = parseHelpPath(rawPath);
   if (help.kind === "invalid") return toolError(help.message) as Awaited<ReturnType<typeof nativeReadExecute>>;
   if (help.kind === "help") {
-    const content = help.schema ?? nativeHelpText(help.namespace);
+    const content = help.schema ?? getNativeHelp(help.namespace);
     return {
       content: [{ type: "text", text: content }],
       details: { resolvedPath: help.canonicalPath, source: "local" },
@@ -4090,6 +4199,26 @@ const executeReadWithProfile: typeof ReadTool.prototype.execute = async function
     const lease = runtime.beginOperation(session, signal, runtime.generationForCall(session, toolCallId));
     try {
       const result = await executeNativeReadWithSearchPin(this, toolCallId, params, lease, onUpdate, context);
+      const call = runtime.nativeToolCallContext.getStore();
+      const message = call?.message;
+      if (message && !result.isError) {
+        if (message.partial) {
+          return {
+            ...result,
+            content: searchRead ? result.content : [
+              { type: "text" as const, text: "IM search index preview only; not the full message and not editable." },
+              ...result.content,
+            ],
+            details: { ...result.details, imPartial: true },
+          };
+        }
+        if (!searchRead && message.snapshot && call.sourcePath) {
+          const state = await runtime.sessionState(session, lease);
+          recordOctoReadSeenLines(session, call.sourcePath, result as NativeResult);
+          state.resources.set(message.path, message.snapshot);
+          return readOutputForOcto(result as NativeResult, call.sourcePath, message.path, session.cwd) as typeof result;
+        }
+      }
       return result;
     } catch (error) {
       return toolError(`Unable to read '${rawPath}': ${errorText(error)}`) as Awaited<ReturnType<typeof nativeReadExecute>>;
@@ -4691,7 +4820,9 @@ async function submitNativeMutation(
     switch (prepared.kind) {
       case "resource": {
         const { route, path } = prepared.target;
-        const ctx: ResourceContext = { ...credential, path, cwd: session.cwd, signal: lease.signal };
+        const imMessageSeq = route.messageView && isRecord(prepared.snapshot) && typeof prepared.snapshot.message_seq === "number"
+          ? prepared.snapshot.message_seq : undefined;
+        const ctx: ResourceContext = { ...credential, path, cwd: session.cwd, signal: lease.signal, imMessageSeq };
         if (route.operation === "update") {
           const current = await route.read!(ctx);
           runtime.assertCurrent(lease);
@@ -4707,10 +4838,12 @@ async function submitNativeMutation(
         } catch (error) {
           throw new Error(`Server confirmed the operation before session validation failed: ${errorText(error)}`);
         }
-        const uri = isRecord(data) && typeof data.task_id === "string" && /\/children(?:\?|$)/.test(path)
-          ? path.replace(/\/[^/]+\/children(?=\?|$)/, `/${encodeURIComponent(data.task_id)}`)
-          : isRecord(data) && typeof data.file_id === "string" && route.operation === "create"
-            ? `octo://drive/files/${encodeURIComponent(data.file_id)}${profileSuffix(prepared.profile)}` : path;
+        const uri = isImPath(path) && route.operation === "create" && isRecord(data) && typeof data.uri === "string"
+          ? data.uri
+          : isRecord(data) && typeof data.task_id === "string" && /\/children(?:\?|$)/.test(path)
+            ? path.replace(/\/[^/]+\/children(?=\?|$)/, `/${encodeURIComponent(data.task_id)}`)
+            : isRecord(data) && typeof data.file_id === "string" && route.operation === "create"
+              ? `octo://drive/files/${encodeURIComponent(data.file_id)}${profileSuffix(prepared.profile)}` : path;
         const details = { ...receipt(route.operation!, uri), result: data, identity };
         return { content: [{ type: "text", text: JSON.stringify(details) }], details };
       }
@@ -5179,7 +5312,7 @@ const patchedReadExecute: typeof ReadTool.prototype.execute = function (this: Re
   const request = octoSearchReadRequest();
   const execute = () =>
     withOctoProfile(toolSessionOfRead(this), () =>
-      runtime.nativeToolCallContext.run({ callId: args[0] }, () => executeReadWithProfile.apply(this, args))
+      runtime.nativeToolCallContext.run({ callId: args[0], searchRead: request }, () => executeReadWithProfile.apply(this, args))
     );
   return request ? octoSearchReadContext.run(request, execute) : execute();
 };
@@ -5217,6 +5350,41 @@ const patchedGlobExecute: typeof GlobTool.prototype.execute = function (
   onUpdate,
   context,
 ) {
+  if (typeof params.path === "string" && isImPath(params.path)) {
+    const session = toolSessionFromNativeTool(this);
+    if (!session || !runtime.isActive(session)) throw new Error("Octo IM glob requires an active tool session");
+    const raw = params.path;
+    const collection = raw.replace(/\/\*(?=\?|$)/, "");
+    const target = resourceTarget(collection, configuredOctoProfileForSession(session));
+    if (collection === raw || raw.includes(";") || !target?.route.collection) {
+      throw new Error("Use a single IM collection followed by /* and optionally ?profile=<name>");
+    }
+    const requested = params.limit ?? 200;
+    if (!Number.isFinite(requested) || requested <= 0) throw new Error("Limit must be a positive number");
+    const limit = Math.min(200, Math.max(1, Math.floor(requested)));
+    return withOctoProfile(session, async () => {
+      const lease = runtime.beginOperation(session, signal);
+      try {
+        const binding = nativeLoopBinding(lease, toolCallId);
+        const pin = await captureLoopCredentialPin(target.profile, binding, lease.signal);
+        const { files, truncated } = await imGlob({
+          ...target, pin, binding, cwd: session.cwd, signal: lease.signal,
+        }, limit);
+        runtime.assertCurrent(lease);
+        const notes = [];
+        if (requested > 200) notes.push(`Requested limit ${requested} clamped to the max of 200`);
+        if (truncated) notes.push("Result limit reached; additional IM resources may be available");
+        const output = files.length ? files.join("\n") : "No files found matching pattern";
+        return {
+          content: [{ type: "text" as const, text: [output, ...notes].join("\n\n") }],
+          details: { scopePath: target.path, fileCount: files.length, files, truncated,
+            resultLimitReached: truncated ? limit : undefined, cwd: session.cwd },
+        };
+      } finally {
+        lease.release();
+      }
+    });
+  }
   const docsRoot = octoDocsRootGlobProfile(params.path);
   if (docsRoot) {
     const session = toolSessionFromNativeTool(this);
@@ -5568,6 +5736,8 @@ type HeldPatch = {
   symbol?: symbol;
   originalExecute?: Function;
   patchedExecute?: Function;
+  description?: PropertyDescriptor;
+  patchedDescription?: () => string;
   openArgStream?: PropertyDescriptor;
   patchedOpen?: Function;
   editApproval?: NativeEditApprovalDescriptor;
@@ -5650,7 +5820,7 @@ function sessionManagerOfTool(instance: object): object | undefined {
   return manager && typeof manager === "object" ? manager : undefined;
 }
 
-function bindCapturedExecute(instance: object, patched: Function, manager: object, name: string): void {
+function bindCapturedExecute(instance: object, patched: Function, manager: object, name: keyof typeof octoToolHints): void {
   const symbol = unwrappedExecuteSymbol(instance);
   if (!symbol) {
     throw new Error(`Octo cannot bind native ${name}: expected exactly one OutputMeta.UnwrappedExecute symbol`);
@@ -5670,6 +5840,19 @@ function bindCapturedExecute(instance: object, patched: Function, manager: objec
   const bound = Object.getOwnPropertyDescriptor(instance, symbol);
   if (bound?.value !== patched) {
     throw new Error(`Octo cannot bind native ${name}: OutputMeta.UnwrappedExecute replacement did not stick`);
+  }
+  if (!record.patchedDescription) {
+    const session = requireToolSession(instance);
+    const own = Object.getOwnPropertyDescriptor(instance, "description");
+    // Find stores its description on the instance. Other builtins use live getters,
+    // including the temporary getters used to recapture tools on the next call.
+    const get = () => {
+      const native = own ? own.value : Reflect.get(Object.getPrototypeOf(instance), "description", instance);
+      return runtime.isActive(session) ? `${native}\n\n${octoToolHints[name]}` : native;
+    };
+    Object.defineProperty(instance, "description", { configurable: true, enumerable: own?.enumerable, get });
+    record.description = own;
+    record.patchedDescription = get;
   }
   record.symbol = symbol;
   record.patchedExecute = patched;
@@ -5780,6 +5963,10 @@ function restoreHeldInstance(instance: object): void {
     if (descriptor?.configurable && descriptor.value === record.patchedExecute) {
       Object.defineProperty(instance, record.symbol, { ...descriptor, value: record.originalExecute });
     }
+  }
+  if (record.patchedDescription && Object.getOwnPropertyDescriptor(instance, "description")?.get === record.patchedDescription) {
+    if (record.description) Object.defineProperty(instance, "description", record.description);
+    else Reflect.deleteProperty(instance, "description");
   }
   if (record.patchedOpen) {
     const own = Object.getOwnPropertyDescriptor(instance, "openArgStream");
@@ -6062,9 +6249,8 @@ export function installNativeOctoTools(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async (event, context) => {
     captureSessionTools(pi, context.sessionManager);
     await runtime.activateManager(context.sessionManager);
-    for (const instance of heldByManager.get(context.sessionManager) ?? []) {
-      if (instance instanceof ReadTool && octoEnabled.get(toolSessionOfRead(instance).settings) !== true) return;
-    }
+    const tool = heldByManager.get(context.sessionManager)?.values().next().value;
+    if (!tool || !runtime.isActive(requireToolSession(tool))) return;
     return event.systemPrompt.includes(EXTENSION_SESSION_PROMPT)
       ? undefined
       : { systemPrompt: [...event.systemPrompt, EXTENSION_SESSION_PROMPT] };
